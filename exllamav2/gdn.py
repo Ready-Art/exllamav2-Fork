@@ -572,6 +572,7 @@ class ExLlamaV2GatedDeltaNet(ExLlamaV2Module):
         residual = hidden_states
         x = self.pre_layernorm.forward(hidden_states) if self.has_norm else hidden_states
         staging = False
+        split_scan = False  # must stay bound on the cache-less converter path too
 
         q = self.in_proj_q.forward(x, loras = loras)
         k = self.in_proj_k.forward(x, loras = loras)
@@ -593,7 +594,6 @@ class ExLlamaV2GatedDeltaNet(ExLlamaV2Module):
                 past_len = cache.current_seq_len
             conv, ssm, bconv, bssm = self._local_state(cache, past_len)
             staging = getattr(cache, "gdn_staging", False) and T > 1
-            split_scan = False
             if staging:
                 # MTP verify: record base state + conv history + scan inputs so the
                 # accepted prefix can be restored afterwards (gdn_rewind_to).

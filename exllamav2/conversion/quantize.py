@@ -54,7 +54,7 @@ def list_live_tensors():
 
 # Quantize
 
-def _configure_exl25(lq: AdaptiveGPTQ, job: dict):
+def _configure_exl25(lq: AdaptiveGPTQ, job: dict, name: str | None = None):
     """
     Apply job["exl25"] options to a fresh quantizer. Must run BEFORE prepare_hessian
     (Hadamard congruence, AWQ scale, identity permutation). Options: uniform_bits
@@ -76,7 +76,9 @@ def _configure_exl25(lq: AdaptiveGPTQ, job: dict):
     # keep AWQ), merely without the Hadamard quality boost. Per-tensor q_hadamard
     # tag is absent -> the kernel runs the plain uniform path for them.
     if had and lq.rows % had != 0:
-        print(f" !! EXL2.5: hadamard skipped for {lq.layer.key} "
+        # lq.layer is a bare nn.Linear (no .key); the caller passes the module key.
+        name = name or getattr(lq.layer, "key", None) or f"linear(K={lq.rows}, N={lq.columns})"
+        print(f" !! EXL2.5: hadamard skipped for {name} "
               f"(K={lq.rows} not divisible by {had}); uniform {ub}-bit fast lane kept", flush=True)
         had = 0
     lq.exl25_had = had
@@ -472,9 +474,9 @@ def quant(job, save_fn, model):
     strategy = job["strategy"]
 
     # EXL2.5: every quantizer gets the job's exl25 options at creation, before calibration.
-    def mk_q(layer):
+    def mk_q(layer, name = None):
         lq = AdaptiveGPTQ(layer)
-        _configure_exl25(lq, job)
+        _configure_exl25(lq, job, name)
         return lq
 
     # Multi-GPU setup. quant-plan.md §6.
@@ -545,49 +547,49 @@ def quant(job, save_fn, model):
         if isinstance(module, ExLlamaV2Attention):
             mode = "self_attn"
             # if index > 1: testc(module, hidden_states, hidden_i_states, module.input_layernorm, [module.q_proj, module.k_proj, module.v_proj])
-            quantizers["q_proj"] = mk_q(module.q_proj.linear)
-            quantizers["k_proj"] = mk_q(module.k_proj.linear)
+            quantizers["q_proj"] = mk_q(module.q_proj.linear, module.q_proj.key)
+            quantizers["k_proj"] = mk_q(module.k_proj.linear, module.k_proj.key)
             # v_proj is None for attention_k_eq_v layers (Gemma-4 full attention).
             # PLAN.md §2.5 / §2.7.
             if module.v_proj is not None:
-                quantizers["v_proj"] = mk_q(module.v_proj.linear)
-            quantizers["o_proj"] = mk_q(module.o_proj.linear)
+                quantizers["v_proj"] = mk_q(module.v_proj.linear, module.v_proj.key)
+            quantizers["o_proj"] = mk_q(module.o_proj.linear, module.o_proj.key)
 
         elif isinstance(module, ExLlamaV2GatedDeltaNet):
             # Qwen3.5 gated delta net (newplan.md P6). in_proj_b/a stay fp16.
             mode = "gdn"
-            quantizers["in_proj_q"] = mk_q(module.in_proj_q.linear)
-            quantizers["in_proj_k"] = mk_q(module.in_proj_k.linear)
-            quantizers["in_proj_v"] = mk_q(module.in_proj_v.linear)
-            quantizers["in_proj_z"] = mk_q(module.in_proj_z.linear)
-            quantizers["out_proj"] = mk_q(module.out_proj.linear)
+            quantizers["in_proj_q"] = mk_q(module.in_proj_q.linear, module.in_proj_q.key)
+            quantizers["in_proj_k"] = mk_q(module.in_proj_k.linear, module.in_proj_k.key)
+            quantizers["in_proj_v"] = mk_q(module.in_proj_v.linear, module.in_proj_v.key)
+            quantizers["in_proj_z"] = mk_q(module.in_proj_z.linear, module.in_proj_z.key)
+            quantizers["out_proj"] = mk_q(module.out_proj.linear, module.out_proj.key)
 
         elif isinstance(module, ExLlamaV2MLP):
             mode = "mlp"
             has_mlp = model.config.arch.lm.mlp_gate
             # testc(module, hidden_states, hidden_i_states, module.post_attention_layernorm, [module.gate_proj, module.up_proj])
-            if has_mlp: quantizers["gate_proj"] = mk_q(module.gate_proj.linear)
-            quantizers["up_proj"] = mk_q(module.up_proj.linear)
-            quantizers["down_proj"] = mk_q(module.down_proj.linear)
+            if has_mlp: quantizers["gate_proj"] = mk_q(module.gate_proj.linear, module.gate_proj.key)
+            quantizers["up_proj"] = mk_q(module.up_proj.linear, module.up_proj.key)
+            quantizers["down_proj"] = mk_q(module.down_proj.linear, module.down_proj.key)
 
         elif isinstance(module, ExLlamaV2Gemma4MoEBlock):
             mode = "block_sparse_moe"
             for i in range(model.config.num_experts):
-                quantizers[f"w1.{i}"] = mk_q(module.w1[i].linear)
-                quantizers[f"w3.{i}"] = mk_q(module.w3[i].linear)
-                quantizers[f"w2.{i}"] = mk_q(module.w2[i].linear)
+                quantizers[f"w1.{i}"] = mk_q(module.w1[i].linear, module.w1[i].key)
+                quantizers[f"w3.{i}"] = mk_q(module.w3[i].linear, module.w3[i].key)
+                quantizers[f"w2.{i}"] = mk_q(module.w2[i].linear, module.w2[i].key)
 
         elif isinstance(module, ExLlamaV2MoEMLP):
             mode = "block_sparse_moe"
             for i in range(model.config.num_experts):
-                quantizers[f"w1.{i}"] = mk_q(module.w1[i].linear)
-                quantizers[f"w3.{i}"] = mk_q(module.w3[i].linear)
-                quantizers[f"w2.{i}"] = mk_q(module.w2[i].linear)
+                quantizers[f"w1.{i}"] = mk_q(module.w1[i].linear, module.w1[i].key)
+                quantizers[f"w3.{i}"] = mk_q(module.w3[i].linear, module.w3[i].key)
+                quantizers[f"w2.{i}"] = mk_q(module.w2[i].linear, module.w2[i].key)
 
         elif isinstance(module, ExLlamaV2Linear):
             mode = "linear"
             assert module.key == model.config.arch.lm_prefix + "lm_head"
-            quantizers["lm_head"] = mk_q(module.linear)
+            quantizers["lm_head"] = mk_q(module.linear, module.key)
             # EXL2.5: Hadamard requires an fp16 head (-hb 16). With a quantized head, skip
             # the rotation on the head tensor. Decided HERE, before calibration, so the
             # head's Hessian is collected in the same space its weights are quantized in.
@@ -613,14 +615,14 @@ def quant(job, save_fn, model):
 
         elif isinstance(module, ExLlamaV2ParallelDecoder):
             mode = "parallel_decoder"
-            quantizers["q_proj"] = mk_q(module.attn.q_proj.linear)
-            quantizers["k_proj"] = mk_q(module.attn.k_proj.linear)
-            quantizers["v_proj"] = mk_q(module.attn.v_proj.linear)
-            quantizers["o_proj"] = mk_q(module.attn.o_proj.linear)
+            quantizers["q_proj"] = mk_q(module.attn.q_proj.linear, module.attn.q_proj.key)
+            quantizers["k_proj"] = mk_q(module.attn.k_proj.linear, module.attn.k_proj.key)
+            quantizers["v_proj"] = mk_q(module.attn.v_proj.linear, module.attn.v_proj.key)
+            quantizers["o_proj"] = mk_q(module.attn.o_proj.linear, module.attn.o_proj.key)
             has_gate = module.model.config.arch.lm.mlp_gate
-            if has_gate: quantizers["gate_proj"] = mk_q(module.mlp.gate_proj.linear)
-            quantizers["up_proj"] = mk_q(module.mlp.up_proj.linear)
-            quantizers["down_proj"] = mk_q(module.mlp.down_proj.linear)
+            if has_gate: quantizers["gate_proj"] = mk_q(module.mlp.gate_proj.linear, module.mlp.gate_proj.key)
+            quantizers["up_proj"] = mk_q(module.mlp.up_proj.linear, module.mlp.up_proj.key)
+            quantizers["down_proj"] = mk_q(module.mlp.down_proj.linear, module.mlp.down_proj.key)
 
         # Reference forward pass
 
