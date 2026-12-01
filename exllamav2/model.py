@@ -1161,6 +1161,9 @@ class ExLlamaV2:
                 for l in getattr(module, "lora_embed_shards", {}):
                     if l not in loras:
                         loras.append(l)
+                for l in getattr(module, "lora_head_shards", {}):
+                    if l not in loras and l is not None:
+                        loras.append(l)
             self._tp_loras = loras
             for module in self.modules:
                 if isinstance(module, ExLlamaV2Linear):

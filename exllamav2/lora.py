@@ -89,18 +89,65 @@ class ExLlamaV2Lora:
         for key in f.keys():
             if any(key.endswith(x) for x in [".original_module.weight", ".modules_to_save.weight"]):
                 continue
+            # Standard PEFT wraps trained modules as ...modules_to_save.default.weight;
+            # some trainers save the raw ...weight form. Normalize to the raw form.
+            key = key.replace(".modules_to_save.default", "")
             tensor = f[key]
 
             # Find target
-            # Tied-head archs (Gemma-4) map lm_head -> model.embed_tokens, so the
-            # trained embed_tokens copy would match this branch first; route embed
-            # keys to the embedding branch below instead.
+            # Trained lm_head (modules_to_save): a FULL replacement head, not a low-rank
+            # delta. On the vocab-parallel TP head it rides as a second per-rank vocab
+            # shard, selected per batch row before the logits allgather (§13) -- the
+            # same mechanism as the trained embed_tokens table.
+            if key.endswith("lm_head.weight") and "lora_" not in key:
+                if tensor.dtype == torch.bfloat16:
+                    tensor = tensor.to(torch.float16)
+                elif tensor.dtype == torch.float32:
+                    tensor = tensor.to(torch.float16)
+                target_module = self.model.modules_dict.get(self.config.arch.lm_prefix + "lm_head") \
+                    or self.model.modules_dict.get("lm_head")
+                assert target_module is not None, "lm_head module not found"
+                if target_module.maybe_transpose and \
+                        tensor.shape[0] == target_module.in_features and \
+                        tensor.shape[1] == target_module.out_features and \
+                        target_module.in_features != target_module.out_features:
+                    tensor = tensor.T.contiguous()
+                if target_module.normalize_unq:
+                    tensor = target_module.normalize(tensor)
+                if tensor.shape[0] < target_module.out_features:
+                    tensor = torch.nn.functional.pad(
+                        tensor, (0, 0, 0, target_module.out_features - tensor.shape[0]))
+                if not hasattr(target_module, "lora_head_shards"):
+                    target_module.lora_head_shards = {}
+                if getattr(target_module, "_tp_vocab_parallel", False):
+                    from exllamav2.tensor_p import BROADCAST_VC
+                    split = self.model.tp_context.get_split(BROADCAST_VC)
+                    assert len(split) == 1, "rank owns no vocab slice of lm_head"
+                    _, a, b = split[0]
+                    shard = tensor[a:b].contiguous()
+                    target_module.lora_head_shards[self] = \
+                        safe_move_tensor(shard, target_module.device())
+                elif getattr(target_module, "linear", None) is not None \
+                        or getattr(target_module, "q_handle", None) is not None:
+                    # Single-device or replicated master head: full table.
+                    target_module.lora_head_shards[self] = \
+                        safe_move_tensor(tensor.contiguous(), target_module.device())
+                    self.lm_head = torch.nn.Linear(target_module.in_features, tensor.shape[0], bias = False, device = "meta")
+                    self.lm_head.weight = torch.nn.Parameter(tensor, requires_grad = False)
+                # else: rank-local worker without the head (replicated-head mode) --
+                # it never runs the head, so it stores nothing.
+                self.tensors[key] = target_module.lora_head_shards.get(self)
+                self.target_modules[key] = target_module
+                continue
+            # Low-rank lm_head deltas (legacy single-device path). Tied-head archs
+            # (Gemma-4) map lm_head -> model.embed_tokens, so exclude embed keys.
             if key.endswith(f'{self.config.arch.lm.keys["lm_head"]}.weight') \
                     and not key.endswith("embed_tokens.weight"):
                 if getattr(self.model, "tp_context", None) is not None:
                     raise NotImplementedError(
-                        "lm_head LoRAs are not supported on the TP path (vocab-parallel "
-                        "head emits full-vocab deltas); use an adapter without lm_head targets")
+                        "low-rank lm_head LoRAs are not supported on the TP path "
+                        "(vocab-parallel head emits full-vocab deltas); use a trained "
+                        "full head (modules_to_save) or an adapter without lm_head targets")
                 if tensor.dtype == torch.bfloat16:
                     tensor = tensor.to(torch.float16)
                 elif tensor.dtype == torch.float32:
@@ -242,7 +289,9 @@ class ExLlamaV2Lora:
             if self in v.lora_b_tensors: del v.lora_b_tensors[self]
             if self in getattr(v, "lora_a_tp", {}): del v.lora_a_tp[self]
             if self in getattr(v, "lora_b_tp", {}): del v.lora_b_tp[self]
+            getattr(v, "_lora_compacted", {}).pop(self, None)
             if self in getattr(v, "lora_embed_shards", {}): del v.lora_embed_shards[self]
+            if self in getattr(v, "lora_head_shards", {}): del v.lora_head_shards[self]
 
         self.tensors = {}
         self.target_modules = {}

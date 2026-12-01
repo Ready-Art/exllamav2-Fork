@@ -3759,6 +3759,11 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                 _rshard = self._build_o_fp16_row(rank)
                 if _rshard is not None:
                     self._o_fp16_row_repl = _rshard
+            # The O_RS eager-prefill LoRA delta reads the FULL o_proj A/B originals
+            # (row-shard geometry, not the column _tp views); exempt this module
+            # from TP LoRA compaction when that path is live.
+            if self._o_fp16_row is not None or self._o_fp16_row_cpu is not None:
+                self.o_proj._tp_keep_full_lora = True
         elif self.o_proj_row_parallel:
             # Keep the full permutation: tp_load_rank_row drops q_perm from the shard, so the forward
             # path needs the original to build each device's column index.

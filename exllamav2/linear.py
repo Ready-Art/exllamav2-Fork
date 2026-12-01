@@ -132,6 +132,7 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         # (process-lifetime) so CUDA graphs can bake their addresses.
         self.lora_a_tp = {}
         self.lora_b_tp = {}
+        self._lora_compacted = {}
         self._tp_col_range = None
         self._tp_col_perm = None
         self._tp_in_perm = None
@@ -468,6 +469,42 @@ class ExLlamaV2Linear(ExLlamaV2Module):
 
             if self.prescale != 1:
                 hidden_states_out.mul_(self.prescale)
+
+            # Trained replacement head (modules_to_save, theplan.md §13): select base
+            # vs adapter logits per BATCH row IN SHARD SPACE, before the vocab
+            # allgather -- same mechanism as the trained embed table. Persistent
+            # shards + masks -> graph-safe. Single-device (no masks): first adapter
+            # wins, matching the legacy loras[0] semantics.
+            _head_shards = getattr(self, "lora_head_shards", None)
+            if _head_shards:
+                _hctx = getattr(self.model, "tp_context", None)
+                _hmasks = _hctx.lora_masks if _hctx is not None else None
+                for _lora, _hw in _head_shards.items():
+                    if _hw is None:
+                        continue
+                    if _hmasks is not None and not _hctx.graph_mode \
+                            and not _hctx.lora_host_active.get(_lora, True):
+                        continue
+                    _alt = torch.matmul(hidden_states, _hw.T)
+                    if self.has_bias:
+                        _alt = _alt + self.get_bias_tensor()
+                    if self.prescale != 1:
+                        _alt = _alt * self.prescale
+                    if _hmasks is not None:
+                        _mask = _hmasks.get(_lora)
+                        if _mask is not None:
+                            if hidden_states.dim() == 3:
+                                _m = _mask[:hidden_states.shape[0]].view(-1, 1, 1).bool()
+                            else:
+                                _ql = _hctx.lora_q_len or 1
+                                _m = _mask[:hidden_states.shape[0] // _ql].repeat_interleave(_ql).unsqueeze(-1).bool()
+                            hidden_states_out = torch.where(_m, _alt, hidden_states_out)
+                        else:
+                            hidden_states_out = _alt
+                            break
+                    else:
+                        hidden_states_out = _alt
+                        break
 
             if getattr(self, "_tp_vocab_parallel", False):
                 # Vocab-parallel head: allgather the logits shards into the full vocab.
@@ -1085,11 +1122,14 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         its input arrives pre-permuted from gate/up, so A is gathered through that
         permutation (full width -- the input is the gathered full intermediate).
         """
+        if self._lora_compacted.get(lora):
+            return  # originals already replaced by shard views; re-slicing would double-shard
         a_t = self.lora_a_tensors.get(lora)
         b_t = self.lora_b_tensors.get(lora)
         if a_t is None or b_t is None:
             self.lora_a_tp.pop(lora, None)
             self.lora_b_tp.pop(lora, None)
+            self._lora_compacted.pop(lora, None)
             return
         # Storage orientation: lora_a is (in, r), lora_b is (r, out) -- the delta is
         # (x @ A) @ B with NO transpose (same as the single-device forward path).
@@ -1105,6 +1145,16 @@ class ExLlamaV2Linear(ExLlamaV2Module):
                 b_t = b_t[:, a0:b0]
         self.lora_a_tp[lora] = a_t.contiguous()
         self.lora_b_tp[lora] = b_t.contiguous()
+        # TP compaction: a column shard forwards ONLY through the _tp views, so the
+        # replicated full originals are dead weight (~1.2 GB per r128 adapter per
+        # rank). Replace them with the prepared views. Row-parallel modules
+        # (forward_tp_row slices the originals) and the O_RS row-shard prefill path
+        # (_tp_keep_full_lora) keep the full tensors. update_loras invalidates the
+        # TP graphs after this runs, so the address change is recaptured.
+        if self._tp_col_range is not None and not getattr(self, "_tp_keep_full_lora", False):
+            self.lora_a_tensors[lora] = self.lora_a_tp[lora]
+            self.lora_b_tensors[lora] = self.lora_b_tp[lora]
+            self._lora_compacted[lora] = True
 
     def tp_load_rank_row(self, rank: int, broadcast_type_in: int, broadcast_type_out: int,
                          dim = None):
