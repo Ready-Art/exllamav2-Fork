@@ -492,16 +492,22 @@ class TPContext:
                 sm_scale = scale,
                 q_data_type = torch.half,
                 kv_data_type = k_cache_dev.dtype,
-                # Split-KV (FlashDecoding) ON by default: at small q the single-pass fa2
-                # kernel launches only ~nq CTAs (~8 on 82 SMs) and streams KV at ~62 GB/s
-                # instead of near-peak -- the long-ctx gen-t/s collapse (2026-11-26 log:
-                # verify ~0.9 ms per 1k ctx tokens). Single-pass was a degeneration
-                # mitigation, but the user's A/B isolated that bug to INT8 KV, which
-                # bypasses FI wrappers entirely; the per-replay re-plan refreshes the
-                # split schedule (BUG 103 fixed-buffer contract), and split-KV fp16 was
-                # the verified-coherent path before the mitigation. EXL2_FI_SPLITKV=0
-                # restores single-pass.
-                disable_split_kv = os.environ.get("EXL2_FI_SPLITKV", "1") == "0",
+                # BUG 123 (2026-12-01): single-pass (split-KV OFF) for the graph-mode
+                # DECODE/bonus wrappers. FlashInfer documents disable_split_kv as "disable
+                # the split-kv for determinism in CUDA Graph": the FA2 split-KV schedule/grid
+                # is baked at the capture-time kv and misbehaves when the captured graph is
+                # replayed at a longer kv (BUG 117: the bonus decode graph captured at short
+                # kv sprayed fp16 over the verify FI metadata at long kv -> repetition-loop
+                # degeneration). The capture-kv envelope only recaptures to dodge the drift;
+                # it does not remove the capture-time dependence (256 ALSO degenerated).
+                # Single-pass uses a kv-independent fixed grid, so a captured decode graph
+                # stays valid at ANY kv -- the root-cause fix, not a recapture workaround.
+                # The earlier premise that this was INT8-KV-specific was FALSIFIED by the
+                # user's 2026-12-01 A/B (fp16 KV degenerates too; INT8 ruled out). The verify
+                # wrappers (fi_prefill/fi_decode_rows) keep split-KV: they are captured at the
+                # generation kv and dominate round cost. EXL2_FI_DECODE_SPLITKV=1 re-enables
+                # split-KV decode for A/B (re-introduces the drift).
+                disable_split_kv = os.environ.get("EXL2_FI_DECODE_SPLITKV", "0") != "1",
             )
         finally:
             torch.cuda.set_stream(prev_stream)
