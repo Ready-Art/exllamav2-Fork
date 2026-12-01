@@ -472,6 +472,13 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         # Per-row count of valid fp16 staging rows (prefill bookkeeping).
         self._i8_stage_fill = [0] * batch_size
         self._i8_stage_rows: set = set()
+        # Per-row fp16 staging (multi-batch): row -> {layer_idx: (1, depth, kvh, hd)}.
+        # Prefill is serialized per slot, so staging only the rows actually prefilling
+        # (instead of a full batch-width buffer) cuts the dominant deep-context
+        # transient ~B-fold. The row view hands each row's tensor straight to the
+        # eager attention (same (1, depth, ...) shape it already narrows to).
+        self._i8_stage_k: dict = {}
+        self._i8_stage_v: dict = {}
         # INT8 primary tensors are allocated by _allocate_full_attention (non-lazy)
         # or update_cache_tensors (lazy/autosplit) -- never twice.
 
@@ -522,9 +529,14 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         grid = max(page, 4096)
         depth = ((max(needed, page) + grid - 1) // grid) * grid
         depth = min(depth, self.max_seq_len)
+        # Explicit row = the batch scheduler's per-slot staging: allocate ONLY this
+        # row's fp16 buffer (width 1), not a full batch-width tensor. Prefill is
+        # serialized per slot, so this cuts the deep-context transient ~B-fold.
+        if row is not None:
+            self._begin_prefill_staging_row(row, depth)
+            return
         # row=None is the scalar (batch-1 logical) path: row 0, current_seq_len.
-        # Explicit rows are the batch scheduler's per-slot staging (seq_lens[row]).
-        rows = set([row] if row is not None else [0])
+        rows = set([0])
         _devs = set()
         _grew = False
         with torch.inference_mode():
@@ -575,6 +587,48 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                 with torch.cuda.device(_d):
                     torch.cuda.empty_cache()
 
+    def _begin_prefill_staging_row(self, row: int, depth: int):
+        """Allocate/grow ONE row's fp16 staging (width 1) and dequant-fill its
+        committed prefix from the INT8 primary. Independent per row: a grow only
+        re-fills this row, never disturbing another slot's active staging."""
+        from exllamav2.ext import exllamav2_ext as ext_c
+        sk = self._i8_stage_k.setdefault(row, {})
+        sv = self._i8_stage_v.setdefault(row, {})
+        _devs = set()
+        _grew = False
+        with torch.inference_mode():
+            for i in range(self.num_hidden_layers):
+                if self.is_swa_layer[i] or i not in self.kv_i8:
+                    continue
+                _devs.add(self.kv_i8[i][0].device.index)
+                cur = sk.get(i)
+                if cur is None or cur.shape[1] < depth:
+                    _grew = True
+                    device = self.model.cache_map.get(i, self.fixed_device)
+                    shape = (1, depth) + tuple(self.layer_shapes_wk[i][2:])
+                    sk[i] = torch.zeros(shape, dtype = self.dtype, device = device).contiguous()
+                    sv[i] = torch.zeros(shape, dtype = self.dtype, device = device).contiguous()
+                    # Fresh buffer lost this row's fp16 content; INT8 primary is the
+                    # authoritative prefix source -- re-dequant from 0.
+                    self._i8_stage_fill[row] = 0
+                ki, vi, ks, vs = self.kv_i8[i]
+                kvh, hd = ki.shape[2], ki.shape[3]
+                seq = min(self.seq_lens[row], depth)
+                fill = self._i8_stage_fill[row]
+                if seq > fill:
+                    ext_c.kv_dequant(ki[row], vi[row], ks[row], vs[row],
+                                     sk[i][0, fill:seq], sv[i][0, fill:seq],
+                                     fill, seq - fill, kvh, hd)
+                self._i8_stage_fill[row] = max(fill, seq)
+                self._i8_stage_rows.add(row)
+        for _d in _devs:
+            torch.cuda.synchronize(_d)
+        # Return the freed smaller tier to the driver (reserved-ratchet guard).
+        if _grew:
+            for _d in _devs:
+                with torch.cuda.device(_d):
+                    torch.cuda.empty_cache()
+
     def end_prefill_staging(self, row: int | None = None):
         """Release the fp16 staging once no row is prefilling. The INT8 primary
         already holds every committed row (per-chunk quantize), so this is a pure
@@ -582,11 +636,20 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         if not self.int8_primary:
             return
         if row is not None:
+            # Per-row staging: free just this row's buffers (other slots keep theirs).
             self._i8_stage_rows.discard(row)
-            if self._i8_stage_rows:
-                return
+            self._i8_stage_k.pop(row, None)
+            self._i8_stage_v.pop(row, None)
+            self._i8_stage_fill[row] = 0
+            for _d in {t[0].device.index for t in self.kv_i8.values()}:
+                with torch.cuda.device(_d):
+                    torch.cuda.empty_cache()
+            return
         else:
             self._i8_stage_rows.clear()
+            # Whole-cache free (reset / close): drop every per-row staging buffer too.
+            self._i8_stage_k.clear()
+            self._i8_stage_v.clear()
         _devs = {t[0].device.index for t in self.kv_i8.values()}
         with torch.inference_mode():
             for i in range(self.num_hidden_layers):
@@ -1768,6 +1831,13 @@ class _RowCacheView(ExLlamaV2CacheBase):
 
     def get_kv_state(self, layer_idx, batch_size, offset, width, page_size = 0,
                      cache_seqlens = None, block_table = None):
+        # Per-row fp16 staging (INT8-primary full layers): hand this row's own
+        # (1, depth, ...) buffer to the eager prefill attention -- the same shape
+        # the old full-batch staging narrowed to, so the kernels are unchanged.
+        if getattr(self._rc, "int8_primary", False):
+            _sk = self._rc._i8_stage_k.get(self._row)
+            if _sk is not None and layer_idx in _sk:
+                return [_sk[layer_idx]], [self._rc._i8_stage_v[self._row][layer_idx]]
         ks, vs = self._rc.get_kv_state(layer_idx, batch_size, offset, width,
                                        page_size, cache_seqlens, block_table)
         r = self._row
