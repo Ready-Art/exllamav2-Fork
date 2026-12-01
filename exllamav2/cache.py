@@ -513,7 +513,14 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
             return
         from exllamav2.ext import exllamav2_ext as ext_c
         page = self.page_size
-        depth = ((max(needed, page) + page - 1) // page) * page
+        # Coarse allocation grid: round the staging depth to a large stride so
+        # consecutive continuation prefills (past_len grows every turn) REUSE the
+        # same freed buffer instead of allocating a strictly-larger block each turn.
+        # The 128-token page grid produced a ladder of distinct sizes the caching
+        # allocator could not reuse -> reserved VRAM ratcheted toward an OOM over a
+        # long multi-turn session while live tensors stayed flat (fragmentation).
+        grid = max(page, 4096)
+        depth = ((max(needed, page) + grid - 1) // grid) * grid
         depth = min(depth, self.max_seq_len)
         # row=None is the scalar (batch-1 logical) path: row 0, current_seq_len.
         # Explicit rows are the batch scheduler's per-slot staging (seq_lens[row]).
