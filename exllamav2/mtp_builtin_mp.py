@@ -27,21 +27,26 @@ import torch
 class BuiltinMTPMPAdapter:
 
     def __init__(self, drafter, pg):
+        import inspect
         self.d = drafter
         self.pg = pg
         self.is_dflash = False
         self.is_builtin = True
         self.num_draft_tokens = drafter.num_draft_tokens
         self.backbone_hidden_size = drafter.hidden_size
+        # Append-capable prefill (prompt-cache reuse/restore prefills only the
+        # suffix at its absolute start position). Qwen3.5 chain: yes; Qwen4-Exp: no.
+        self._prefill_append = "start_pos" in inspect.signature(drafter.prefill).parameters
 
     # -------------------------------------------------- driver protocol
 
     def observe_tokens(self, ids):
-        # Greedy chain: no sparse-head subset to refresh.
-        pass
+        if hasattr(self.d, "observe_tokens"):
+            self.d.observe_tokens(ids)
 
     def refresh_sparse_head(self):
-        pass
+        if hasattr(self.d, "refresh_sparse_head"):
+            self.d.refresh_sparse_head()
 
     def gather_target(self, pg):
         return 0
@@ -49,8 +54,11 @@ class BuiltinMTPMPAdapter:
     def gather_target_batch(self, rows):
         return 0
 
-    def prefill_target(self, ids, states):
-        self.d.prefill(ids, states)
+    def prefill_target(self, ids, states, start_pos: int = 0):
+        if start_pos and self._prefill_append:
+            self.d.prefill(ids, states, start_pos)
+        else:
+            self.d.prefill(ids, states)
 
     def draft_window(self, base_tok, base_state, pos, num_tokens):
         return self.d.draft_window(base_tok, base_state, pos, num_tokens)
@@ -79,11 +87,22 @@ class BuiltinMTPMPAdapter:
     def commit_batch(self, rows, ids_list, states_list, pos_list):
         self.d.commit_batch(rows, ids_list, states_list, pos_list)
 
-    def prefill_target_row(self, row, ids, states):
-        self.d.prefill_row(row, ids, states)
+    def prefill_target_row(self, row, ids, states, start_pos: int = 0):
+        self.d.prefill_row(row, ids, states, start_pos)
 
     def reset_row(self, row):
         self.d.reset_row(row)
 
     def trim_row(self, row, n):
         self.d.rewind_row(row, n)
+
+    # ---------------------------------------------------- lineage save / restore
+
+    def export_row(self, row):
+        if hasattr(self.d, "export_row"):
+            return self.d.export_row(row)
+        return None
+
+    def import_row(self, row, st, p):
+        if hasattr(self.d, "import_row"):
+            self.d.import_row(row, st, p)

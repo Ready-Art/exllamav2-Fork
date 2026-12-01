@@ -116,7 +116,7 @@ class MTPMPDriver:
 
     # ------------------------------------------------------------------ begin
     def begin(self, prompt_ids: torch.Tensor, prefill_logits, prefill_state,
-              aux=None, aux_p0: int = 0):
+              aux=None, aux_p0: int = 0, prefill_start: int = 0):
         """Seed the base from a prefill ``forward_state`` result.
 
         ``pg.forward_state(prompt_ids, ...)`` caches the whole prompt and returns the
@@ -138,8 +138,12 @@ class MTPMPDriver:
             self.d.observe_tokens(prompt_ids)
             self.d.refresh_sparse_head()
         # Built-in MTP (own draft KV): seed the drafter from the prefill row states.
+        # prefill_state covers only the tokens prefilled THIS job -- on a prompt-cache
+        # hit/restore that is the suffix at absolute position prefill_start, so the
+        # ids slice must match it (the committed prefix's own KV stays / is restored).
         if hasattr(self.d, "prefill_target"):
-            self.d.prefill_target(prompt_ids, prefill_state.float().cpu())
+            self.d.prefill_target(prompt_ids[:, prefill_start:],
+                                  prefill_state.float().cpu(), prefill_start)
         self.tokens = prompt_ids[0].tolist()
         n = len(self.tokens)
         # prefill_state is (1, n_prompt, H): the state is captured before the
@@ -683,14 +687,17 @@ class MTPMPBatchDriver:
 
     def begin_row(self, r: int, prompt_ids: torch.Tensor, logits, state,
                   settings=None, tokenizer=None, seq_ids=None, ban_tokens=None,
-                  full_states=None):
+                  full_states=None, prefill_start: int = 0):
         """Arm row r after its prefill. ``logits``/``state`` are the prefill's last-row
         outputs (None forces the heal recommit). The first bonus is decided here and
         queued for emission; its KV is committed by the first verify round (mode B).
-        ``full_states`` (1, L, H) per-position target states prefills the built-in
-        drafter's own row KV (the assistant drafter gathers KV instead)."""
+        ``full_states`` (1, S, H) per-position target states prefills the built-in
+        drafter's own row KV (the assistant drafter gathers KV instead). The states
+        cover only the tokens prefilled THIS job: on a prompt-cache hit/clone/restore
+        that is the suffix at absolute position ``prefill_start``."""
         if full_states is not None and hasattr(self.drafter, "prefill_target_row"):
-            self.drafter.prefill_target_row(r, prompt_ids, full_states.float().cpu())
+            self.drafter.prefill_target_row(r, prompt_ids[:, prefill_start:],
+                                            full_states.float().cpu(), prefill_start)
         # Sparse draft head: count the prompt's tokens and rebuild the subset at this
         # job boundary (never mid-round). A changed subset invalidates the captured
         # batch draft graphs; they recapture lazily on the next round. Other active

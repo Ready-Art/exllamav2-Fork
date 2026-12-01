@@ -238,6 +238,10 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 # Prompt-boundary prompt cache: save this rank's SWA ring + bookkeeping.
                 ctx["ring_backup"] = _clone_swa_ring(ctx["cache"])
                 ctx["ring_backup_wb"] = ctx["cache"].window_beg
+                if getattr(ctx["cache"], "gdn_conv_states", None):
+                    ctx.setdefault("gdn_backup_rows", {})[0] = (
+                        ctx["cache"].current_seq_len,
+                        _clone_gdn_snapshot(ctx["cache"], 0))
                 conn.send(("ok", None))
             elif cmd == "ring-restore":
                 # Restore the saved ring and rewind to the snapshot position. Exact:
@@ -282,11 +286,35 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
             elif cmd == "set-seqlen-row":
                 ctx["cache"].seq_lens[args[0]] = args[1]
                 conn.send(("ok", None))
+            elif cmd == "gdn-trim":
+                # Job-end hybrid overshoot trim: rewind the scalar GDN state to n
+                # using the LAST verify window (bookkeeping preserved, flag re-armed).
+                _c = ctx["cache"]
+                if getattr(_c, "gdn_stage", None) and _c.gdn_stage_len > 0:
+                    _c.gdn_staging = True
+                    ctx["model"].gdn_rewind_to(_c, args[0])
+                _c.current_seq_len = args[0]
+                conn.send(("ok", None))
+            elif cmd == "gdn-trim-row":
+                _c = ctx["cache"]
+                _r, _n = args
+                if getattr(_c, "gdn_stage", None) and _c.gdn_stage_len > 0:
+                    _sl = list(_c.seq_lens)
+                    _sl[_r] = _n
+                    _c.gdn_staging = True
+                    ctx["model"].gdn_rewind_to_rows(_c, _sl)
+                _c.seq_lens[_r] = _n
+                conn.send(("ok", None))
             elif cmd == "reset-row":
                 # Full reset of ONE slot (new lineage): position + ring origin zeroed.
                 # Ring content beyond the (zero) valid prefix is never read.
-                ctx["cache"].seq_lens[args[0]] = 0
-                ctx["cache"].window_begs[args[0]] = 0
+                _c = ctx["cache"]
+                _c.seq_lens[args[0]] = 0
+                _c.window_begs[args[0]] = 0
+                # Hybrid GDN: the recurrent state is destructive -- a reused row
+                # MUST start from zero state, not the previous lineage's frontier.
+                if getattr(_c, "gdn_conv_states", None):
+                    _reset_gdn_row(_c, args[0])
                 conn.send(("ok", None))
             elif cmd == "truncate-row":
                 # Partial prefix reuse: rewind ONE slot to position p (>= its ring
@@ -310,7 +338,7 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                         kc, vc = cache.key_states[l], cache.value_states[l]
                         if kc is None:
                             continue
-                        if kc.shape[1] == cache.kv_state_size:
+                        if kc.shape[1] == getattr(cache, "kv_state_size", 0):
                             kc[dst, :n].copy_(kc[src, :n])
                             vc[dst, :n].copy_(vc[src, :n])
                         else:
@@ -325,6 +353,11 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                         vs[dst, :p].copy_(vs[src, :p])
                 cache.seq_lens[dst] = p
                 cache.window_begs[dst] = wb
+                if getattr(cache, "gdn_conv_states", None):
+                    snap = ctx.get("gdn_backup_rows", {}).get(src)
+                    assert snap is not None and snap[0] == p, \
+                        "hybrid clone: no GDN prompt-boundary snapshot at clone position"
+                    _restore_gdn_snapshot(cache, dst, snap[1])
                 _requant_shadow_row(cache, dst, p)
                 conn.send(("ok", None))
             elif cmd == "kv-pack-batch":
@@ -337,6 +370,13 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 backups = ctx.setdefault("ring_backup_rows", {})
                 backups[r] = _clone_swa_ring(ctx["cache"].row_view(r))
                 ctx.setdefault("ring_backup_rows_wb", {})[r] = ctx["cache"].window_begs[r]
+                # Hybrid: the GDN recurrent state at the prompt boundary is the
+                # only restorable state below the row's frontier -- snapshot it
+                # for cross-slot clones (the SWA ring is empty on hybrids).
+                if getattr(ctx["cache"], "gdn_conv_states", None):
+                    ctx.setdefault("gdn_backup_rows", {})[r] = (
+                        ctx["cache"].seq_lens[r],
+                        _clone_gdn_snapshot(ctx["cache"], r))
                 conn.send(("ok", None))
             elif cmd == "ring-restore-row":
                 r, seq = args
@@ -369,6 +409,7 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                     continue
                 ctx.setdefault("cold_bundles", {})[entry_id] = (store, meta)
                 snap_bytes = _detach_ring_snapshot(ctx, row, entry_id)
+                snap_bytes += _detach_gdn_snapshot(ctx, row, entry_id)
                 conn.send(("ok", (meta, store.numel() * store.element_size(), snap_bytes)))
             elif cmd == "restore-row":
                 # H2D a stored offload bundle back into ONE idle row, truncated to
@@ -382,6 +423,21 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 _requant_shadow_row(ctx["cache"], row, p)
                 if attach_snapshot:
                     _attach_ring_snapshot(ctx, row, entry_id)
+                    gsnap = ctx.get("gdn_backup_cold", {}).pop(entry_id, None)
+                    if gsnap is not None:
+                        ctx.setdefault("gdn_backup_rows", {})[row] = gsnap
+                conn.send(("ok", None))
+            elif cmd == "gdn-restore-row":
+                # Hybrid prompt-boundary restore: copy the row's GDN snapshot back
+                # into the live recurrent state; K/V above seq is ignored via seq_lens.
+                r, seq = args
+                snap = ctx.get("gdn_backup_rows", {}).get(r)
+                assert snap is not None and snap[0] == seq, \
+                    "gdn-restore-row: no snapshot at the requested boundary"
+                _restore_gdn_snapshot(ctx["cache"], r, snap[1])
+                ctx["cache"].seq_lens[r] = seq
+                if ctx["cache"].batch_size == 1:
+                    ctx["cache"].current_seq_len = seq
                 conn.send(("ok", None))
             elif cmd == "drop-cold-bundle":
                 # Free one offloaded lineage's worker-local storage + detached ring
@@ -389,6 +445,7 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 entry_id = args[0]
                 ctx.get("cold_bundles", {}).pop(entry_id, None)
                 ctx.get("ring_backup_cold", {}).pop(entry_id, None)
+                ctx.get("gdn_backup_cold", {}).pop(entry_id, None)
                 conn.send(("ok", None))
             elif cmd == "sync":
                 torch.cuda.synchronize()
@@ -581,6 +638,48 @@ def _restore_swa_ring(cache, backup, seq, wb):
     cache.window_beg = wb
 
 
+def _reset_gdn_row(cache, row):
+    """Zero ONE slot's hybrid GDN recurrent state (+ its one-token backup) for a
+    new lineage. The state tensors are inference tensors (load-time allocation);
+    these handlers run outside model.forward's InferenceMode scope."""
+    with torch.inference_mode():
+        for l, t in enumerate(cache.gdn_conv_states):
+            if t is None:
+                continue
+            t[row].zero_()
+            cache.gdn_ssm_states[l][row].zero_()
+            cache.gdn_conv_backup[l][row].zero_()
+            cache.gdn_ssm_backup[l][row].zero_()
+            cache.gdn_backup_pos[l] = -1
+
+
+def _clone_gdn_snapshot(cache, row):
+    """Prompt-boundary recurrent-state snapshot of ONE slot (GPU clones, one
+    buffer per row, replaced per job). The hybrid analogue of _clone_swa_ring:
+    the GDN state at the prompt end is the only recurrent state available below
+    the row's live frontier, and it is what a shared-prefix clone adopts."""
+    out = {}
+    with torch.inference_mode():
+        for l, t in enumerate(getattr(cache, "gdn_conv_states", []) or []):
+            if t is None:
+                continue
+            out[l] = (t[row].clone(), cache.gdn_ssm_states[l][row].clone())
+    return out
+
+
+def _restore_gdn_snapshot(cache, row, snap):
+    """Copy a prompt-boundary GDN snapshot into slot ``row`` (clone destination).
+    The one-token backup is invalidated -- the destination's next prefill/decode
+    re-stashes its own."""
+    with torch.inference_mode():
+        for l, (conv, ssm) in snap.items():
+            cache.gdn_conv_states[l][row].copy_(conv)
+            cache.gdn_ssm_states[l][row].copy_(ssm)
+            cache.gdn_conv_backup[l][row].zero_()
+            cache.gdn_ssm_backup[l][row].zero_()
+            cache.gdn_backup_pos[l] = -1
+
+
 # ---------------------------------------------------------------------------
 # Prompt-cache RAM offload (opt-in): row-level D2H / H2D of committed K/V.
 #
@@ -610,7 +709,7 @@ def _pack_row_offload(ctx, row, pos, wb):
     Transient pinned staging (freed once the caller clones the returned view),
     async copies + a single sync -- the kv-pack pattern."""
     cache = ctx["cache"]
-    ring = cache.kv_state_size
+    ring = getattr(cache, "kv_state_size", 0)
     n = max(0, min(pos - wb, ring))
     blocks = []
     total = 0
@@ -636,6 +735,19 @@ def _pack_row_offload(ctx, row, pos, wb):
         kh, hd = kc.shape[2], kc.shape[3]
         blocks.append((l, rows, kh, hd, "h"))
         total += 4 * rows * kh * hd
+    # Hybrid GDN recurrent state: the conv history + SSM state ARE the lineage's
+    # prefix state (destructive recurrence -- cannot be recomputed from a truncated
+    # K/V start). One row per layer; restored only at the bundle's full position.
+    for l, t in enumerate(getattr(cache, "gdn_conv_states", []) or []):
+        if t is None:
+            continue
+        blocks.append((l, 1, t.shape[1], t.shape[2], "gc"))
+        total += 2 * t.shape[1] * t.shape[2]
+    for l, t in enumerate(getattr(cache, "gdn_ssm_states", []) or []):
+        if t is None:
+            continue
+        blocks.append((l, 1, t.shape[1] * t.shape[2], t.shape[3], "gs"))
+        total += 4 * t.shape[1] * t.shape[2] * t.shape[3]
     # Transient pinned staging, freed once the caller clones the returned view.
     # NOT cached grow-only: a persistent page-locked buffer sized to the largest
     # context ever offloaded holds GBs/rank of unswappable host RAM for the whole
@@ -649,6 +761,10 @@ def _pack_row_offload(ctx, row, pos, wb):
             ki, vi, ks, vs = i8[l]
             srcs = (ki[row, :rows].view(torch.uint8), vi[row, :rows].view(torch.uint8),
                     ks[row, :rows].view(torch.uint8), vs[row, :rows].view(torch.uint8))
+        elif kind == "gc":
+            srcs = (cache.gdn_conv_states[l][row].view(torch.uint8),)
+        elif kind == "gs":
+            srcs = (cache.gdn_ssm_states[l][row].reshape(-1).view(torch.uint8),)
         else:
             srcs = (cache.key_states[l][row, :rows].view(torch.uint8),
                     cache.value_states[l][row, :rows].view(torch.uint8))
@@ -668,7 +784,7 @@ def _restore_row_offload(cache, row, flat, meta, p, wb):
     (the verified single-sequence path reads those, not the row lists)."""
     pos0, wb0, blocks = meta
     assert wb <= p <= pos0, f"restore_row_offload: bad position {p} (wb {wb}, pos0 {pos0})"
-    ring = cache.kv_state_size
+    ring = getattr(cache, "kv_state_size", 0)
     o = 0
     with torch.inference_mode():
         for (l, rows, kh, hd, kind) in blocks:
@@ -686,6 +802,21 @@ def _restore_row_offload(cache, row, flat, meta, p, wb):
                     vi[row, :take].copy_(v[:take], non_blocking = True)
                     ks[row, :take].copy_(sk[:take], non_blocking = True)
                     vs[row, :take].copy_(sv[:take], non_blocking = True)
+                continue
+            if kind == "gc":
+                # Recurrent state is the prefix state AT pos0 -- a truncated
+                # restore (p < pos0) cannot rewind it; the scheduler gates hybrid
+                # lineages to full-position restores.
+                assert p == pos0, "hybrid GDN restore requires the full bundle position"
+                nb = 2 * kh * hd
+                t = flat[o:o + nb].view(torch.half).view(kh, hd); o += nb
+                cache.gdn_conv_states[l][row].copy_(t, non_blocking = True)
+                cache.gdn_backup_pos[l] = -1
+                continue
+            if kind == "gs":
+                nb = 4 * kh * hd
+                t = flat[o:o + nb].view(torch.float32).view(kh, hd); o += nb
+                cache.gdn_ssm_states[l][row].view(kh, hd).copy_(t, non_blocking = True)
                 continue
             kc, vc = cache.key_states[l], cache.value_states[l]
             take = min(p - wb, rows) if kc.shape[1] == ring else min(p, rows)
@@ -724,6 +855,18 @@ def _detach_ring_snapshot(ctx, row, entry_id):
     cold[entry_id] = (backup, wb, seq)
     return sum(k.numel() * k.element_size() + v.numel() * v.element_size()
                for k, v in backup.values())
+
+
+def _detach_gdn_snapshot(ctx, row, entry_id):
+    """Move a row's prompt-boundary GDN snapshot into cold storage keyed by the
+    offload entry id (GPU tensors stay GPU-resident; one buffer per lineage)."""
+    backups = ctx.get("gdn_backup_rows", {})
+    if row not in backups:
+        return 0
+    snap = backups.pop(row)
+    ctx.setdefault("gdn_backup_cold", {})[entry_id] = snap
+    return sum(c.numel() * c.element_size() + s.numel() * s.element_size()
+               for c, s in snap[1].values())
 
 
 def _attach_ring_snapshot(ctx, row, entry_id):
@@ -1577,6 +1720,10 @@ class TPProcessGroup:
             w.send("ring-snapshot", None)
         self._ring_backup_local = _clone_swa_ring(self.cache)
         self._ring_backup_wb = self.cache.window_beg
+        if getattr(self.cache, "gdn_conv_states", None):
+            if getattr(self, "_gdn_backup_rows", None) is None:
+                self._gdn_backup_rows = {}
+            self._gdn_backup_rows[0] = (seq, _clone_gdn_snapshot(self.cache, 0))
         for device, w in sorted(self.workers.items()):
             w.recv()
         self._ring_backup_seq = seq
@@ -2338,6 +2485,44 @@ class TPProcessGroup:
         for device, w in sorted(self.workers.items()):
             w.recv()
         self.cache.seq_lens[row] = n
+        d = getattr(self, "mtp_drafter", None)
+        if d is not None and getattr(d, "is_builtin", False) and hasattr(d, "trim_row"):
+            d.trim_row(row, n)
+
+    def mtp_gdn_trim(self, n):
+        """Job-end hybrid trim (scalar): rewind the GDN recurrent state to the
+        emitted frontier using the last verify window, on every rank. The caller
+        bounds-checks n against the preserved window first."""
+        for device, w in sorted(self.workers.items()):
+            w.send("gdn-trim", (n,))
+        for device, w in sorted(self.workers.items()):
+            w.recv()
+        c = self.cache
+        if getattr(c, "gdn_stage", None) and c.gdn_stage_len > 0:
+            c.gdn_staging = True
+            self.model.gdn_rewind_to(c, n)
+        c.current_seq_len = n
+        d = getattr(self, "mtp_drafter", None)
+        if d is not None and getattr(d, "is_builtin", False):
+            d.trim(n)
+
+    def mtp_gdn_trim_row(self, row, n):
+        """Job-end hybrid trim (batch): one row; other rows rewind to their own
+        current positions (no-op replays / skipped by the row-rewind bounds)."""
+        for device, w in sorted(self.workers.items()):
+            w.send("gdn-trim-row", (row, n))
+        for device, w in sorted(self.workers.items()):
+            w.recv()
+        c = self.cache
+        if getattr(c, "gdn_stage", None) and c.gdn_stage_len > 0:
+            seq_lens = list(c.seq_lens)
+            seq_lens[row] = n
+            c.gdn_staging = True
+            self.model.gdn_rewind_to_rows(c, seq_lens)
+        c.seq_lens[row] = n
+        d = getattr(self, "mtp_drafter", None)
+        if d is not None and getattr(d, "is_builtin", False) and hasattr(d, "trim_row"):
+            d.trim_row(row, n)
 
     def mtp_reset_row(self, row):
         """Full reset of one slot (new lineage): position + ring origin + shadow row.
@@ -2347,6 +2532,8 @@ class TPProcessGroup:
             w.recv()
         self.cache.seq_lens[row] = 0
         self.cache.window_begs[row] = 0
+        if getattr(self.cache, "gdn_conv_states", None):
+            _reset_gdn_row(self.cache, row)
         self._reset_mtp_kv_row(row)
         self.abort_flag.clear()
 
@@ -2373,7 +2560,7 @@ class TPProcessGroup:
                 kc, vc = mc.key_states[l], mc.value_states[l]
                 if kc is None:
                     continue
-                if kc.shape[1] == mc.kv_state_size:
+                if kc.shape[1] == getattr(mc, "kv_state_size", 0):
                     n = p - wb
                     kc[dst, :n].copy_(kc[src, :n])
                     vc[dst, :n].copy_(vc[src, :n])
@@ -2387,6 +2574,16 @@ class TPProcessGroup:
                 vs[dst, :p].copy_(vs[src, :p])
         mc.seq_lens[dst] = p
         mc.window_begs[dst] = wb
+        if getattr(mc, "gdn_conv_states", None):
+            snap = getattr(self, "_gdn_backup_rows", {}).get(src)
+            assert snap is not None and snap[0] == p, \
+                "hybrid clone: no GDN prompt-boundary snapshot at clone position"
+            _restore_gdn_snapshot(mc, dst, snap[1])
+        # Built-in MTP: the drafter's own KV is lineage state too -- clone the
+        # source row's committed prefix (truncated to p) into the destination.
+        d = getattr(self, "mtp_drafter", None)
+        if d is not None and getattr(d, "is_builtin", False):
+            d.import_row(dst, d.export_row(src), p)
         st = self._mtp_kv
         if st is not None and "fls" in st:
             # Re-zero dst's shadow first (its tail may hold a stale lineage; the
@@ -2466,6 +2663,10 @@ class TPProcessGroup:
             self._ring_backup_rows_seq = {}
         backups[row] = _clone_swa_ring(self.row_view(row))
         self._ring_backup_rows_wb[row] = self.cache.window_begs[row]
+        if getattr(self.cache, "gdn_conv_states", None):
+            if getattr(self, "_gdn_backup_rows", None) is None:
+                self._gdn_backup_rows = {}
+            self._gdn_backup_rows[row] = (seq, _clone_gdn_snapshot(self.cache, row))
         for device, w in sorted(self.workers.items()):
             w.recv()
         self._ring_backup_rows_seq[row] = seq
@@ -2486,6 +2687,29 @@ class TPProcessGroup:
         for device, w in sorted(self.workers.items()):
             w.recv()
         self._reset_mtp_kv_row(row)
+        return True
+
+    def restore_prompt_gdn_row(self, row, seq):
+        """Hybrid prompt-boundary restore: copy the row's GDN prompt-boundary
+        snapshot back into the live recurrent state on every rank and rewind the
+        position bookkeeping to seq (full-attn K/V above seq is ignored via
+        seq_lens; the drafter's own KV trims to seq). Returns False when no
+        snapshot exists for exactly this position. The analogue of
+        restore_prompt_ring_row for recurrent backbones."""
+        backups = getattr(self, "_gdn_backup_rows", None)
+        if backups is None or row not in backups or backups[row][0] != seq:
+            return False
+        for device, w in sorted(self.workers.items()):
+            w.send("gdn-restore-row", (row, seq))
+        _restore_gdn_snapshot(self.cache, row, backups[row][1])
+        self.cache.seq_lens[row] = seq
+        if self.cache.batch_size == 1:
+            self.cache.current_seq_len = seq
+        d = getattr(self, "mtp_drafter", None)
+        if d is not None and getattr(d, "is_builtin", False) and hasattr(d, "trim_row"):
+            d.trim_row(row, seq)
+        for device, w in sorted(self.workers.items()):
+            w.recv()
         return True
 
     # ------------------------------------------------------------------ prompt-cache RAM offload
@@ -2557,12 +2781,31 @@ class TPProcessGroup:
             local_snap_bytes = sum(
                 k.numel() * k.element_size() + v.numel() * v.element_size()
                 for k, v in local_snap[0].values())
+        # Hybrid GDN prompt-boundary snapshot travels with the lineage too.
+        local_gdn = None
+        local_gdn_bytes = 0
+        gbackups = getattr(self, "_gdn_backup_rows", None)
+        if gbackups is not None and row in gbackups:
+            local_gdn = gbackups.pop(row)
+            local_gdn_bytes = sum(
+                c.numel() * c.element_size() + s.numel() * s.element_size()
+                for c, s in local_gdn[1].values())
 
         shadow = self._save_shadow_row(row)
         shadow_bytes = 0
         if shadow is not None:
             shadow_bytes = sum(t.numel() * t.element_size()
                                for t in shadow.values() if torch.is_tensor(t))
+        # Built-in MTP: the drafter's own KV row travels with the lineage (master-
+        # local, like the ring snapshot -- the drafter runs on the master alone).
+        builtin = None
+        builtin_bytes = 0
+        d = getattr(self, "mtp_drafter", None)
+        if d is not None and getattr(d, "is_builtin", False):
+            builtin = d.export_row(row)
+            if builtin is not None:
+                builtin_bytes = sum(t.numel() * t.element_size()
+                                    for t in builtin.values() if torch.is_tensor(t))
         return {
             "entry_id": entry_id,
             "ranks": metas,
@@ -2571,8 +2814,11 @@ class TPProcessGroup:
             "pos": pos,
             "wb": wb,
             "local_snap": local_snap,
+            "local_gdn": local_gdn,
             "shadow": shadow,
-            "bytes": nbytes + snap_bytes + local_snap_bytes + shadow_bytes,
+            "builtin": builtin,
+            "bytes": nbytes + snap_bytes + local_snap_bytes + local_gdn_bytes
+                     + shadow_bytes + builtin_bytes,
         }
 
     def restore_row(self, row, bundle, p = None, attach_snapshot = False):
@@ -2607,7 +2853,15 @@ class TPProcessGroup:
                 self._ring_backup_wb = swb
                 self._ring_backup_seq = sseq if sseq is not None else -1
             bundle["local_snap"] = None   # ownership moved to the row
+        if attach_snapshot and bundle.get("local_gdn") is not None:
+            if getattr(self, "_gdn_backup_rows", None) is None:
+                self._gdn_backup_rows = {}
+            self._gdn_backup_rows[row] = bundle["local_gdn"]
+            bundle["local_gdn"] = None
         self._restore_shadow_row(row, bundle.get("shadow"), p)
+        d = getattr(self, "mtp_drafter", None)
+        if d is not None and getattr(d, "is_builtin", False):
+            d.import_row(row, bundle.get("builtin"), p)
         for device, w in sorted(self.workers.items()):
             w.recv()
         return True
@@ -2630,7 +2884,9 @@ class TPProcessGroup:
                     pass
         bundle["master_flat"] = None
         bundle["local_snap"] = None
+        bundle["local_gdn"] = None
         bundle["shadow"] = None
+        bundle["builtin"] = None
 
     def _save_shadow_row(self, row):
         """D2H the MTP drafter's joined shadow prefix for one row (the gathered

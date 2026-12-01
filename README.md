@@ -27,12 +27,14 @@ Licensed under the same MIT license as upstream; all original credit to
 > finished, tuned product.
 
 - **Model compatibility:** built and tested end-to-end on
-  **[Gemma-4-31B-IT](https://huggingface.co/ReadyArt/Gemma-4-31B-IT-EXL2-6.0BPW-HB16)** only.
-  **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (hybrid gated-delta-net backbone)
-  is a **work in progress and still not usable**: base decoding has been made coherent on a
-  real quantized checkpoint, but the hybrid backbone runs eager (no CUDA graphs / fused decode
-  kernel yet), built-in MTP and multi-batch do not work, and generation tok/s is far below
-  target. **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** and
+  **[Gemma-4-31B-IT](https://huggingface.co/ReadyArt/Gemma-4-31B-IT-EXL2-6.0BPW-HB16)** and
+  **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (hybrid gated-delta-net backbone).
+  Qwen3.8-27B is **fully supported** on the primary MP path: fused GDN delta-scan CUDA kernel,
+  hybrid CUDA graphs, built-in MTP with batch 1–4, INT8 KV (target + drafter), INT8 drafter
+  weights, sparse draft head, prompt-cache RAM offload, and the priority scheduler with
+  mid-prefill preemption — all verified on a real EXL2.5 quantized checkpoint (greedy parity
+  vs plain decode at B=1; see [Qwen3.8-27B](#qwen38-27b--qwen35-hybrid-backbone)).
+  **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** and
   **[Gemma-4-26B-A4B-it](https://huggingface.co/google/gemma-4-26B-A4B-it)** are **not yet
   implemented** (planned for a future release). Other EXL2 models *should* work; other
   architectures are untested here — verify correctness yourself.
@@ -115,10 +117,10 @@ MTP drafter (939 MB): [google/gemma-4-31B-it-assistant](https://huggingface.co/g
 | **MTP speculative decoding** | A Gemma-4 *assistant* drafter proposes a window of tokens; the target verifies them in one forward. Works with TP and MP, greedy and sampled. |
 | **EXL2.5 quantization format** | Per-tensor opt-in upgrades: uniform-bit fast-path GEMM (Ampere-optimized, 16-row cap), Hadamard incoherence + AWQ channel protection for lower quant error at the same bpw. Plain EXL2 models run unchanged. See [EXL2.5](#exl25-quantization-format). |
 | **Gemma-4-31B-IT support** | Text-only. Two attention geometries (head_dim 256 sliding / 512 full), `k_eq_v` layers, proportional RoPE, per-layer norms. |
-| **Qwen3.8-27B support (work in progress — not yet usable)** | Text-only hybrid backbone: gated delta net (linear attention) + output-gated full attention, TP/MP. Base decoding made coherent on the real checkpoint (FP16 + INT8 KV), but **not usable yet**: eager hybrid decode (no graphs/fused kernel), built-in MTP and multi-batch broken, gen tok/s far below target. See [Experimental features](#experimental-features). |
+| **Qwen3.8-27B support** | Text-only hybrid backbone: gated delta net (linear attention) + output-gated full attention, TP/MP. **Fully supported**: fused GDN delta-scan CUDA kernel, hybrid MP CUDA graphs, built-in MTP with batch 1–4, INT8 KV (target + drafter), INT8 drafter weights, sparse draft head, prompt-cache RAM offload with hybrid GDN state, priority scheduler + mid-prefill preemption. Verified on a real EXL2.5 checkpoint (B=1 greedy parity vs plain decode). See [Qwen3.8-27B](#qwen38-27b--qwen35-hybrid-backbone). |
 | **Qwen3.8-Flash-Next support (not yet implemented)** | Planned: text-only `qwen4_exp` — 4-stream hyper-connections, gated delta net + QSA indexed sparse attention, 512-expert MoE + sigmoid shared expert, PLE hashed n-gram embeddings, built-in MTP. **Not yet implemented in this release.** |
 | **Gemma-4-26B-A4B support (not yet implemented)** | Planned: Gemma-4 attention (SWA hd256 / full hd512 `k_eq_v`) plus a parallel per-layer MoE block (128 experts top-8, dense MLP branch). **Not yet implemented in this release.** |
-| **Built-in MTP on MP** | The built-in drafters (Qwen3.5/3.8 and Flash-Next) run on the MP path through `BuiltinMTPMPAdapter`: own draft KV on the master rank, target GDN/PLE verify state staged and restored by the distributed rewind. Greedy chain; sampled acceptance resamples from verified target logits. Single-sequence (`max_batch_size 1`). **Currently does not produce correct output on the real Qwen3.8-27B checkpoint (long-generation state corruption) — disable drafting; fix planned.** |
+| **Built-in MTP on MP** | The built-in drafters (Qwen3.5/3.8 and Flash-Next) run on the MP path through `BuiltinMTPMPAdapter`: own draft KV on the master rank, target GDN/PLE verify state staged and restored by the distributed rewind. Greedy chain; sampled acceptance resamples from verified target logits. Qwen3.8-27B: **batch 1–4** (per-row draft KV + per-row GDN staging/rewind, batched FlashInfer drafter decode), with `sparse_draft_head`, `mtp_int8_weights` and `mtp_int8_kv` all supported. Flash-Next stays single-sequence. |
 | **Sliding-window + TP KV cache** | Ring buffers for sliding layers make long context fit (≈22.5 GB instead of ≈236 GB at 256k for Gemma-4-31B). |
 | **TP CUDA graphs** | Whole-step decode/verify graphs remove per-op launch latency on the tensor-parallel path. |
 | **FlashInfer attention** | head_dim 512 on every path on sm86 — paged decode (incl. CUDA-graph mode), single-token decode, prefill. |
@@ -395,7 +397,7 @@ All three are opt-in on the **MP + MTP** path and validated on the test rig; the
 (batch size 1, no offload, MTP drafting) is the verified single-job path. Configuration details
 live in the [TabbyAPI fork docs](https://github.com/Ready-Art/tabbyAPI-Fork/blob/ReadyArt/docs/11.-ReadyArt-ExLlamaV2-Fork.md).
 
-### Qwen3.8-27B / Qwen3.5 hybrid backbone (WORK IN PROGRESS — not yet usable)
+### Qwen3.8-27B / Qwen3.5 hybrid backbone
 
 Support for **[Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (architecture
 `Qwen3_5ForConditionalGeneration`, text-only). This is a **hybrid linear-attention backbone**,
@@ -404,10 +406,12 @@ structurally different from Gemma-4:
 - **64 layers**: 3× *gated delta net* (linear attention) then 1× output-gated full attention,
   repeating (16 full-attention layers). The delta-net layers carry **no K/V cache** — a depthwise
   short-conv state (last 3 raw inputs/channel) plus a fp32 recurrent state per value head
-  (`ExLlamaV2GatedDeltaNet`, `exllamav2/gdn.py`). The delta-rule scan is pure torch (chunked
-  prefill + per-token decode), ported from the HF Qwen3.5/Qwen3-Next reference and cross-checked
-  bit-exact against it; **no Triton, no trellis**. A CUDA C++ decode kernel is the follow-up
-  perf lever.
+  (`ExLlamaV2GatedDeltaNet`, `exllamav2/gdn.py`). The delta-rule scan was ported from the HF
+  Qwen3.5/Qwen3-Next reference and cross-checked bit-exact against it; **no Triton, no trellis**.
+  Decode/verify runs a **fused CUDA C++ delta-scan kernel** (`exllamav2_ext/cuda/gdn_scan.cu`,
+  one block per (batch, value-head), state column in registers, in-kernel l2norm; ~29× the torch
+  scan at T=4). Chunked torch remains for long prefill (T>64) and as the `EXL2_GDN_CUDA=0`
+  fallback.
 - **Full-attention layers**: output-gated q (`q_proj` 2× wide, sigmoid gate), per-head q/k RMSNorm
   (zero-centered `1+w`), partial NEOX RoPE (64 of 256 dims, theta 1e7).
 - **Hybrid cache** (`ExLlamaV2Cache_Hybrid`): FP16 K/V on full layers + conv/recurrent state on
@@ -416,33 +420,46 @@ structurally different from Gemma-4:
 - **TP/MP**: the delta net shards by value-head groups (the recurrence is per-head independent, so
   ranks never exchange recurrent state); q/k shard by key heads, `out_proj` is row-parallel. The
   multiprocess (`mp`) backend runs with a replicated residual (`tp_no_seqpar`); layers whose KV-head
-  count is below the world size replicate on every rank. CUDA graphs are disabled for hybrid
-  (eager delta-net ops). Single-process (`sp`) TP is not wired for the hybrid backbone.
+  count is below the world size replicate on every rank. **Hybrid MP CUDA graphs are enabled**
+  (decode + verify): the GDN reset/restore branches are host-decided outside the captured region,
+  capture warmup snapshots/restores the cumulative recurrent state, and restore-needed rounds run
+  eager. Single-process (`sp`) TP is not wired for the hybrid backbone.
 - **Built-in MTP on MP** (`exllamav2/mtp_qwen35.py` + `mtp_builtin_mp.py`): the drafter is a single
   decoder layer shipped inside the checkpoint (`mtp.*`). Enable with `draft_model.draft_mode: mtp`
   and **no** `draft_model_name`. On MP it runs on the master rank behind `BuiltinMTPMPAdapter`;
   the target's GDN verify state is staged on every rank and restored exactly by the distributed
-  rewind. Greedy draft chain (sampled acceptance resamples from verified target logits);
-  single-sequence (`max_batch_size 1`). The converter copies `mtp.*` through unquantized (fp16).
+  rewind. Greedy draft chain (sampled acceptance resamples from verified target logits).
+  **Batch 1–4**: per-row draft KV, per-row GDN staging/rewind, and one batched FlashInfer
+  decode per draft step across all rows. The drafter honors `draft_model.sparse_draft_head`
+  (frequency-subset vocab columns; scalar + batch), `draft_model.mtp_int8_weights` (INT8 GEMVs,
+  m≤8) and `draft_model.mtp_int8_kv` (INT8 copy of its own KV read by the int8 flash-decode
+  kernel on T=1 steps). The converter copies `mtp.*` through unquantized (fp16).
 - **Converter**: `convert_exl2.py` handles the delta-net projections (`in_proj_q/k/v/z`, `out_proj`
   quantized; `in_proj_b/a` fp16), the raw conv/`A_log`/`dt_bias`/norm tensors, and the `mtp.*`
   passthrough. EXL2.5 (uniform bits, no trellis) is the intended quant format. Vision tower
   (`model.visual.*`) is skipped, same policy as Gemma-4.
 
-**Status: work in progress — not yet usable.** Delta-rule math is bit-exact vs HF, and
-real-checkpoint base decoding has been made coherent (single-GPU/autosplit and TP/MP, FP16 and
-INT8 KV; per-position logit parity cos ≈0.999 vs HF). But the model is **not usable for
-generation yet**:
+**Status: fully supported on the MP path.** Delta-rule math is bit-exact vs HF; real-checkpoint
+decoding is coherent (single-GPU/autosplit and TP/MP, FP16 and INT8 KV; per-position logit parity
+cos ≈0.999 vs HF). Verified on a real EXL2.5 6-bit quantized checkpoint
+(`Qwen3.8-27B-EXL25-6U-HAD-AWQ-HB16`, 4× RTX 3090, 200 W cap):
 
-- **Generation speed is far below target.** The hybrid backbone runs eager — no CUDA graphs and
-  no fused delta-net decode kernel yet — so gen tok/s is low.
-- **Built-in MTP does not work** — the MP verify/rewind corrupts the recurrent state over long
-  generations and degenerates. Disable drafting (`draft_mode: disabled`) for correct output.
-- **Multi-batch decoding (batch size > 1) does not work** for the hybrid backbone / built-in MTP.
-  Use `max_batch_size: 1`.
+- **Built-in MTP, batch 1–4.** B=1 greedy output matches plain decode token-for-token (200/200)
+  with `kv_cache_int8`, `mtp_int8_weights`, `mtp_int8_kv` and `sparse_draft_head` all enabled;
+  B=2/3/4 concurrent streams are coherent (B=3 greedy-exact; B=2/4 show occasional late
+  near-tie token cascades from fp16/INT8 batch rounding — the sampling distribution stays
+  target-exact). Sampled (temp>0) generation works via probabilistic acceptance.
+- **Prompt cache + RAM offload.** Continuations reuse the cached prefix (no re-prefill);
+  cross-slot clones share a long prompt via the GDN prompt-boundary snapshot; idle lineages
+  tier to host RAM and cold-restore, including thought-stripped / re-rendered continuations
+  (boundary rewind). The recurrent state cannot be truncated, so prompts diverging *inside*
+  the cached prompt reset and re-prefill (correctness-first).
+- **Priority scheduler + mid-prefill preemption** verified under contention (long multi-chunk
+  prefill + short arrivals admitted between chunks; per-row GDN staging keeps every row exact).
 
-These are planned for a future update. Quantize with `convert_exl2.py` (e.g. EXL2.5 uniform
-bits, fp16 head).
+Remaining perf headroom is structural: the verify forward (quant GEMM + collectives + attention)
+dominates the MTP round at long context. Quantize with `convert_exl2.py` (e.g. EXL2.5 uniform
+bits, fp16 head — the MP path requires an fp16 `lm_head`, HB16).
 
 ### Qwen3.8-Flash-Next (NOT YET IMPLEMENTED — planned)
 
@@ -546,6 +563,13 @@ server** (master + all workers), enforced by the scheduler's cold store with LRU
 Thought-stripped and long conversations restore their document via the prompt-boundary ring
 snapshot. Failure-soft: a failed restore drops the entry and re-prefills.
 
+**Built-in Qwen3.5/Qwen3.8 MTP is supported**: the bundle carries the drafter's own-KV row
+and, for hybrid GDN backbones, the recurrent state (live frontier + prompt-boundary
+snapshot) on every rank. Hybrid lineages restore at their full committed position or rewind
+to the prompt-boundary GDN snapshot (drift-robust continuations); the recurrent state cannot
+be truncated, so prompts diverging inside the cached prompt reset and re-prefill. DFlash
+drafting is not supported.
+
 Through TabbyAPI: `model.prompt_cache_offload: true` + `model.prompt_cache_ram_limit_mb`.
 Kill switch `EXL2_PROMPT_OFFLOAD=0`; decision logging `EXL2_OFFLOAD_DEBUG=1`. `cache_size` stays
 the per-row VRAM depth — RAM extends the *number* of cached lineages, not a single
@@ -593,7 +617,8 @@ Through TabbyAPI: `model.kv_cache_int8: true` (sets `EXL2_KV_INT8`). Default off
 
 ### INT8 MTP drafter (opt-in, default fp16)
 
-Two independent gates for the MTP assistant drafter:
+Two independent gates for the MTP drafter — the assistant drafter **and the built-in
+Qwen3.5/Qwen3.8 drafter** (`mtp_qwen35.py`):
 
 - **`EXL2_MTP_INT8_W`** — weight-only INT8 GEMVs (per-output-row symmetric INT8 + fp16
   scales, custom warp-per-row CUDA kernel; no Triton). Halves the drafter's weight-read
@@ -609,6 +634,13 @@ Two independent gates for the MTP assistant drafter:
   currently a touch slower than FlashInfer fp16 (−3% generation; kernel tuning pending) —
   the long-context payoff is the halved KV read. **Both gates together: +9.5%**
   acceptance-normalized at 25k.
+
+**Built-in drafter semantics:** `mtp_int8_weights` quantizes the `mtp.*` matrices + the
+full head (prefill passes with >8 rows stay fp16); `mtp_int8_kv` keeps an INT8 copy of the
+drafter's **own** KV (quantized on every write, read by `int8_decode` on the T=1 draft
+steps; multi-token prefill/commit attention stays fp16) — it *adds* ~50% of the own-KV
+VRAM, unlike the assistant's gathered-shadow replacement. Both work scalar and batched,
+and compose with `sparse_draft_head` (the subset GEMM goes INT8 too).
 
 Through TabbyAPI: `draft_model.mtp_int8_weights: true` / `draft_model.mtp_int8_kv: true`.
 Both default off; fp16 paths are unchanged when disabled.
@@ -703,9 +735,11 @@ that repeatedly FULLY re-prefill from scratch (tracked by prompt fingerprint —
 length bucket, no API-key tracking) are deprioritized and held briefly; re-rendered last
 replies take the partial-reuse paths and never count. Aging bounds starvation. Through
 TabbyAPI: `model.priority_queue: true` (+ `batch_window_ms`, `reprocess_*` options). Default
-off. Mid-prefill preemption (`priority_preempt`, **default off**, opt-in) admits short jobs
-between the chunks of a running long prefill; the earlier slot-reuse crash chain is fixed
-(a slot is free only when it holds no job) and verified under contention.
+off. Mid-prefill preemption (`priority_preempt`, alias `prompt_preempt`, **default off**,
+opt-in) admits short jobs between the chunks of a running long prefill; the earlier slot-reuse
+crash chain is fixed (a slot is free only when it holds no job) and verified under contention —
+including the hybrid Qwen3.8-27B backbone with built-in MTP (per-row GDN staging keeps every
+row's recurrent state exact across nested admissions).
 
 ### Engram (n-gram) table storage modes
 

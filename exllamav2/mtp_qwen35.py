@@ -32,9 +32,12 @@ if TYPE_CHECKING:
 # built by a draft-extend pass over the prompt (prefill) and advanced over
 # committed tokens (commit).
 #
-# Everything here is fp16 torch (the mtp.* tensors are copied through the
-# converter unquantized). Correctness first; quantizing the drafter and graphing
-# it are follow-ups.
+# The mtp.* tensors are copied through the converter unquantized (fp16). Opt-in
+# INT8 weight-only GEMVs (EXL2_MTP_INT8_W), an INT8 own-KV copy read by the
+# int8_decode kernel on T=1 draft steps (EXL2_MTP_INT8_KV), and a frequency-subset
+# sparse draft head (sparse_draft_head) mirror the assistant drafter's knobs;
+# verification always uses the target's full head, so the output distribution is
+# unaffected -- only the acceptance rate can move.
 # ---------------------------------------------------------------------------
 
 
@@ -73,6 +76,7 @@ class Qwen35MTPDrafter:
         num_draft_tokens: int = 3,
         max_seq_len: int | None = None,
         max_batch: int = 1,
+        sparse_head_columns: int = 0,
     ):
         self.model = model
         self.cfg = model.config
@@ -126,6 +130,45 @@ class Qwen35MTPDrafter:
                 st = STFile.open(fn, keymap=self.cfg.arch.keymap)
                 self._full_head = st.get_tensor(key, device=self.device).half()
 
+        # INT8 opt-ins (default OFF, fp16 path unchanged), same env flags as the
+        # assistant drafter:
+        #   EXL2_MTP_INT8_W  -- weight-only INT8 GEMVs (mtp_int8_gemm, m <= 8);
+        #                       fp16 originals kept for prefill (m > 8) + sparse
+        #                       head rebuild/probe.
+        #   EXL2_MTP_INT8_KV -- INT8 copy of the drafter's OWN K/V, read by the
+        #                       int8_decode kernel on the T=1 draft steps (halves
+        #                       the long-context own-KV read). fp16 stays the
+        #                       write path + the T>1 prefill/commit attention
+        #                       source; adds ~50% of the own-KV VRAM.
+        self._int8_w = os.environ.get("EXL2_MTP_INT8_W", "0") != "0"
+        self._int8_kv = os.environ.get("EXL2_MTP_INT8_KV", "0") != "0"
+        self._w8 = {}
+
+        # Sparse draft head (opt-in): frequency-subset vocab columns for the draft
+        # argmax; verification keeps the target's full head. Needs a full fp16 head
+        # on the drafter device (subset rebuild + miss-gate probe read it).
+        self.sparse = None
+        if sparse_head_columns > 0:
+            if self._full_head is None:
+                key = self.cfg.arch.lm_prefix + "lm_head.weight"
+                fn = self.cfg.tensor_file_map.get(key)
+                if fn is not None:
+                    st = STFile.open(fn, keymap=self.cfg.arch.keymap)
+                    self._full_head = st.get_tensor(key, device=self.device).half()
+            if self._full_head is not None:
+                from exllamav2.sparse_head import SparseHead, stats_key_for
+                self.sparse = SparseHead(
+                    self._full_head, sparse_head_columns,
+                    stats_key_for(getattr(self.cfg, "model_dir", "model"),
+                                  self._full_head.shape[0]),
+                    self.cfg.vocab_size, self.device, int8=self._int8_w)
+            else:
+                print("[mtp-builtin] sparse_draft_head needs an fp16 lm_head in the "
+                      "checkpoint; staying full head", flush=True)
+
+        if self._int8_w:
+            self._quantize_weights()
+
         # Own K/V cache for the single MTP attention layer. Allocated OUTSIDE
         # InferenceMode (mtp_drafter convention): __init__ runs under the loader's
         # mode, but the job thread mutates these in place -- inference tensors
@@ -137,6 +180,22 @@ class Qwen35MTPDrafter:
         with torch.inference_mode(False):
             self.k_cache = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.half, device=self.device)
             self.v_cache = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.half, device=self.device)
+            # INT8 own-KV copy (opt-in): quantized on every write, read by
+            # int8_decode on the T=1 draft steps. Per-(token,head) fp16 scales,
+            # same scheme as the target's INT8-primary KV.
+            self.k8 = self.v8 = self.ks = self.vs = None
+            self._i8_kvl = None
+            self._i8_po = self._i8_pl = None
+            if self._int8_kv:
+                self.k8 = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.int8, device=self.device)
+                self.v8 = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.int8, device=self.device)
+                self.ks = torch.zeros((max_batch, self.max_seq_len, self.nkv), dtype=torch.half, device=self.device)
+                self.vs = torch.zeros((max_batch, self.max_seq_len, self.nkv), dtype=torch.half, device=self.device)
+                self._i8_kvl = torch.zeros((max_batch,), dtype=torch.int32, device=self.device)
+                splits = max(8, min(256, self.max_seq_len // 512))
+                self._i8_splits = splits
+                self._i8_po = torch.empty((max_batch, splits, self.nq, self.hd), dtype=torch.float32, device=self.device)
+                self._i8_pl = torch.empty((max_batch, splits, self.nq, 2), dtype=torch.float32, device=self.device)
 
         # FlashInfer wrappers over the own-KV pages: batch-decode for the T=1
         # draft steps, paged-prefill (causal, lower-right) for prefill/commit.
@@ -214,7 +273,7 @@ class Qwen35MTPDrafter:
 
     def _head_logits(self, h: torch.Tensor) -> torch.Tensor:
         if getattr(self, "_full_head", None) is not None:
-            return F.linear(h.to(self._full_head.device), self._full_head).to(self.device)
+            return self._lin(h.to(self._full_head.device), self._full_head).to(self.device)
         head = self.model.modules[self.model.head_layer_idx]
         if head.q_handle is not None:
             # Quantized head: run through the module on its device.
@@ -222,6 +281,83 @@ class Qwen35MTPDrafter:
             return head.forward(hh).to(self.device)
         w = head.linear.weight if head.linear is not None else head.get_weight()
         return F.linear(h.to(w.device), w).to(self.device)
+
+    # -------------------------------------------------------------- INT8 / sparse
+
+    def _quantize_weights(self):
+        """Per-output-row symmetric INT8 + fp16 scale for every drafter GEMV
+        weight (assistant-drafter scheme). fp16 originals stay: prefill/commit
+        run m > 8 through them, and the sparse head rebuilds from the full head."""
+        from exllamav2.mtp_drafter import Gemma4AssistantDrafter
+        ws = [self.weights[k] for k in (
+            "mtp.fc.weight",
+            "mtp.layers.0.self_attn.q_proj.weight",
+            "mtp.layers.0.self_attn.k_proj.weight",
+            "mtp.layers.0.self_attn.v_proj.weight",
+            "mtp.layers.0.self_attn.o_proj.weight",
+            "mtp.layers.0.mlp.gate_proj.weight",
+            "mtp.layers.0.mlp.up_proj.weight",
+            "mtp.layers.0.mlp.down_proj.weight",
+        )]
+        if getattr(self, "_full_head", None) is not None:
+            ws.append(self._full_head)
+        with torch.inference_mode(False):
+            for w in ws:
+                self._w8[id(w)] = Gemma4AssistantDrafter._quant_rows(w)
+        print(f"[mtp-builtin] INT8 weight-only GEMVs enabled ({len(ws)} matrices)",
+              flush=True)
+
+    def _lin(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        """x @ w.t() with the INT8 weight-only kernel when quantized (m <= 8)."""
+        e = self._w8.get(id(w)) if self._int8_w else None
+        shp = x.shape
+        if e is None or x.numel() // shp[-1] > 8:
+            return F.linear(x, w)
+        return ext_c.mtp_int8_gemm(
+            x.reshape(-1, shp[-1]).contiguous(), e[0], e[1]).view(*shp[:-1], w.shape[0])
+
+    def _draft_logits(self, h: torch.Tensor) -> torch.Tensor:
+        """Draft-head logits: the sparse subset when active, else the full head.
+        Verification always uses the target's full head -- output is unaffected."""
+        sp = self.sparse
+        if sp is not None and sp.active:
+            return sp.logits(h)
+        return self._head_logits(h)
+
+    def _argmax_draft(self, logits: torch.Tensor) -> torch.Tensor:
+        tok = logits.argmax(dim=-1)
+        sp = self.sparse
+        if sp is not None and sp.active:
+            tok = sp.map_ids(tok)
+        return tok
+
+    def observe_tokens(self, ids: torch.Tensor):
+        if self.sparse is not None:
+            self.sparse.observe(ids)
+
+    def refresh_sparse_head(self):
+        """Job-boundary subset rebuild (driver begin/begin_row). A changed subset
+        invalidates captured draft graphs (the subset GEMM is baked into them)."""
+        if self.sparse is not None and self.sparse.rebuild():
+            self._draft_graphs.clear()
+
+    def _i8_attn_decode(self, q: torch.Tensor, kv_lens: list, row: int = None) -> torch.Tensor:
+        """INT8 own-KV flash-decode (T=1). q (B, nq, hd) normed + RoPE'd; per-row
+        KV prefix lengths. row=None: physical rows 0..B-1 (batched draft); else
+        the single physical cache row (scalar draft on a multi-batch cache)."""
+        B = q.shape[0]
+        if row is not None:
+            k8, v8 = self.k8[row:row + 1], self.v8[row:row + 1]
+            ks, vs = self.ks[row:row + 1], self.vs[row:row + 1]
+        else:
+            k8, v8, ks, vs = self.k8, self.v8, self.ks, self.vs
+        self._i8_kvl[:B].copy_(torch.tensor(kv_lens, dtype=torch.int32, device=self.device))
+        o = torch.empty(B, self.nq, self.hd, device=self.device, dtype=torch.half)
+        ext_c.int8_decode(q.contiguous(), k8, v8, ks, vs, o,
+                          self._i8_po[:B], self._i8_pl[:B], self._i8_kvl[:B],
+                          B, self.nq, self.nkv, self._i8_splits,
+                          self.hd ** -0.5, self.hd, none_tensor)
+        return o
 
     # -------------------------------------------------------------- MTP layer
 
@@ -237,9 +373,9 @@ class Qwen35MTPDrafter:
         residual = x
         xn = _rms_norm(x, w("mtp.layers.0.input_layernorm.weight"), self.eps)
 
-        q = F.linear(xn, w("mtp.layers.0.self_attn.q_proj.weight"))
-        k = F.linear(xn, w("mtp.layers.0.self_attn.k_proj.weight"))
-        v = F.linear(xn, w("mtp.layers.0.self_attn.v_proj.weight"))
+        q = self._lin(xn, w("mtp.layers.0.self_attn.q_proj.weight"))
+        k = self._lin(xn, w("mtp.layers.0.self_attn.k_proj.weight"))
+        v = self._lin(xn, w("mtp.layers.0.self_attn.v_proj.weight"))
 
         qg = q.view(B, T, self.nq, 2 * self.hd)
         q = qg[..., :self.hd].contiguous()
@@ -258,24 +394,32 @@ class Qwen35MTPDrafter:
         r = self._row
         self.k_cache[r, start_pos:start_pos + T] = k[0]
         self.v_cache[r, start_pos:start_pos + T] = v[0]
+        if self._int8_kv:
+            ext_c.kv_quant_chunk(k[0], v[0], self.k8[r:r + 1], self.v8[r:r + 1],
+                                 self.ks[r:r + 1], self.vs[r:r + 1],
+                                 start_pos, T, self.nkv, self.hd)
         kv_len = start_pos + T
         self.kv_len = max(self.kv_len, kv_len)
 
-        # Causal attention over own KV prefix (lower-right), FlashInfer over the
-        # paged view of the cache: one decode kernel per draft step, one paged
-        # prefill kernel for multi-token passes. GQA handled natively (no fp32
-        # upcast / repeat_interleave of the KV prefix).
-        ao = self._attn_own_kv(q, kv_len)            # (B, T, nq, hd) fp16
+        # Causal attention over own KV prefix (lower-right). T=1 draft steps read
+        # the INT8 copy when enabled (int8_decode, half the KV bytes); T>1
+        # prefill/commit passes use FlashInfer over the fp16 paged view. GQA
+        # handled natively (no fp32 upcast / repeat_interleave of the KV prefix).
+        if T == 1 and self._int8_kv:
+            ao = self._i8_attn_decode(q.view(B, self.nq, self.hd), [kv_len], row=r)
+            ao = ao.view(B, T, self.nq, self.hd)
+        else:
+            ao = self._attn_own_kv(q, kv_len)        # (B, T, nq, hd) fp16
         ao = ao * torch.sigmoid(gate)
         ao = ao.view(B, T, self.nq * self.hd)
-        attn_proj = F.linear(ao, w("mtp.layers.0.self_attn.o_proj.weight"))
+        attn_proj = self._lin(ao, w("mtp.layers.0.self_attn.o_proj.weight"))
         x = attn_proj + residual
 
         residual = x
         xn = _rms_norm(x, w("mtp.layers.0.post_attention_layernorm.weight"), self.eps)
-        g = F.linear(xn, w("mtp.layers.0.mlp.gate_proj.weight"))
-        u = F.linear(xn, w("mtp.layers.0.mlp.up_proj.weight"))
-        d = F.linear(F.silu(g) * u, w("mtp.layers.0.mlp.down_proj.weight"))
+        g = self._lin(xn, w("mtp.layers.0.mlp.gate_proj.weight"))
+        u = self._lin(xn, w("mtp.layers.0.mlp.up_proj.weight"))
+        d = self._lin(F.silu(g) * u, w("mtp.layers.0.mlp.down_proj.weight"))
         return d + residual
 
     def _fi_wrappers(self):
@@ -352,9 +496,9 @@ class Qwen35MTPDrafter:
         w = self._w
         residual = x
         xn = _rms_norm(x, w("mtp.layers.0.input_layernorm.weight"), self.eps)
-        q = F.linear(xn, w("mtp.layers.0.self_attn.q_proj.weight"))
-        k = F.linear(xn, w("mtp.layers.0.self_attn.k_proj.weight"))
-        v = F.linear(xn, w("mtp.layers.0.self_attn.v_proj.weight"))
+        q = self._lin(xn, w("mtp.layers.0.self_attn.q_proj.weight"))
+        k = self._lin(xn, w("mtp.layers.0.self_attn.k_proj.weight"))
+        v = self._lin(xn, w("mtp.layers.0.self_attn.v_proj.weight"))
         qg = q.view(B, 1, self.nq, 2 * self.hd)
         q = qg[..., :self.hd].contiguous()
         gate = qg[..., self.hd:].contiguous()
@@ -372,15 +516,20 @@ class Qwen35MTPDrafter:
             self.v_cache[bi, p] = v[bi, 0]
             self.kv_lens[bi] = max(self.kv_lens[bi], p + 1)
             kv_lens.append(p + 1)
-        ao = self._attn_own_kv_batch_decode(q.view(B, self.nq, self.hd), kv_lens)
+        if self._int8_kv:
+            ext_c.kv_quant_new(k, v, self.k8, self.v8, self.ks, self.vs,
+                               pos_t, B, 1, self.nkv, self.hd, none_tensor)
+            ao = self._i8_attn_decode(q.view(B, self.nq, self.hd), kv_lens)
+        else:
+            ao = self._attn_own_kv_batch_decode(q.view(B, self.nq, self.hd), kv_lens)
         ao = ao.view(B, 1, self.nq, self.hd) * torch.sigmoid(gate)
         ao = ao.view(B, 1, self.nq * self.hd)
-        x = F.linear(ao, w("mtp.layers.0.self_attn.o_proj.weight")) + residual
+        x = self._lin(ao, w("mtp.layers.0.self_attn.o_proj.weight")) + residual
         residual = x
         xn = _rms_norm(x, w("mtp.layers.0.post_attention_layernorm.weight"), self.eps)
-        g = F.linear(xn, w("mtp.layers.0.mlp.gate_proj.weight"))
-        u = F.linear(xn, w("mtp.layers.0.mlp.up_proj.weight"))
-        d = F.linear(F.silu(g) * u, w("mtp.layers.0.mlp.down_proj.weight"))
+        g = self._lin(xn, w("mtp.layers.0.mlp.gate_proj.weight"))
+        u = self._lin(xn, w("mtp.layers.0.mlp.up_proj.weight"))
+        d = self._lin(F.silu(g) * u, w("mtp.layers.0.mlp.down_proj.weight"))
         return d + residual
 
     def _step_batch(self, tok: torch.Tensor, h: torch.Tensor, pos_list: list):
@@ -389,10 +538,10 @@ class Qwen35MTPDrafter:
         emb = self._embed(tok)
         en = _rms_norm(emb, self._w("mtp.pre_fc_norm_embedding.weight"), self.eps)
         hn = _rms_norm(h, self._w("mtp.pre_fc_norm_hidden.weight"), self.eps)
-        x = F.linear(torch.cat([en, hn], dim=-1), self._w("mtp.fc.weight"))
+        x = self._lin(torch.cat([en, hn], dim=-1), self._w("mtp.fc.weight"))
         hl = self._mtp_layer_batch_decode(x, pos_list)
         out = self._norm_out(hl)
-        logits = self._head_logits(out)
+        logits = self._draft_logits(out)
         return logits, out
 
     def _norm_out(self, h: torch.Tensor) -> torch.Tensor:
@@ -412,10 +561,10 @@ class Qwen35MTPDrafter:
         emb = self._embed(tok)
         en = _rms_norm(emb, self._w("mtp.pre_fc_norm_embedding.weight"), self.eps)
         hn = _rms_norm(h, self._w("mtp.pre_fc_norm_hidden.weight"), self.eps)
-        x = F.linear(torch.cat([en, hn], dim=-1), self._w("mtp.fc.weight"))
+        x = self._lin(torch.cat([en, hn], dim=-1), self._w("mtp.fc.weight"))
         hl = self._mtp_layer(x, position)
         out = self._norm_out(hl)
-        logits = self._head_logits(out)
+        logits = self._draft_logits(out)
         return logits, out
 
     # ---------------------------------------------------- streaming interface
@@ -432,14 +581,18 @@ class Qwen35MTPDrafter:
         self.kv_len = 0
 
     @torch.inference_mode()
-    def prefill(self, ids: torch.Tensor, target_states: torch.Tensor):
+    def prefill(self, ids: torch.Tensor, target_states: torch.Tensor, start_pos: int = 0):
         """
         Draft-extend: build the MTP layer's KV over the given positions using the
         target's per-position post-final-norm states. ids (1, T) and target_states
-        (1, T, H) cover the SAME positions [0, T); the caller forwards prompt[:, :-1]
-        so the last prompt token's entry is created by the first draft step instead.
+        (1, T, H) cover the SAME absolute positions [start_pos, start_pos+T).
+        start_pos=0 (fresh prompt) resets the row first; start_pos>0 (prompt-cache
+        reuse/restore) APPENDS the suffix -- the committed prefix's own KV stays.
         """
-        self.reset()
+        if start_pos == 0:
+            self.reset()
+        else:
+            self.kv_len = min(self.kv_len, start_pos)
         L = ids.shape[1]
         if L == 0:
             return
@@ -451,8 +604,8 @@ class Qwen35MTPDrafter:
             emb = self._embed(tok)
             en = _rms_norm(emb, self._w("mtp.pre_fc_norm_embedding.weight"), self.eps)
             hn = _rms_norm(h, self._w("mtp.pre_fc_norm_hidden.weight"), self.eps)
-            x = F.linear(torch.cat([en, hn], dim=-1), self._w("mtp.fc.weight"))
-            self._mtp_layer(x, s)
+            x = self._lin(torch.cat([en, hn], dim=-1), self._w("mtp.fc.weight"))
+            self._mtp_layer(x, start_pos + s)
 
     def gather_target(self, cache):
         # Built-in MTP keeps its own KV; nothing to gather from the target.
@@ -474,10 +627,14 @@ class Qwen35MTPDrafter:
         # Mode-B contract (MTPMPDriver): base_tok is the UNCOMMITTED bonus at `pos`;
         # process it at pos (its KV row is fresh, beyond kv_len) and predict pos+1.
         # Each step processes its input at p and predicts the token at p+1.
+        sp = self.sparse
+        probe = sp is not None and sp.should_probe()
         p = pos
-        for _ in range(num_tokens):
+        for i in range(num_tokens):
             logits, h = self._step(tok, h, p)
-            tok = logits.argmax(dim=-1)
+            if i == 0 and probe:
+                sp.probe(h)
+            tok = self._argmax_draft(logits)
             drafts.append(tok)
             p += 1
         # Rewind own KV: the committed prefix ends at pos-1.
@@ -499,7 +656,7 @@ class Qwen35MTPDrafter:
         emb = self._embed(tok)
         en = _rms_norm(emb, self._w("mtp.pre_fc_norm_embedding.weight"), self.eps)
         hn = _rms_norm(h, self._w("mtp.pre_fc_norm_hidden.weight"), self.eps)
-        x = F.linear(torch.cat([en, hn], dim=-1), self._w("mtp.fc.weight"))
+        x = self._lin(torch.cat([en, hn], dim=-1), self._w("mtp.fc.weight"))
         self._mtp_layer(x, pos)
 
     def rewind(self, pos: int):
@@ -516,9 +673,10 @@ class Qwen35MTPDrafter:
         # Built-in drafter keeps its own per-row KV; nothing to gather.
         pass
 
-    def prefill_row(self, row: int, ids: torch.Tensor, target_states: torch.Tensor):
+    def prefill_row(self, row: int, ids: torch.Tensor, target_states: torch.Tensor,
+                    start_pos: int = 0):
         self._row = row
-        self.prefill(ids, target_states)
+        self.prefill(ids, target_states, start_pos)
 
     def reset_row(self, row: int):
         self.kv_lens[row] = 0
@@ -530,7 +688,11 @@ class Qwen35MTPDrafter:
         # scalar chains). Own KV advanced provisionally then rewound to the frontier.
         B = base_tok.shape[0]
         kv_save = list(self.kv_lens[:B])
-        if self._draft_graph_enabled and num_tokens == self.num_draft_tokens:
+        sp = self.sparse
+        probe = sp is not None and sp.should_probe()
+        # Probe windows run the eager chain: the miss gate needs the per-step
+        # hidden states, which a captured graph does not expose.
+        if self._draft_graph_enabled and not probe and num_tokens == self.num_draft_tokens:
             g = self._draft_window_graph(base_tok, base_state, pos, B)
             if g is not None:
                 self.kv_lens[:B] = kv_save
@@ -539,9 +701,11 @@ class Qwen35MTPDrafter:
         h = self._target_hidden(base_state.to(self.device))
         p = list(pos)
         drafts = []
-        for _ in range(num_tokens):
+        for i in range(num_tokens):
             logits, h = self._step_batch(tok, h, p)
-            tok = logits.argmax(dim=-1)
+            if i == 0 and probe:
+                sp.probe(h)
+            tok = self._argmax_draft(logits)
             drafts.append(tok)
             p = [pi + 1 for pi in p]
         self.kv_lens[:B] = kv_save
@@ -586,15 +750,20 @@ class Qwen35MTPDrafter:
                     "id_in": torch.empty((B, 1), dtype=torch.long, device=dev),
                     "ids": torch.empty((B, W), dtype=torch.long, device=dev),
                     "pos": torch.zeros((B,), dtype=torch.int32, device=dev),
+                    "kvl": torch.zeros((B,), dtype=torch.int32, device=dev),
+                    "sparse_sig": self._sparse_sig(),
                     "kp": kp, "vp": vp,
                 }
                 ent["id_in"].zero_()
                 ent["state"].zero_()
                 ent["pos"].fill_(1)
+                ent["kvl"].fill_(2)
                 # Plan each step's wrapper for the capture-time lengths (pos=1 -> kv_len
-                # 2..W+1); replanned per round before replay.
-                for k in range(W):
-                    self._plan_graph_wrap(ent["wraps"][k], [2 + k] * B, B)
+                # 2..W+1); replanned per round before replay. INT8 own-KV reads the
+                # device kvl buffer instead (no FI plans).
+                if not self._int8_kv:
+                    for k in range(W):
+                        self._plan_graph_wrap(ent["wraps"][k], [2 + k] * B, B)
 
                 def step_fn():
                     tok = ent["id_in"]
@@ -605,12 +774,12 @@ class Qwen35MTPDrafter:
                         emb = self._embed(tok)
                         en = _rms_norm(emb, w("mtp.pre_fc_norm_embedding.weight"), self.eps)
                         hn = _rms_norm(h, w("mtp.pre_fc_norm_hidden.weight"), self.eps)
-                        x = F.linear(torch.cat([en, hn], dim=-1), w("mtp.fc.weight"))
+                        x = self._lin(torch.cat([en, hn], dim=-1), w("mtp.fc.weight"))
                         residual = x
                         xn = _rms_norm(x, w("mtp.layers.0.input_layernorm.weight"), self.eps)
-                        q = F.linear(xn, w("mtp.layers.0.self_attn.q_proj.weight"))
-                        kk = F.linear(xn, w("mtp.layers.0.self_attn.k_proj.weight"))
-                        vv = F.linear(xn, w("mtp.layers.0.self_attn.v_proj.weight"))
+                        q = self._lin(xn, w("mtp.layers.0.self_attn.q_proj.weight"))
+                        kk = self._lin(xn, w("mtp.layers.0.self_attn.k_proj.weight"))
+                        vv = self._lin(xn, w("mtp.layers.0.self_attn.v_proj.weight"))
                         qg = q.view(B, 1, self.nq, 2 * self.hd)
                         q = qg[..., :self.hd].contiguous()
                         gate = qg[..., self.hd:].contiguous()
@@ -622,19 +791,30 @@ class Qwen35MTPDrafter:
                         ext_c.rope_(kk, self.sin, self.cos, -1, self.nkv, self.hd, p, True)
                         ext_c.kv_write(kk, vv, self.k_cache, self.v_cache, p, B, 1,
                                        self.nkv, self.hd, none_tensor)
-                        ao = ent["wraps"][k].run(q.view(B, self.nq, self.hd), (kp, vp))
+                        if self._int8_kv:
+                            ext_c.kv_quant_new(kk, vv, self.k8, self.v8, self.ks, self.vs,
+                                               p, B, 1, self.nkv, self.hd, none_tensor)
+                            ao = torch.empty(B, self.nq, self.hd, device=dev, dtype=torch.half)
+                            ext_c.int8_decode(q.view(B, self.nq, self.hd).contiguous(),
+                                              self.k8, self.v8, self.ks, self.vs, ao,
+                                              self._i8_po[:B], self._i8_pl[:B], ent["kvl"],
+                                              B, self.nq, self.nkv, self._i8_splits,
+                                              self.hd ** -0.5, self.hd, none_tensor)
+                            ent["kvl"].add_(1)
+                        else:
+                            ao = ent["wraps"][k].run(q.view(B, self.nq, self.hd), (kp, vp))
                         ao = ao.view(B, 1, self.nq, self.hd) * torch.sigmoid(gate)
                         ao = ao.view(B, 1, self.nq * self.hd)
-                        x = F.linear(ao, w("mtp.layers.0.self_attn.o_proj.weight")) + residual
+                        x = self._lin(ao, w("mtp.layers.0.self_attn.o_proj.weight")) + residual
                         residual = x
                         xn = _rms_norm(x, w("mtp.layers.0.post_attention_layernorm.weight"), self.eps)
-                        gg = F.linear(xn, w("mtp.layers.0.mlp.gate_proj.weight"))
-                        uu = F.linear(xn, w("mtp.layers.0.mlp.up_proj.weight"))
-                        dd = F.linear(F.silu(gg) * uu, w("mtp.layers.0.mlp.down_proj.weight"))
+                        gg = self._lin(xn, w("mtp.layers.0.mlp.gate_proj.weight"))
+                        uu = self._lin(xn, w("mtp.layers.0.mlp.up_proj.weight"))
+                        dd = self._lin(F.silu(gg) * uu, w("mtp.layers.0.mlp.down_proj.weight"))
                         hl = dd + residual
                         out = self._norm_out(hl)
-                        logits = self._head_logits(out)
-                        tok = logits.argmax(dim=-1)
+                        logits = self._draft_logits(out)
+                        tok = self._argmax_draft(logits)
                         ent["ids"][:, k:k + 1].copy_(tok)
                         h = out
                         p = p + 1
@@ -682,17 +862,32 @@ class Qwen35MTPDrafter:
             logits_soft_cap=None, sm_scale=self.hd ** -0.5,
             q_data_type=torch.half, kv_data_type=torch.half)
 
+    def _sparse_sig(self):
+        sp = self.sparse
+        if sp is None:
+            return None
+        return (id(sp.subset), sp.disabled)
+
     def _draft_window_graph(self, base_tok, base_state, pos, B):
         ent = self._ensure_draft_graph(B)
         if ent is None:
             return None
+        # The sparse subset (and the miss-gate state) is baked into the captured
+        # GEMMs; a rebuild/disable invalidates the graph (recapture lazily).
+        if ent["sparse_sig"] != self._sparse_sig():
+            self._draft_graphs.pop(B, None)
+            ent = self._ensure_draft_graph(B)
+            if ent is None:
+                return None
         W = self.num_draft_tokens
         # Per-round host plans: step k attends over kv_len = pos + k + 1.
-        for k in range(W):
-            self._plan_graph_wrap(ent["wraps"][k], [p + k + 1 for p in pos], B)
+        if not self._int8_kv:
+            for k in range(W):
+                self._plan_graph_wrap(ent["wraps"][k], [p + k + 1 for p in pos], B)
         ent["id_in"].copy_(base_tok.to(self.device))
         ent["state"].copy_(self._target_hidden(base_state.to(self.device)))
         ent["pos"].copy_(torch.tensor(pos, dtype=torch.int32, device=self.device))
+        ent["kvl"].copy_(torch.tensor([p + 1 for p in pos], dtype=torch.int32, device=self.device))
         ent["graph"].replay()
         return ent["ids"].cpu()
 
@@ -707,3 +902,49 @@ class Qwen35MTPDrafter:
 
     def rewind_row(self, row: int, n: int):
         self.kv_lens[row] = min(self.kv_lens[row], n)
+
+    # ---------------------------------------------------- lineage save / restore
+    # Prompt-cache clone/offload: the drafter's own KV is part of the lineage
+    # state (the target K/V alone cannot reconstruct it). export_row D2Hs the
+    # committed prefix; import_row H2Ds it back into a (possibly different) row,
+    # truncated to the restore position.
+
+    def export_row(self, row: int):
+        n = self.kv_lens[row]
+        out = {
+            "kv_len": n,
+            "k": self.k_cache[row, :n].detach().cpu(),
+            "v": self.v_cache[row, :n].detach().cpu(),
+        }
+        if self._int8_kv:
+            out.update(k8=self.k8[row, :n].detach().cpu(),
+                       v8=self.v8[row, :n].detach().cpu(),
+                       ks=self.ks[row, :n].detach().cpu(),
+                       vs=self.vs[row, :n].detach().cpu())
+        return out
+
+    def import_row(self, row: int, st: dict, p: int):
+        if st is None:
+            self.kv_lens[row] = 0
+            return
+        n = min(st["kv_len"], p)
+        with torch.inference_mode():
+            if n > 0:
+                self.k_cache[row, :n].copy_(st["k"][:n], non_blocking=True)
+                self.v_cache[row, :n].copy_(st["v"][:n], non_blocking=True)
+                if self._int8_kv and "k8" in st:
+                    self.k8[row, :n].copy_(st["k8"][:n], non_blocking=True)
+                    self.v8[row, :n].copy_(st["v8"][:n], non_blocking=True)
+                    self.ks[row, :n].copy_(st["ks"][:n], non_blocking=True)
+                    self.vs[row, :n].copy_(st["vs"][:n], non_blocking=True)
+            torch.cuda.current_stream().synchronize()
+        self.kv_lens[row] = n
+        if self._int8_kv and "k8" not in st and n > 0:
+            # fp16-only bundle (INT8 enabled after the offload): re-quantize.
+            chunk = 4096
+            for s in range(0, n, chunk):
+                e = min(s + chunk, n)
+                ext_c.kv_quant_chunk(self.k_cache[row, s:e], self.v_cache[row, s:e],
+                                     self.k8[row:row + 1], self.v8[row:row + 1],
+                                     self.ks[row:row + 1], self.vs[row:row + 1],
+                                     s, e - s, self.nkv, self.hd)

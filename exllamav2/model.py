@@ -2206,9 +2206,10 @@ class ExLlamaV2:
             c.gdn_staging = False
             # Keep the staging BUFFERS alive: their addresses are baked into the
             # verify CUDA graph (BUG 121). The next verify overwrites them in place
-            # (_stage_put); only the window bookkeeping resets.
-            c.gdn_stage_start = -1
-            c.gdn_stage_len = 0
+            # (_stage_put). The window bookkeeping (stage_start/len) ALSO stays:
+            # the gdn_staging flag gates every rewind, and the job-end hybrid
+            # overshoot trim re-arms the flag to rewind the unemitted bonus token
+            # from this same window (tp_mp.mtp_gdn_trim).
 
     def gdn_rewind_to_rows(self, cache, pos_list):
         """
@@ -2227,8 +2228,7 @@ class ExLlamaV2:
                         if isinstance(m, ExLlamaV2GatedDeltaNet):
                             m.rewind_state_row(c, pos, slot, ss)
             c.gdn_staging = False
-            c.gdn_stage_start = -1
-            c.gdn_stage_len = 0
+            # Window bookkeeping stays (flag-gated); see gdn_rewind_to.
 
     @torch.inference_mode()
     # @profile
