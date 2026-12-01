@@ -26,18 +26,30 @@ bool p2p_enable_peer_access(int64_t rank, int64_t world)
     return true;
 }
 
+// CUDA IPC (cudaIpcGetMemHandle/OpenMemHandle) is Linux-only. On Windows the MP/TP
+// path is unavailable anyway (NCCL), so these are stubs that raise if ever reached;
+// the guard keeps the extension linkable with MSVC. Linux code is unchanged.
 pybind11::bytes p2p_ipc_handle(torch::Tensor arena)
 {
+#ifdef _WIN32
+    TORCH_CHECK(false, "p2p_ipc_handle: CUDA IPC P2P is Linux-only (MP/TP unsupported on Windows)");
+    return {};
+#else
     TORCH_CHECK(arena.is_cuda() && arena.is_contiguous());
     const c10::cuda::CUDAGuard guard(arena.device());
     cudaIpcMemHandle_t h;
     cudaError_t e = cudaIpcGetMemHandle(&h, arena.data_ptr());
     TORCH_CHECK(e == cudaSuccess, "cudaIpcGetMemHandle failed: ", cudaGetErrorString(e));
     return pybind11::bytes((const char*)&h, sizeof(h));
+#endif
 }
 
 int64_t p2p_ipc_open(const std::string& handle)
 {
+#ifdef _WIN32
+    TORCH_CHECK(false, "p2p_ipc_open: CUDA IPC P2P is Linux-only (MP/TP unsupported on Windows)");
+    return 0;
+#else
     TORCH_CHECK(handle.size() == sizeof(cudaIpcMemHandle_t));
     cudaIpcMemHandle_t h;
     std::memcpy(&h, handle.data(), sizeof(h));
@@ -45,6 +57,7 @@ int64_t p2p_ipc_open(const std::string& handle)
     cudaError_t e = cudaIpcOpenMemHandle(&ptr, h, cudaIpcMemLazyEnablePeerAccess);
     TORCH_CHECK(e == cudaSuccess, "cudaIpcOpenMemHandle failed: ", cudaGetErrorString(e));
     return (int64_t)ptr;
+#endif
 }
 
 void p2p_allgather

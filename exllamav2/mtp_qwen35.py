@@ -436,6 +436,9 @@ class Qwen35MTPDrafter:
 
     def _attn_own_kv(self, q: torch.Tensor, kv_len: int) -> torch.Tensor:
         """q (B, T, nq, hd) fp16, B=1; causal attention over own KV [0, kv_len)."""
+        from exllamav2 import attn_backend
+        if not attn_backend.has_flashinfer:
+            return self._attn_own_kv_torch(q, kv_len)
         self._fi_wrappers()
         B, T, _, _ = q.shape
         r = self._row
@@ -463,11 +466,40 @@ class Qwen35MTPDrafter:
             q_data_type=torch.half, kv_data_type=torch.half)
         return self._fi_prefill.run(q.view(T, self.nq, self.hd), (kp, vp)).view(B, T, self.nq, self.hd)
 
+    def _attn_own_kv_torch(self, q: torch.Tensor, kv_len: int, row: int | None = None) -> torch.Tensor:
+        """No-FlashInfer fallback (Windows) for _attn_own_kv: causal GQA over the own-KV
+        prefix [0, kv_len) as fp32 masked matmul. Same contract as the FI paged wrappers
+        (sm_scale hd**-0.5, pos_encoding_mode NONE -- q/k already RoPE'd, lower-right
+        causal alignment: query i sits at absolute position kv_len - T + i).
+        q (1, T, nq, hd); returns (1, T, nq, hd)."""
+        r = self._row if row is None else row
+        T = q.shape[1]
+        nq, nkv, hd = self.nq, self.nkv, self.hd
+        g = nq // nkv
+        k = self.k_cache[r, :kv_len].permute(1, 0, 2).float()      # (nkv, S, hd)
+        v = self.v_cache[r, :kv_len].permute(1, 0, 2).float()
+        qg = q[0].view(T, nkv, g, hd).permute(1, 0, 2, 3).float()  # (nkv, T, g, hd)
+        scores = torch.matmul(qg, k.transpose(-1, -2).unsqueeze(1)) * (hd ** -0.5)
+        qi = torch.arange(T, device = q.device).view(T, 1) + (kv_len - T)
+        ki = torch.arange(kv_len, device = q.device).view(1, kv_len)
+        scores = scores.masked_fill((ki > qi).view(1, T, 1, kv_len), float("-inf"))
+        probs = torch.softmax(scores, dim = -1)
+        out = torch.matmul(probs, v.unsqueeze(1))                  # (nkv, T, g, hd)
+        out = out.permute(1, 0, 2, 3).reshape(1, T, nq, hd)
+        return out.to(q.dtype)
+
     def _attn_own_kv_batch_decode(self, q: torch.Tensor, kv_lens: list) -> torch.Tensor:
         """Batched T=1 decode: q (B, nq, hd), per-row KV prefix lengths kv_lens.
         One FlashInfer batch-decode over all rows' own-KV pages (vs B scalar runs)."""
-        self._fi_wrappers()
         B = q.shape[0]
+        from exllamav2 import attn_backend
+        if not attn_backend.has_flashinfer:
+            # Windows / no-FlashInfer: per-row torch decode (same math, B small).
+            outs = [self._attn_own_kv_torch(q[bi].view(1, 1, self.nq, self.hd),
+                                            kv_lens[bi], row = bi)[0, 0]
+                    for bi in range(B)]
+            return torch.stack(outs, dim = 0)
+        self._fi_wrappers()
         kp = self.k_cache.view(self.max_batch * self.npages, self.page_size, self.nkv, self.hd)
         vp = self.v_cache.view(self.max_batch * self.npages, self.page_size, self.nkv, self.hd)
         indptr = [0]

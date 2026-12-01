@@ -429,8 +429,13 @@ class DFlashDrafter:
     def _ensure_wrappers(self):
         if self._wrap_swa is not None:
             return
-        import flashinfer
         from exllamav2 import attn_backend
+        if not attn_backend.has_flashinfer:
+            raise RuntimeError(
+                "DFlash drafting requires FlashInfer (Linux-only). On Windows use the "
+                "MTP drafter or disable DFlash."
+            )
+        import flashinfer
         ws = attn_backend.FlashInferPaged._get_workspace(self.dev)
         # Eager wrappers: plan() per round at the round's kv_len (host-side),
         # run() once per layer. fa2 backend pinned (the fork's sm86-verified

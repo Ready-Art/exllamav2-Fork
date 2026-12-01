@@ -36,14 +36,21 @@ if TYPE_CHECKING:
 # Capability detection
 # ---------------------------------------------------------------------------------------------
 
-# Change98: FlashInfer >= 0.7.4 is a HARD, non-optional requirement of this fork.
-# It serves head_dim 512 decode on sm86 (RTX 3090) via single_decode_with_kv_cache and
-# the paged decode wrapper (verified empirically on 0.7.4). The old "optional extra"
+# Change98: FlashInfer >= 0.7.4 is a HARD, non-optional requirement of this fork
+# on Linux. It serves head_dim 512 decode on sm86 (RTX 3090) via single_decode_with_kv_cache
+# and the paged decode wrapper (verified empirically on 0.7.4). The old "optional extra"
 # soft-import and the EXLLAMA_NO_FLASHINFER bypass are removed: importing exllamav2
-# now fails fast if FlashInfer is missing or too old. Verify against the INSTALLED
+# on Linux fails fast if FlashInfer is missing or too old. Verify against the INSTALLED
 # version, never against stale repo comments.
+#
+# Windows exception: FlashInfer ships Linux-only wheels (its nccl-extensions dependency
+# has no Windows distribution), so on Windows the import is SOFT: has_flashinfer=False
+# and attention degrades to the existing flash-attn / pure-torch fallbacks (attn.py
+# forward_paged and _attn_flash), and the MTP drafters use their torch attention paths.
+# MP/TP, PCIe P2P, DFlash and the MTP draft CUDA graphs remain Linux-only.
 FLASHINFER_MIN_VERSION = (0, 7, 4)
 flashinfer_error: str | None = None
+_FLASHINFER_HARD_REQUIRE = os.name != "nt"
 
 
 def _flashinfer_version_tuple(v: str) -> tuple:
@@ -56,19 +63,30 @@ def _flashinfer_version_tuple(v: str) -> tuple:
 try:
     import flashinfer
 except Exception as e:  # ModuleNotFoundError, or a broken CUDA/kernel install
-    raise ImportError(
-        "exllamav2-fork requires FlashInfer >= 0.7.4 (hard dependency, not optional). "
-        "Install: pip install 'flashinfer-python>=0.7.4' && flashinfer download-kernels. "
-        f"Import failed: {type(e).__name__}: {e}"
-    ) from e
-
-if _flashinfer_version_tuple(flashinfer.__version__) < FLASHINFER_MIN_VERSION:
-    raise ImportError(
-        f"exllamav2-fork requires FlashInfer >= 0.7.4 (installed {flashinfer.__version__}). "
-        "Upgrade: pip install -U 'flashinfer-python>=0.7.4' && flashinfer download-kernels"
-    )
-
-has_flashinfer = True
+    if _FLASHINFER_HARD_REQUIRE:
+        raise ImportError(
+            "exllamav2-fork requires FlashInfer >= 0.7.4 (hard dependency, not optional). "
+            "Install: pip install 'flashinfer-python>=0.7.4' && flashinfer download-kernels. "
+            f"Import failed: {type(e).__name__}: {e}"
+        ) from e
+    flashinfer = None
+    flashinfer_error = f"FlashInfer unavailable ({type(e).__name__}: {e}); using FA2/torch fallbacks"
+    has_flashinfer = False
+else:
+    if _flashinfer_version_tuple(flashinfer.__version__) < FLASHINFER_MIN_VERSION:
+        if _FLASHINFER_HARD_REQUIRE:
+            raise ImportError(
+                f"exllamav2-fork requires FlashInfer >= 0.7.4 (installed {flashinfer.__version__}). "
+                "Upgrade: pip install -U 'flashinfer-python>=0.7.4' && flashinfer download-kernels"
+            )
+        flashinfer = None
+        flashinfer_error = (
+            f"FlashInfer too old (installed {flashinfer.__version__}, need >= 0.7.4); "
+            "using FA2/torch fallbacks"
+        )
+        has_flashinfer = False
+    else:
+        has_flashinfer = True
 
 
 # Head dims served by FlashInfer's GQA kernels on sm86 (verified on 0.7.4, RTX 3090):

@@ -153,15 +153,18 @@ setup(
         "numpy",
         "rich",
         "pillow>=9.1.0",
-        # Change98: FlashInfer >= 0.7.4 is a HARD dependency (hd512 decode on sm86,
-        # graph-safe attention). The wheels are CUDA-version specific and must match the
-        # installed torch build; after install/upgrade run: flashinfer download-kernels
-        "flashinfer-python>=0.7.4",
+        # Change98: FlashInfer >= 0.7.4 is a HARD dependency on Linux (hd512 decode on
+        # sm86, graph-safe attention). The wheels are CUDA-version specific and must match
+        # the installed torch build; after install/upgrade run: flashinfer download-kernels
+        # Windows: FlashInfer ships Linux-only wheels (its nccl-extensions dependency has
+        # no Windows distribution), so it is skipped there; attention falls back to
+        # flash-attn / pure-torch paths (see attn_backend.py). MP/TP stays Linux-only.
+        "flashinfer-python>=0.7.4; platform_system != 'Windows'",
     ],
     # Kept for backward compatibility with `pip install exllamav2[flashinfer]`; FlashInfer
-    # is now in install_requires (hard dependency), so this extra is a no-op alias.
+    # is now in install_requires (hard dependency on Linux), so this extra is a no-op alias.
     extras_require={
-        "flashinfer": ["flashinfer-python>=0.7.4"],
+        "flashinfer": ["flashinfer-python>=0.7.4; platform_system != 'Windows'"],
     },
     include_package_data=True,
     package_data={

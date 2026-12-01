@@ -560,7 +560,6 @@ class Gemma4AssistantDrafter:
         attend (FlashInfer) over the gathered target K/V for this layer's source.
         ``x_norm`` is (1, 1, hidden). Returns (1, 1, hidden) (the o_proj output).
         """
-        import flashinfer
         hd = layer.head_dim
         nq = layer.num_q_heads
         q = self._lin(x_norm, layer.q_proj)              # (1,1,nq*hd)
@@ -600,15 +599,40 @@ class Gemma4AssistantDrafter:
         q2 = q[0, 0].contiguous()                        # (nq, hd)
         k2 = k[:kv_len].contiguous()                     # (kv_len, nkv, hd)
         v2 = v[:kv_len].contiguous()
-        out = flashinfer.single_decode_with_kv_cache(
-            q2, k2, v2,
-            kv_layout = "NHD",
-            pos_encoding_mode = "NONE",
-            window_left = window_left,
-            sm_scale = 1.0,
-        )                                                # (nq, hd)
+        from exllamav2 import attn_backend
+        if attn_backend.has_flashinfer:
+            import flashinfer
+            out = flashinfer.single_decode_with_kv_cache(
+                q2, k2, v2,
+                kv_layout = "NHD",
+                pos_encoding_mode = "NONE",
+                window_left = window_left,
+                sm_scale = 1.0,
+            )                                            # (nq, hd)
+        else:
+            # Windows / no-FlashInfer: same math as a fp32 masked GEMV (any head_dim).
+            out = self._cross_attn_torch(q2, k2, v2, window_left)
         out = out.view(1, 1, nq * hd)
         return self._lin(out, layer.o_proj)              # (1,1,hidden)
+
+    def _cross_attn_torch(self, q2: torch.Tensor, k2: torch.Tensor,
+                          v2: torch.Tensor, window_left: int) -> torch.Tensor:
+        """No-FlashInfer fallback for _cross_attn (Windows). Identical contract to
+        single_decode_with_kv_cache(..., pos_encoding_mode NONE, sm_scale 1.0):
+        q (nq, hd), k/v (S, nkv, hd) NHD, window_left INCLUSIVE (-1 = full).
+        fp32 scores, GQA via per-KV-head batched GEMV."""
+        nq, hd = q2.shape
+        S, nkv, _ = k2.shape
+        g = nq // nkv
+        qg = q2.view(nkv, g, hd).float()
+        kf = k2.permute(1, 0, 2).float()                 # (nkv, S, hd)
+        vf = v2.permute(1, 0, 2).float()
+        scores = torch.bmm(qg, kf.transpose(-1, -2))     # (nkv, g, S), sm_scale 1.0
+        if 0 <= window_left < S - 1:
+            scores[:, :, :S - (window_left + 1)] = float("-inf")
+        probs = torch.softmax(scores, dim = -1)
+        out = torch.bmm(probs, vf)                       # (nkv, g, hd)
+        return out.reshape(nq, hd).to(q2.dtype)
 
     # ------------------------------------------------------------------ block
 

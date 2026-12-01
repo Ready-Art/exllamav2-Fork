@@ -1,9 +1,15 @@
-# FlashInfer — HARD requirement (Change98), minimum version 0.7.4. NOT optional.
+# FlashInfer — HARD requirement (Change98), minimum version 0.7.4. NOT optional ON LINUX.
 #
-# This fork requires FlashInfer >= 0.7.4: it serves head_dim 512 decode on sm86 (RTX 3090)
-# and the graph-safe attention paths. exllamav2/attn_backend.py enforces the version at
-# import time and raises if FlashInfer is missing or too old. EXLLAMA_NO_FLASHINFER no
-# longer bypasses it.
+# This fork requires FlashInfer >= 0.7.4 on Linux: it serves head_dim 512 decode on sm86
+# (RTX 3090) and the graph-safe attention paths. exllamav2/attn_backend.py enforces the
+# version at import time and raises if FlashInfer is missing or too old.
+# EXLLAMA_NO_FLASHINFER no longer bypasses it.
+#
+# WINDOWS: do NOT install this file. FlashInfer ships Linux-only wheels (its
+# nccl-extensions dependency has no Windows distribution — pip resolution fails).
+# On Windows the fork skips FlashInfer automatically (setup.py platform marker) and
+# attn_backend.py soft-imports it: attention uses the flash-attn / pure-torch fallbacks
+# and the MTP drafters use their torch attention paths. See README "Windows (single-GPU)".
 #
 # The kernel wheels are CUDA-version specific and must match the installed torch build.
 #
