@@ -145,6 +145,16 @@ class Qwen35MTPDrafter:
         self._fi_decode = None
         self._fi_prefill = None
 
+        # Whole-window draft CUDA graph (EXL2_MTP_DRAFT_GRAPH, opt-in). Default OFF:
+        # the built-in drafter writes its own KV each step so kv_len grows per step,
+        # needing W FI replans/round (host-bound) -- the graph captures but measured
+        # no draft gain (12.7ms graphed vs 12.5ms eager). The assistant drafter's
+        # constant-kv_len graph is the case where this pays off. Eager batched chain
+        # is the default; capture failure also falls back to it.
+        self._draft_graph_enabled = os.environ.get("EXL2_MTP_DRAFT_GRAPH", "0") != "0"
+        self._draft_graphs = {}
+        self._draft_graph_failed = set()
+
         # RoPE tables: same geometry as the target's full-attention layers.
         self._build_rope()
 
@@ -520,6 +530,11 @@ class Qwen35MTPDrafter:
         # scalar chains). Own KV advanced provisionally then rewound to the frontier.
         B = base_tok.shape[0]
         kv_save = list(self.kv_lens[:B])
+        if self._draft_graph_enabled and num_tokens == self.num_draft_tokens:
+            g = self._draft_window_graph(base_tok, base_state, pos, B)
+            if g is not None:
+                self.kv_lens[:B] = kv_save
+                return g
         tok = base_tok.to(self.device)
         h = self._target_hidden(base_state.to(self.device))
         p = list(pos)
@@ -531,6 +546,155 @@ class Qwen35MTPDrafter:
             p = [pi + 1 for pi in p]
         self.kv_lens[:B] = kv_save
         return torch.cat(drafts, dim=-1).cpu()
+
+    # ---------------------------------------------------- whole-window draft graph
+    # Captures the W-step batched chain into one CUDA graph (EXL2_MTP_DRAFT_GRAPH,
+    # default on for the built-in drafter). Own-KV writes use ext_c.kv_write with a
+    # device pos buffer (incremented inside the graph); attention uses W graph-mode
+    # FI batch-decode wrappers replanned per round outside the graph (kv_len grows
+    # one per step). Capture failure falls back to the eager batched chain.
+
+    def _ensure_draft_graph(self, B: int):
+        ent = self._draft_graphs.get(B)
+        if ent is not None:
+            return ent
+        if B in self._draft_graph_failed:
+            return None
+        try:
+            import flashinfer
+            from exllamav2 import attn_backend
+            dev = self.device
+            H = self.hidden_size
+            W = self.num_draft_tokens
+            page = self.page_size
+            ws = attn_backend.FlashInferPaged._get_workspace(dev)
+            kp = self.k_cache.view(self.max_batch * self.npages, page, self.nkv, self.hd)
+            vp = self.v_cache.view(self.max_batch * self.npages, page, self.nkv, self.hd)
+
+            def mk_wrap():
+                return flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+                    ws, "NHD", use_cuda_graph=True, backend="fa2",
+                    paged_kv_indptr_buffer=torch.zeros(B + 1, dtype=torch.int32, device=dev),
+                    paged_kv_indices_buffer=torch.empty(B * self.npages, dtype=torch.int32, device=dev),
+                    paged_kv_last_page_len_buffer=torch.zeros(B, dtype=torch.int32, device=dev))
+
+            with torch.inference_mode(False):
+                ent = {
+                    "graph": None,
+                    "wraps": [mk_wrap() for _ in range(W)],
+                    "state": torch.empty((B, 1, H), dtype=torch.half, device=dev),
+                    "id_in": torch.empty((B, 1), dtype=torch.long, device=dev),
+                    "ids": torch.empty((B, W), dtype=torch.long, device=dev),
+                    "pos": torch.zeros((B,), dtype=torch.int32, device=dev),
+                    "kp": kp, "vp": vp,
+                }
+                ent["id_in"].zero_()
+                ent["state"].zero_()
+                ent["pos"].fill_(1)
+                # Plan each step's wrapper for the capture-time lengths (pos=1 -> kv_len
+                # 2..W+1); replanned per round before replay.
+                for k in range(W):
+                    self._plan_graph_wrap(ent["wraps"][k], [2 + k] * B, B)
+
+                def step_fn():
+                    tok = ent["id_in"]
+                    h = ent["state"]
+                    p = ent["pos"]
+                    w = self._w
+                    for k in range(W):
+                        emb = self._embed(tok)
+                        en = _rms_norm(emb, w("mtp.pre_fc_norm_embedding.weight"), self.eps)
+                        hn = _rms_norm(h, w("mtp.pre_fc_norm_hidden.weight"), self.eps)
+                        x = F.linear(torch.cat([en, hn], dim=-1), w("mtp.fc.weight"))
+                        residual = x
+                        xn = _rms_norm(x, w("mtp.layers.0.input_layernorm.weight"), self.eps)
+                        q = F.linear(xn, w("mtp.layers.0.self_attn.q_proj.weight"))
+                        kk = F.linear(xn, w("mtp.layers.0.self_attn.k_proj.weight"))
+                        vv = F.linear(xn, w("mtp.layers.0.self_attn.v_proj.weight"))
+                        qg = q.view(B, 1, self.nq, 2 * self.hd)
+                        q = qg[..., :self.hd].contiguous()
+                        gate = qg[..., self.hd:].contiguous()
+                        kk = kk.view(B, 1, self.nkv, self.hd)
+                        vv = vv.view(B, 1, self.nkv, self.hd)
+                        q = _rms_norm(q, w("mtp.layers.0.self_attn.q_norm.weight"), self.eps)
+                        kk = _rms_norm(kk, w("mtp.layers.0.self_attn.k_norm.weight"), self.eps)
+                        ext_c.rope_(q, self.sin, self.cos, -1, self.nq, self.hd, p, True)
+                        ext_c.rope_(kk, self.sin, self.cos, -1, self.nkv, self.hd, p, True)
+                        ext_c.kv_write(kk, vv, self.k_cache, self.v_cache, p, B, 1,
+                                       self.nkv, self.hd, none_tensor)
+                        ao = ent["wraps"][k].run(q.view(B, self.nq, self.hd), (kp, vp))
+                        ao = ao.view(B, 1, self.nq, self.hd) * torch.sigmoid(gate)
+                        ao = ao.view(B, 1, self.nq * self.hd)
+                        x = F.linear(ao, w("mtp.layers.0.self_attn.o_proj.weight")) + residual
+                        residual = x
+                        xn = _rms_norm(x, w("mtp.layers.0.post_attention_layernorm.weight"), self.eps)
+                        gg = F.linear(xn, w("mtp.layers.0.mlp.gate_proj.weight"))
+                        uu = F.linear(xn, w("mtp.layers.0.mlp.up_proj.weight"))
+                        dd = F.linear(F.silu(gg) * uu, w("mtp.layers.0.mlp.down_proj.weight"))
+                        hl = dd + residual
+                        out = self._norm_out(hl)
+                        logits = self._head_logits(out)
+                        tok = logits.argmax(dim=-1)
+                        ent["ids"][:, k:k + 1].copy_(tok)
+                        h = out
+                        p = p + 1
+                    ent["pos_final"] = p
+
+                # Side-stream warmup (settles cuBLAS workspaces + FI graph-mode run),
+                # then capture into a shared pool (assistant-drafter pattern).
+                with torch.cuda.device(dev):
+                    s = torch.cuda.Stream(dev)
+                    s.wait_stream(torch.cuda.current_stream(dev))
+                    with torch.cuda.stream(s):
+                        for _ in range(3):
+                            step_fn()
+                    torch.cuda.current_stream(dev).wait_stream(s)
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, pool=torch.cuda.graph_pool_handle()):
+                        step_fn()
+                ent["graph"] = g
+            self._draft_graphs[B] = ent
+            print(f"[mtp-builtin] captured {W}-step batch draft graph (B={B})", flush=True)
+            return ent
+        except Exception as e:
+            self._draft_graph_failed.add(B)
+            print(f"[mtp-builtin] draft graph capture failed B={B} "
+                  f"({type(e).__name__}: {e}); eager fallback", flush=True)
+            return None
+
+    def _plan_graph_wrap(self, wrap, kv_lens: list, B: int):
+        indptr = [0]
+        indices = []
+        lpl = []
+        for bi in range(B):
+            l = max(1, kv_lens[bi])
+            pv = (l + self.page_size - 1) // self.page_size
+            base = bi * self.npages
+            indices.extend(range(base, base + pv))
+            indptr.append(indptr[-1] + pv)
+            lpl.append(l - (pv - 1) * self.page_size)
+        wrap.plan(
+            indptr=torch.tensor(indptr, dtype=torch.int32, device=self.device),
+            indices=torch.tensor(indices, dtype=torch.int32, device=self.device),
+            last_page_len=torch.tensor(lpl, dtype=torch.int32, device=self.device),
+            num_qo_heads=self.nq, num_kv_heads=self.nkv, head_dim=self.hd,
+            page_size=self.page_size, pos_encoding_mode="NONE",
+            logits_soft_cap=None, sm_scale=self.hd ** -0.5,
+            q_data_type=torch.half, kv_data_type=torch.half)
+
+    def _draft_window_graph(self, base_tok, base_state, pos, B):
+        ent = self._ensure_draft_graph(B)
+        if ent is None:
+            return None
+        W = self.num_draft_tokens
+        # Per-round host plans: step k attends over kv_len = pos + k + 1.
+        for k in range(W):
+            self._plan_graph_wrap(ent["wraps"][k], [p + k + 1 for p in pos], B)
+        ent["id_in"].copy_(base_tok.to(self.device))
+        ent["state"].copy_(self._target_hidden(base_state.to(self.device)))
+        ent["pos"].copy_(torch.tensor(pos, dtype=torch.int32, device=self.device))
+        ent["graph"].replay()
+        return ent["ids"].cpu()
 
     def commit_batch(self, rows: list, ids_list: list, states_list: list, pos_list: list):
         for bi, r in enumerate(rows):
