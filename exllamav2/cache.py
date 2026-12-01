@@ -526,6 +526,7 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         # Explicit rows are the batch scheduler's per-slot staging (seq_lens[row]).
         rows = set([row] if row is not None else [0])
         _devs = set()
+        _grew = False
         with torch.inference_mode():
             for i in range(self.num_hidden_layers):
                 if self.is_swa_layer[i] or i not in self.kv_i8:
@@ -533,6 +534,7 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                 _devs.add(self.kv_i8[i][0].device.index)
                 cur = self.key_states[i]
                 if cur is None or cur.shape[1] < depth:
+                    _grew = True
                     device = self.model.cache_map.get(i, self.fixed_device)
                     shape = (self.batch_size, depth) + tuple(self.layer_shapes_wk[i][2:])
                     self.key_states[i] = torch.zeros(shape, dtype = self.dtype, device = device).contiguous()
@@ -563,6 +565,15 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         # races the dequant (eager-only path; cheap against a prefill).
         for _d in _devs:
             torch.cuda.synchronize(_d)
+        # A grow freed the previous (smaller) staging tier. Return those blocks to
+        # the driver: the caching allocator otherwise holds every distinct tier of
+        # the grow-only depth ladder as reserved-but-unallocated, and reserved
+        # ratchets with the deepest context seen until OOM (live tensors flat).
+        # Prefill-only path -- never runs in the decode/graph hot loop.
+        if _grew:
+            for _d in _devs:
+                with torch.cuda.device(_d):
+                    torch.cuda.empty_cache()
 
     def end_prefill_staging(self, row: int | None = None):
         """Release the fp16 staging once no row is prefilling. The INT8 primary
@@ -576,6 +587,7 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                 return
         else:
             self._i8_stage_rows.clear()
+        _devs = {t[0].device.index for t in self.kv_i8.values()}
         with torch.inference_mode():
             for i in range(self.num_hidden_layers):
                 if self.is_swa_layer[i] or i not in self.kv_i8:
@@ -583,6 +595,13 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                 self.key_states[i] = None
                 self.value_states[i] = None
         self._i8_stage_fill = [0] * self.batch_size
+        # Last staging row done: the full-depth fp16 buffers are freed. Return them
+        # to the driver so the next prefill re-allocates at ITS depth instead of
+        # stacking another tier on top of the held ladder (reserved ratchet -> OOM
+        # under continuous heavy load, e.g. LoRA + cache-miss re-prefills).
+        for _d in _devs:
+            with torch.cuda.device(_d):
+                torch.cuda.empty_cache()
 
     def i8_staging_active(self, row: int | None = None) -> bool:
         if not self.int8_primary:
