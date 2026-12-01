@@ -1393,19 +1393,23 @@ class ExLlamaV2:
                             break
                 if _swa_win:
                     chunk_size = min(chunk_size, max(1, _ring - _swa_win + 1))
-                # Decode-time fill cap: the graphed SWA attention wrappers (windowed
-                # paged decode + per-row verify) are verified only up to the OLD ring
-                # fill (window + 2 pages = 1280). The deeper ring exists for prefill
-                # staging (window + chunk); letting decode fill grow into it exposed
-                # unverified windowed-graph kv_lens and corrupted generation
-                # (debug5.txt: repetition salad a few hundred tokens in, acc 0.5).
-                # Small forwards (decode/verify, chunk <= 2 pages) keep the ring
-                # trimmed to the verified envelope; prefill chunks use the full ring.
+                # Decode-time fill cap: keep the graphed SWA decode/verify kv_len at
+                # the sliding window itself. The windowed paged-decode graph wrapper
+                # corrupts generation when its kv_len exceeds the window (repetition
+                # salad a few hundred tokens in -- debug5.txt, and the 2026-12-01
+                # long-ctx loop that persisted with MTP off, fp16 KV and single-pass
+                # split-KV). The old cap (window + 2 pages = 1280) let kv_len run up to
+                # 256 tokens PAST the window into that broken regime. Cap at the window
+                # so window_left = window-1 attends the whole trimmed fill -- the
+                # trivially-correct full-attention case, no over-window kv_len. One page
+                # of headroom keeps the page-granular shift from ever dropping the fill
+                # below the window (min fill = cap - (page-1) = window + 1). Prefill
+                # chunks (chunk > 2 pages) still use the full ring for staging.
                 # The shift stays a deterministic function of (cpos, chunk, cap), so
                 # all ranks move in lockstep with no communication (BUG 94).
                 _fill_cap = _ring
                 if _swa_win and chunk_size <= 2 * _page:
-                    _fill_cap = min(_ring, _swa_win + 2 * _page)
+                    _fill_cap = min(_ring, _swa_win + _page)
                 _cpos = cache.current_seq_len - cache.window_beg
                 _overflow = _cpos + chunk_size - _fill_cap
                 if _overflow > 0:
@@ -2167,9 +2171,12 @@ class ExLlamaV2:
                     if _c is not None:
                         _swa_win = getattr(_c, "sliding_window", 0)
                         break
+            # Cap the graphed SWA decode/verify kv_len at the window (+1 page of
+            # shift headroom) -- the windowed graph wrapper corrupts generation at
+            # kv_len past the window. See the chunk-loop fill-cap note (BUG 124).
             _fill_cap = _ring
             if _swa_win and q_len <= 2 * _page:
-                _fill_cap = min(_ring, _swa_win + 2 * _page)
+                _fill_cap = min(_ring, _swa_win + _page)
             for b in range(B):
                 r = row_map[b]
                 _cpos = seq_lens[b] - window_begs[b]
