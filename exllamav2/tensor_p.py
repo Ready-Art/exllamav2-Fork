@@ -492,16 +492,18 @@ class TPContext:
                 sm_scale = scale,
                 q_data_type = torch.half,
                 kv_data_type = k_cache_dev.dtype,
-                # Split-KV (FlashDecoding) ON by default: at small q the single-pass fa2
-                # kernel launches only ~nq CTAs (~8 on 82 SMs) and streams KV at ~62 GB/s
-                # instead of near-peak -- the long-ctx gen-t/s collapse (2026-11-26 log:
-                # verify ~0.9 ms per 1k ctx tokens). Single-pass was a degeneration
-                # mitigation, but the user's A/B isolated that bug to INT8 KV, which
-                # bypasses FI wrappers entirely; the per-replay re-plan refreshes the
-                # split schedule (BUG 103 fixed-buffer contract), and split-KV fp16 was
-                # the verified-coherent path before the mitigation. EXL2_FI_SPLITKV=0
-                # restores single-pass.
-                disable_split_kv = os.environ.get("EXL2_FI_SPLITKV", "1") == "0",
+                # BUG 125 (2026-12-01): kv-independent grid for the graph-mode DECODE
+                # wrapper. Isolation: eager torch AND eager FI (single_decode) are coherent
+                # at long ctx; only the GRAPHED paged decode degenerates (intermittent
+                # repetition loops). The dynamic split-KV planner derives num_splits from
+                # the capture-time kv_len; the captured grid goes stale as kv grows on
+                # replay -> some KV ranges unattended -> corruption. disable_split_kv pins
+                # num_splits=1 (FI's CUDA-graph determinism setting): a fixed (nq,1,B) grid
+                # that is valid at ANY kv_len, while the per-replay re-plan still refreshes
+                # indptr/indices/last_page_len for the growing prefix. fa2 backend kept
+                # (auto->cuDNN under graphs); no use_tensor_cores (hd512 sm86 paged path).
+                # EXL2_FI_DECODE_SPLITKV=1 restores dynamic split-KV for A/B.
+                disable_split_kv = os.environ.get("EXL2_FI_DECODE_SPLITKV", "0") != "1",
             )
         finally:
             torch.cuda.set_stream(prev_stream)
@@ -728,9 +730,11 @@ class TPContext:
                 sm_scale = scale,
                 q_data_type = torch.half,
                 kv_data_type = k_cache_dev.dtype,
-                # Same as fi_decode_plan: split-KV ON by default (single-pass starves
-                # small-q attention of CTAs). EXL2_FI_SPLITKV=0 restores single-pass.
-                disable_split_kv = os.environ.get("EXL2_FI_SPLITKV", "1") == "0",
+                # BUG 125: kv-independent fixed grid (single-pass) for the graph-mode
+                # batched SWA decode/verify wrapper, same rationale as fi_decode_plan --
+                # the dynamic split-KV grid baked at capture kv goes stale on replay at
+                # longer kv. EXL2_FI_DECODE_SPLITKV=1 restores dynamic split-KV for A/B.
+                disable_split_kv = os.environ.get("EXL2_FI_DECODE_SPLITKV", "0") != "1",
             )
         finally:
             torch.cuda.set_stream(prev_stream)
