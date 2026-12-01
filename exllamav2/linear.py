@@ -543,14 +543,20 @@ class ExLlamaV2Linear(ExLlamaV2Module):
                         if _col_range is not None:
                             lora_b = lora_b[:, _col_range[0]:_col_range[1]]
                     temp = torch.matmul(hidden_states.to(lora_a.dtype), lora_a)
-                    delta = torch.matmul(temp, lora_b)
                     if _tp_masks is not None:
                         mask = _tp_masks.get(lora)
                         if mask is not None:
                             q_len = _ctx.lora_q_len or 1
-                            rows = delta.shape[0]
-                            delta = delta * mask[:rows // q_len].repeat_interleave(q_len).unsqueeze(-1).to(delta.dtype)
-                    hidden_states_out += delta.to(hidden_states_out.dtype)
+                            rows = temp.shape[0]
+                            temp = temp * mask[:rows // q_len].repeat_interleave(q_len).unsqueeze(-1).to(temp.dtype)
+                    # addmm into the output storage: no (rows, out) delta materialization
+                    # (eager-prefill allocator ratchet -- see forward_tp).
+                    _out2 = hidden_states_out.view(-1, hidden_states_out.shape[-1])
+                    _t2 = temp.view(-1, temp.shape[-1])
+                    if _out2.dtype == _t2.dtype:
+                        torch.addmm(_out2, _t2, lora_b, out = _out2)
+                    else:
+                        hidden_states_out += torch.matmul(temp, lora_b).to(hidden_states_out.dtype)
 
         if intermediates:
             return {"hidden_states": hidden_states_out}
@@ -675,8 +681,17 @@ class ExLlamaV2Linear(ExLlamaV2Module):
                     m = mask[:rows // q_len].repeat_interleave(q_len).unsqueeze(-1)
                     b_t = lora_b if lora_b is not None else self.lora_b_tensors[lora][:, a:b]
                     x_in = _li if _li is not None else hs
-                    delta = torch.matmul(torch.matmul(x_in.to(lora_a.dtype), lora_a), b_t)
-                    out += (delta * m.to(delta.dtype)).to(out.dtype)
+                    # Accumulate straight into the reused GEMM output (addmm out=):
+                    # materializing a (rows, out_shard) delta per projection per chunk
+                    # churns ~GB of transient allocations in eager prefill and ratchets
+                    # the caching allocator's reserved pool as tail lengths vary. The
+                    # mask applies to the small (rows, r) intermediate -- identical math.
+                    temp = torch.matmul(x_in.to(lora_a.dtype), lora_a)
+                    temp = temp * m.to(temp.dtype)
+                    if out.dtype == temp.dtype:
+                        torch.addmm(out, temp, b_t, out = out)
+                    else:
+                        out += torch.matmul(temp, b_t).to(out.dtype)
 
         if output_split:
             return outputs
@@ -742,8 +757,11 @@ class ExLlamaV2Linear(ExLlamaV2Module):
                 r_full = ctx.all_reduce_hidden(partial_r, "lora_r")
                 if ctx.rank == 0:
                     m = mask[:rows // q_len].repeat_interleave(q_len).unsqueeze(-1)
-                    delta = torch.matmul(r_full, lora_b)
-                    outputs[0] += (delta * m.to(delta.dtype)).to(outputs[0].dtype)
+                    temp = r_full * m.to(r_full.dtype)
+                    if outputs[0].dtype == temp.dtype:
+                        torch.addmm(outputs[0], temp, lora_b, out = outputs[0])
+                    else:
+                        outputs[0] += torch.matmul(temp, lora_b).to(outputs[0].dtype)
 
         return outputs
 
@@ -1154,6 +1172,15 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         if self._tp_col_range is not None and not getattr(self, "_tp_keep_full_lora", False):
             self.lora_a_tensors[lora] = self.lora_a_tp[lora]
             self.lora_b_tensors[lora] = self.lora_b_tp[lora]
+            # The LoRA object's own tensor registry also holds the full tensors;
+            # replace those references too or the originals stay alive and the
+            # compaction frees nothing.
+            for _k, _m in lora.target_modules.items():
+                if _m is self:
+                    if _k.endswith("lora_A.weight"):
+                        lora.tensors[_k] = self.lora_a_tp[lora]
+                    elif _k.endswith("lora_B.weight"):
+                        lora.tensors[_k] = self.lora_b_tp[lora]
             self._lora_compacted[lora] = True
 
     def tp_load_rank_row(self, rank: int, broadcast_type_in: int, broadcast_type_out: int,

@@ -285,8 +285,9 @@ class ExLlamaV2Lora:
     def unload(self):
 
         for k, v in self.target_modules.items():
-            if self in v.lora_a_tensors: del v.lora_a_tensors[self]
-            if self in v.lora_b_tensors: del v.lora_b_tensors[self]
+            # Embedding/head modules carry trained-table shards, not A/B dicts.
+            if self in getattr(v, "lora_a_tensors", {}): del v.lora_a_tensors[self]
+            if self in getattr(v, "lora_b_tensors", {}): del v.lora_b_tensors[self]
             if self in getattr(v, "lora_a_tp", {}): del v.lora_a_tp[self]
             if self in getattr(v, "lora_b_tp", {}): del v.lora_b_tp[self]
             getattr(v, "_lora_compacted", {}).pop(self, None)

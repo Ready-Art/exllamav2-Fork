@@ -2892,9 +2892,12 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                                 continue
                             _rows = partial.shape[0]
                             _m = _lm[:_rows // _q_len].repeat_interleave(_q_len).unsqueeze(-1)
-                            _d = torch.matmul(
-                                torch.matmul(attn_outputs[0].to(_la.dtype), _la[_lo:_hi]), _lb)
-                            partial += (_d * _m.to(_d.dtype)).to(partial.dtype)
+                            _t = torch.matmul(attn_outputs[0].to(_la.dtype), _la[_lo:_hi])
+                            _t = _t * _m.to(_t.dtype)
+                            if partial.dtype == _t.dtype:
+                                torch.addmm(partial, _t, _lb, out = partial)
+                            else:
+                                partial += torch.matmul(_t, _lb).to(partial.dtype)
                     out_shard = _ctx.reduce_scatter_hidden(partial)
                     if _o_row_cpu is not None:
                         del partial
@@ -3403,9 +3406,12 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                 if _la is None or _lm is None:
                     continue
                 _m = _lm[:rows // _q_len].repeat_interleave(_q_len).unsqueeze(-1)
-                _d = torch.matmul(
-                    torch.matmul(gathered[0].to(_la.dtype), _la), _lb)
-                partials[0] += (_d * _m.to(_d.dtype)).to(partials[0].dtype)
+                _t = torch.matmul(gathered[0].to(_la.dtype), _la)
+                _t = _t * _m.to(_t.dtype)
+                if partials[0].dtype == _t.dtype:
+                    torch.addmm(partials[0], _t, _lb, out = partials[0])
+                else:
+                    partials[0] += torch.matmul(_t, _lb).to(partials[0].dtype)
 
         # BUG 75: in a rank-local worker there is exactly one device context, so the
         # host-staged all-reduce below would dereference None. The reduction is still
