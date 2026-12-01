@@ -57,10 +57,13 @@ class ExLlamaV2Lora:
         self.embed_tokens = None
         self.lm_head = None
 
-        # Compatibility check
-
-        assert not self.model.config.arch.lm.residual_stream_fp32, \
-            "LoRAs not (yet) supported for models with FP32 residual stream"
+        # Compatibility check. The TP path (theplan.md §13) applies LoRA as explicit
+        # dtype-safe matmul deltas on the projection outputs, so an FP32 residual
+        # stream is fine there (Gemma-4); the single-device fused-kernel pass_loras
+        # path still assumes fp16 and keeps the guard.
+        if self.model.config.arch.lm.residual_stream_fp32:
+            assert getattr(self.model, "tp_context", None) is not None, \
+                "LoRAs not (yet) supported for models with FP32 residual stream (single-device)"
 
         # Grab relevant items from LoRA config
 
@@ -89,7 +92,15 @@ class ExLlamaV2Lora:
             tensor = f[key]
 
             # Find target
-            if key.endswith(f'{self.config.arch.lm.keys["lm_head"]}.weight'):
+            # Tied-head archs (Gemma-4) map lm_head -> model.embed_tokens, so the
+            # trained embed_tokens copy would match this branch first; route embed
+            # keys to the embedding branch below instead.
+            if key.endswith(f'{self.config.arch.lm.keys["lm_head"]}.weight') \
+                    and not key.endswith("embed_tokens.weight"):
+                if getattr(self.model, "tp_context", None) is not None:
+                    raise NotImplementedError(
+                        "lm_head LoRAs are not supported on the TP path (vocab-parallel "
+                        "head emits full-vocab deltas); use an adapter without lm_head targets")
                 if tensor.dtype == torch.bfloat16:
                     tensor = tensor.to(torch.float16)
                 elif tensor.dtype == torch.float32:
@@ -104,23 +115,50 @@ class ExLlamaV2Lora:
                     tensor = tensor.to(torch.float16)
                 elif tensor.dtype == torch.float32:
                     tensor = tensor.to(torch.float16)
-                target_module = self.model.modules_dict["model.embed_tokens"]
+                target_module = self.model.modules_dict.get("model.embed_tokens") \
+                    or self.model.modules_dict.get("model.language_model.embed_tokens")
+                assert target_module is not None, "embed_tokens module not found"
+                if self.config.scale_emb != 1:
+                    tensor = tensor * self.config.scale_emb
+                # Vocab-sharded TP embedding (theplan.md §13): keep ONLY this rank's
+                # vocab slice of the trained table as a second shard on the module;
+                # forward() selects base vs adapter per batch row and SUM-reduces.
+                _vshard = getattr(target_module, "_tp_vocab_shard", None)
+                if _vshard is not None:
+                    a, b = _vshard
+                    shard = tensor[a:b].contiguous()
+                    if self.config.pad_token_id is not None and a <= self.config.pad_token_id < b:
+                        shard[self.config.pad_token_id - a].zero_()
+                    shard = safe_move_tensor(shard, target_module.device())
+                    if not hasattr(target_module, "lora_embed_shards"):
+                        target_module.lora_embed_shards = {}
+                    target_module.lora_embed_shards[self] = shard
+                    self.tensors[key] = shard
+                    self.target_modules[key] = target_module
+                    continue
                 tensor = safe_move_tensor(tensor, target_module.device())
                 self.embed_tokens = torch.nn.Embedding(tensor.shape[0], self.config.hidden_size, self.config.pad_token_id, device = "meta")
                 weight = torch.nn.Parameter(tensor, requires_grad=False)
-                if self.model.config.scale_emb != 1:
-                    weight *= self.model.config.scale_emb
                 self.embed_tokens.weight = weight
                 continue
 
-            i = key.find("model.layers.")
+            # Gemma-4 nests the decoder under model.language_model. (the fork's
+            # modules_dict uses the same prefix); older archs use model.layers.
+            # Check the LONGER prefix first: "model.layers." also matches inside
+            # "language_model.layers." and would truncate the key.
+            i = key.find("model.language_model.layers.")
+            prefix = "model.language_model.layers."
+            if i == -1:
+                i = key.find("model.layers.")
+                prefix = "model.layers."
             if i == -1: raise ValueError(f" ## Error: unsupported layer in {self.lora_path}: {key}")
 
             target_key = key[i:]
             ks = target_key.split(".")
-            decoder_idx = int(ks[2])
-            decoder_part = ks[3]
-            decoder_layer = ".".join(ks[4:-2])
+            li = ks.index("layers")
+            decoder_idx = int(ks[li + 1])
+            decoder_part = ks[li + 2]
+            decoder_layer = ".".join(ks[li + 3:-2])
             lora_half = ks[-2]
 
             if lora_half == "bias":
@@ -130,7 +168,10 @@ class ExLlamaV2Lora:
                 self.bias_ignored = True
                 continue
 
-            target_module = self.model.modules_dict["model.layers." + str(decoder_idx) + "." + decoder_part + "." + decoder_layer]
+            decoder_layer = decoder_layer.replace("_checkpoint_wrapped_module.", "")
+            target_module = self.model.modules_dict.get(prefix + str(decoder_idx) + "." + decoder_part + "." + decoder_layer)
+            if target_module is None:
+                raise ValueError(f" ## Error: LoRA target not in model: {prefix}{decoder_idx}.{decoder_part}.{decoder_layer}")
             # if decoder_part == "self_attn": target_module = target_module.self_attn
             # elif decoder_part == "mlp": target_module = target_module.mlp
             # else: raise ValueError(f" ## Error: unsupported layer in {self.lora_path}: {key}")
@@ -199,6 +240,9 @@ class ExLlamaV2Lora:
         for k, v in self.target_modules.items():
             if self in v.lora_a_tensors: del v.lora_a_tensors[self]
             if self in v.lora_b_tensors: del v.lora_b_tensors[self]
+            if self in getattr(v, "lora_a_tp", {}): del v.lora_a_tp[self]
+            if self in getattr(v, "lora_b_tp", {}): del v.lora_b_tp[self]
+            if self in getattr(v, "lora_embed_shards", {}): del v.lora_embed_shards[self]
 
         self.tensors = {}
         self.target_modules = {}

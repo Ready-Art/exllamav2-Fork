@@ -126,6 +126,15 @@ class ExLlamaV2Linear(ExLlamaV2Module):
 
         self.lora_a_tensors = {}
         self.lora_b_tensors = {}
+        # TP-sharded adapter views (theplan.md §13), prepared by prepare_tp_lora() at
+        # update_loras time: B sliced/permuted to the local output shard, A permuted to
+        # the local input order where the shard consumes permuted activations. Persistent
+        # (process-lifetime) so CUDA graphs can bake their addresses.
+        self.lora_a_tp = {}
+        self.lora_b_tp = {}
+        self._tp_col_range = None
+        self._tp_col_perm = None
+        self._tp_in_perm = None
 
         self.f_key = f_key
         self.f_beg = f_beg
@@ -473,13 +482,38 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         # Evaluate LoRAs
 
         if loras is not None:
+            _ctx = getattr(self.model, "tp_context", None)
+            _row_range = getattr(self, "_tp_row_range", None)
+            _col_range = getattr(self, "_tp_col_range", None)
+            _tp_masks = _ctx.lora_masks if _ctx is not None else None
             for lora in loras:
                 lora_a = self.lora_a_tensors.get(lora)
                 lora_b = self.lora_b_tensors.get(lora)
                 if lora_a is not None:
                     assert lora_b is not None
-                    temp = torch.matmul(hidden_states, lora_a)
-                    hidden_states_out += torch.matmul(temp, lora_b)
+                    if _tp_masks is not None and not _ctx.graph_mode \
+                            and not _ctx.lora_host_active.get(lora, True):
+                        continue
+                    # Rank-local shard geometry (theplan.md §13): row-sharded input ->
+                    # slice A (the delta is a partial sum the caller's reduce completes);
+                    # column-sharded output -> slice B (delta is already local).
+                    if lora in self.lora_a_tp:
+                        lora_a = self.lora_a_tp[lora]
+                        lora_b = self.lora_b_tp[lora]
+                    else:
+                        if _row_range is not None:
+                            lora_a = lora_a[_row_range[0]:_row_range[1]]
+                        if _col_range is not None:
+                            lora_b = lora_b[:, _col_range[0]:_col_range[1]]
+                    temp = torch.matmul(hidden_states.to(lora_a.dtype), lora_a)
+                    delta = torch.matmul(temp, lora_b)
+                    if _tp_masks is not None:
+                        mask = _tp_masks.get(lora)
+                        if mask is not None:
+                            q_len = _ctx.lora_q_len or 1
+                            rows = delta.shape[0]
+                            delta = delta * mask[:rows // q_len].repeat_interleave(q_len).unsqueeze(-1).to(delta.dtype)
+                    hidden_states_out += delta.to(hidden_states_out.dtype)
 
         if intermediates:
             return {"hidden_states": hidden_states_out}
@@ -508,6 +542,7 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         output_split: bool = False,
         dim: int = 1,
         skip_broadcast: bool = False,
+        lora_input: torch.Tensor | None = None,
         **kwargs
     ) -> torch.Tensor | dict[str: torch.Tensor]:
 
@@ -577,6 +612,35 @@ class ExLlamaV2Linear(ExLlamaV2Module):
             kwargs.get("pre_transformed", False)
         )
 
+        # Per-row LoRA (theplan.md §13), column-parallel: A replicated (in, r), B sliced
+        # to this shard's output range (zero-copy view). The input is full-width on every
+        # rank after the broadcast, so the delta needs NO extra collective. Mask is per
+        # BATCH row, expanded to token rows; persistent ctx buffer staged before replay
+        # -> one graph serves base + LoRA rows. Eager rounds skip adapters no row uses
+        # (host flag, no device sync); captured graphs always bake the ops (mask=0 kills
+        # the delta at replay).
+        if loras and ctx.lora_masks:
+            q_len = ctx.lora_q_len or 1
+            for lora in loras:
+                if not ctx.graph_mode and not ctx.lora_host_active.get(lora, True):
+                    continue
+                lora_a = self.lora_a_tp.get(lora, self.lora_a_tensors.get(lora))
+                lora_b = self.lora_b_tp.get(lora)
+                mask = ctx.lora_masks.get(lora)
+                if lora_a is None or mask is None:
+                    continue
+                # EXL2.5 shared-input transform: when pre_transformed, the GEMM input
+                # is awq+Hadamard-rotated; the LoRA delta must use the ORIGINAL
+                # activation (lora_input, full-width replicated on every rank).
+                _li = lora_input.view(-1, lora_input.shape[-1]) if lora_input is not None else None
+                for hs, out, (dev, a, b) in zip(hidden_states, outputs, split):
+                    rows = hs.shape[0]
+                    m = mask[:rows // q_len].repeat_interleave(q_len).unsqueeze(-1)
+                    b_t = lora_b if lora_b is not None else self.lora_b_tensors[lora][:, a:b]
+                    x_in = _li if _li is not None else hs
+                    delta = torch.matmul(torch.matmul(x_in.to(lora_a.dtype), lora_a), b_t)
+                    out += (delta * m.to(delta.dtype)).to(out.dtype)
+
         if output_split:
             return outputs
 
@@ -618,6 +682,31 @@ class ExLlamaV2Linear(ExLlamaV2Module):
             ctx.ext_tp_context,
             -1
         )
+
+        # Per-row LoRA, row-parallel: A sliced to the local INPUT range, partial r-dim
+        # sums all-reduced (tiny: rows x r), then rank 0 adds the full delta (B replicated)
+        # to its partial output -- the caller's existing output allreduce/RS sums it in
+        # exactly once. MP rank-local mode only (the reduce uses the P2P/NCCL AR path).
+        if loras and ctx.lora_masks:
+            assert ctx.rank is not None, \
+                "row-parallel LoRA requires the MP rank-local path (forward_tp_row)"
+            q_len = ctx.lora_q_len or 1
+            for lora in loras:
+                if not ctx.graph_mode and not ctx.lora_host_active.get(lora, True):
+                    continue
+                lora_a = self.lora_a_tensors.get(lora)
+                lora_b = self.lora_b_tensors.get(lora)
+                mask = ctx.lora_masks.get(lora)
+                if lora_a is None or mask is None:
+                    continue
+                partial_r = None
+                for hs, (dev, a, b) in zip(hidden_states, split):
+                    partial_r = torch.matmul(hs.to(lora_a.dtype), lora_a[a:b])
+                r_full = ctx.all_reduce_hidden(partial_r, "lora_r")
+                if ctx.rank == 0:
+                    m = mask[:rows // q_len].repeat_interleave(q_len).unsqueeze(-1)
+                    delta = torch.matmul(r_full, lora_b)
+                    outputs[0] += (delta * m.to(delta.dtype)).to(outputs[0].dtype)
 
         return outputs
 
@@ -979,7 +1068,43 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         self._tp_replicated_dev = rank
         self._tp_local_out_features = s
         self._tp_unmapped_perm = perm_out
+        # LoRA output-range for the rank-local column shard (forward() slices B).
+        self._tp_col_range = (a, b)
+        self._tp_col_perm = output_map
         return perm_out
+
+    def prepare_tp_lora(self, lora):
+        """Build the persistent TP-local adapter views for one loaded LoRA.
+
+        Column-parallel shard: A replicated (full input width), B sliced to the local
+        output range -- and row-GATHERED through output_map when the shard's outputs
+        were remap-loaded (gate/up carry down's q_perm so the unmapped down GEMM can
+        consume them directly; the LoRA delta must live in the same permuted space).
+
+        Permuted-input column shard (down unmap): the shard's q_perm was dropped and
+        its input arrives pre-permuted from gate/up, so A is gathered through that
+        permutation (full width -- the input is the gathered full intermediate).
+        """
+        a_t = self.lora_a_tensors.get(lora)
+        b_t = self.lora_b_tensors.get(lora)
+        if a_t is None or b_t is None:
+            self.lora_a_tp.pop(lora, None)
+            self.lora_b_tp.pop(lora, None)
+            return
+        # Storage orientation: lora_a is (in, r), lora_b is (r, out) -- the delta is
+        # (x @ A) @ B with NO transpose (same as the single-device forward path).
+        if self._tp_in_perm is not None:
+            _p = self._tp_in_perm.to(device = a_t.device, dtype = torch.int64)
+            a_t = a_t.index_select(0, _p)
+        if self._tp_col_range is not None:
+            a0, b0 = self._tp_col_range
+            if self._tp_col_perm is not None:
+                idx = self._tp_col_perm[a0:b0].to(device = b_t.device, dtype = torch.int64)
+                b_t = b_t.index_select(1, idx)
+            else:
+                b_t = b_t[:, a0:b0]
+        self.lora_a_tp[lora] = a_t.contiguous()
+        self.lora_b_tp[lora] = b_t.contiguous()
 
     def tp_load_rank_row(self, rank: int, broadcast_type_in: int, broadcast_type_out: int,
                          dim = None):

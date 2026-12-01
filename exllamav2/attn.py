@@ -2070,8 +2070,10 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                     _pre_tf = True
         # Qwen3.5 output gate: q_proj is 2x wide ([q|gate] per head), so the column
         # split unit is 2*head_dim. The gate half is peeled off below before q_norm/rope.
-        q = self.q_proj.forward_tp(_pn_in, loras = loras, output_split = True, dim = self.head_dim * self.q_gate_width, pre_transformed = _pre_tf)
-        k = self.k_proj.forward_tp(_pn_in, loras = loras, output_split = True, dim = self.head_dim, pre_transformed = _pre_tf)
+        q = self.q_proj.forward_tp(_pn_in, loras = loras, output_split = True, dim = self.head_dim * self.q_gate_width, pre_transformed = _pre_tf,
+                                   lora_input = post_norm if _pre_tf else None)
+        k = self.k_proj.forward_tp(_pn_in, loras = loras, output_split = True, dim = self.head_dim, pre_transformed = _pre_tf,
+                                   lora_input = post_norm if _pre_tf else None)
         # BUG 90a (TP): on a k-eq-v layer V is K, but the two must be INDEPENDENT
         # storages from this point on: the per-head-norm block applies v_norm to v and
         # k_norm to k, both in place, and rope_ rotates k in place. If `v` were the same
@@ -2081,7 +2083,8 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         # byte-identical to cached K (cos 1.0, V rms = the k_norm constant instead of 1.0,
         # on all 10 full layers x 4 devices). Clone each device's raw k output into a new
         # list so v and k diverge cleanly.
-        v = [x.clone() for x in k] if self.use_k_as_v else self.v_proj.forward_tp(_pn_in, loras = loras, output_split = True, dim = self.head_dim, pre_transformed = _pre_tf)
+        v = [x.clone() for x in k] if self.use_k_as_v else self.v_proj.forward_tp(_pn_in, loras = loras, output_split = True, dim = self.head_dim, pre_transformed = _pre_tf,
+                                                                                lora_input = post_norm if _pre_tf else None)
 
         # Peel the interleaved output gate off each device's q shard: [q(hd), gate(hd)]
         # per head. q_norm/rope below then see only the query half. newplan.md P6.
@@ -2873,6 +2876,25 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                         _buf.copy_(_o_row_cpu, non_blocking = True)
                         _o_row = _buf
                     partial = torch.matmul(attn_outputs[0], _o_row)
+                    # Row-parallel LoRA: this rank's attn shard IS the shard's logical
+                    # input range -> A sliced to it, B full; the delta partial joins the
+                    # reduce-scatter, which sums it across ranks exactly once (§13).
+                    if loras and _ctx.lora_masks and self._o_row_range is not None:
+                        _q_len = _ctx.lora_q_len or 1
+                        _lo, _hi = self._o_row_range
+                        for _lora in loras:
+                            if not _ctx.lora_host_active.get(_lora, True):
+                                continue
+                            _la = self.o_proj.lora_a_tensors.get(_lora)
+                            _lb = self.o_proj.lora_b_tensors.get(_lora)
+                            _lm = _ctx.lora_masks.get(_lora)
+                            if _la is None or _lm is None:
+                                continue
+                            _rows = partial.shape[0]
+                            _m = _lm[:_rows // _q_len].repeat_interleave(_q_len).unsqueeze(-1)
+                            _d = torch.matmul(
+                                torch.matmul(attn_outputs[0].to(_la.dtype), _la[_lo:_hi]), _lb)
+                            partial += (_d * _m.to(_d.dtype)).to(partial.dtype)
                     out_shard = _ctx.reduce_scatter_hidden(partial)
                     if _o_row_cpu is not None:
                         del partial
@@ -3363,6 +3385,28 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             )
             partials.append(buf)
 
+        # Row-parallel LoRA (theplan.md §13): the full logical attention output is
+        # available here (gathered), so dev0 computes the COMPLETE delta (full A, full B)
+        # and adds it to its partial -- the reduce below sums it in exactly once. Avoids
+        # the q_perm input-slice geometry entirely. MP: only rank 0 adds (every worker
+        # runs this function on its own partial; all ranks adding would multiply the
+        # delta by world).
+        if loras and ctx.lora_masks and (ctx.rank is None or ctx.rank == 0):
+            _q_len = ctx.lora_q_len or 1
+            torch.cuda.set_stream(self.model.get_device_context(dev0).stream)
+            for _lora in loras:
+                if not ctx.graph_mode and not ctx.lora_host_active.get(_lora, True):
+                    continue
+                _la = self.o_proj.lora_a_tensors.get(_lora)
+                _lb = self.o_proj.lora_b_tensors.get(_lora)
+                _lm = ctx.lora_masks.get(_lora)
+                if _la is None or _lm is None:
+                    continue
+                _m = _lm[:rows // _q_len].repeat_interleave(_q_len).unsqueeze(-1)
+                _d = torch.matmul(
+                    torch.matmul(gathered[0].to(_la.dtype), _la), _lb)
+                partials[0] += (_d * _m.to(_d.dtype)).to(partials[0].dtype)
+
         # BUG 75: in a rank-local worker there is exactly one device context, so the
         # host-staged all-reduce below would dereference None. The reduction is still
         # required -- each rank holds only its own partial sum over its slice of the input
@@ -3685,6 +3729,11 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             #   =0: off.
             self._o_fp16_row = None
             self._o_fp16_row_cpu = None
+            # LoRA input range of the fp16 row shard (logical Q-split order), for the
+            # eager-prefill row-parallel LoRA delta partial (theplan.md §13).
+            _qsp = ctx.get_split(BROADCAST_Q)
+            self._o_row_range = (_qsp[0][1] * self.head_dim, _qsp[0][2] * self.head_dim) \
+                if len(_qsp) == 1 else None
             _o_rs = os.environ.get("EXL2_TP_O_RS", "1")
             if _o_rs == "2" or (_o_rs == "1" and self.head_dim > 256):
                 _shard = self._build_o_fp16_row(rank)

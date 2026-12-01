@@ -285,7 +285,49 @@ class TPContext:
         # original per-row fi_decode wrappers). Same fixed-buffer graph contract.
         self.fi_decode_rows = {}
 
+        # Per-row LoRA gating (theplan.md §13): one persistent (max_batch,) half mask
+        # per loaded adapter, refreshed from cache.lora_ids before every replay / eager
+        # TP forward. Graphs bake the buffer ADDRESS; values are staged per round, so
+        # base + LoRA rows coexist in one captured batch. lora_q_len expands the per-row
+        # mask to token rows inside the projection LoRA deltas.
+        self.lora_masks = {}
+        self.lora_q_len = 1
+        self.lora_host_active = {}
+
         self.define_split(gpu_split, expect_cache_tokens, expect_cache_base)
+
+    def init_lora_masks(self, loras: list, max_batch: int):
+        """Allocate the persistent per-adapter mask buffers ONCE at adapter load /
+        update (process-lifetime-held, BUG-121 contract: a graph bakes these addresses;
+        reallocating on a later batch size would free them)."""
+        with torch.inference_mode(False):
+            for lora in loras:
+                if lora not in self.lora_masks:
+                    self.lora_masks[lora] = torch.zeros(
+                        max(max_batch, 1), dtype = torch.half, device = self.device)
+        for lora in list(self.lora_masks):
+            if lora not in loras:
+                del self.lora_masks[lora]
+
+    def stage_lora_masks(self, loras: list, row_lora_ids: list, q_len: int):
+        """Refresh every adapter's mask for the current batch rows. ``row_lora_ids``
+        is the per-batch-row adapter index (0 = base, i+1 = loras[i]). Host-side write
+        into the persistent device buffer — runs OUTSIDE capture, before replay."""
+        self.lora_q_len = q_len
+        if not loras:
+            return
+        rows = len(row_lora_ids)
+        for i, lora in enumerate(loras):
+            active = any(lid == i + 1 for lid in row_lora_ids)
+            self.lora_host_active[lora] = active
+            m = self.lora_masks.get(lora)
+            if m is None:
+                continue
+            vals = torch.tensor([1.0 if lid == i + 1 else 0.0 for lid in row_lora_ids],
+                                dtype = torch.half, device = m.device)
+            m[:rows].copy_(vals)
+            if rows < m.numel():
+                m[rows:].zero_()
 
 
     def unload(self):

@@ -178,6 +178,31 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 # collective; a divergent tap set would desync the graph state mode).
                 ctx["model"]._dflash_aux_taps = list(args[0])
                 conn.send(("ok", None))
+            elif cmd == "load-lora":
+                # LoRA on MP (theplan.md §13): every rank loads the adapter onto its
+                # own shard (A/B views + embed shard prepared by update_loras).
+                from exllamav2.lora import ExLlamaV2Lora
+                _dir, _scaling = args
+                # Mask buffers must cover the cache's batch capacity; the worker cfg
+                # keeps max_batch_size=1 so TP scratch sizing stays unchanged.
+                ctx["model"]._lora_mask_cap = ctx["cache"].batch_size
+                _lora = ExLlamaV2Lora.from_directory(ctx["model"], _dir, _scaling)
+                ctx.setdefault("loras", []).append(_lora)
+                conn.send(("ok", len(ctx["loras"])))
+            elif cmd == "unload-loras":
+                for _l in ctx.get("loras", []):
+                    _l.unload()
+                ctx["loras"] = []
+                conn.send(("ok", None))
+            elif cmd == "set-lora-row":
+                # Per-cache-row adapter identity (0 = base). The graph replay staging
+                # derives the per-row LoRA masks from this on every rank.
+                _c = ctx["cache"]
+                if not hasattr(_c, "lora_ids"):
+                    _c.lora_ids = [0] * _c.batch_size
+                _row, _lid = args
+                _c.lora_ids[_row] = _lid
+                conn.send(("ok", None))
             elif cmd == "head-shard":
                 # DFlash: this rank's vocab-parallel lm_head shard (CPU fp16), so the
                 # parent can assemble the full head for the drafter's logits GEMM.
@@ -2408,6 +2433,57 @@ class TPProcessGroup:
             w.recv()
         return out
 
+    def load_lora(self, directory: str, scaling: float = 1.0) -> int:
+        """Load an adapter on EVERY rank (theplan.md §13). Returns the 1-based
+        lora_id used for per-row routing (0 = base). Load order must match across
+        ranks -- the id is the adapter's position in the load sequence."""
+        from exllamav2.lora import ExLlamaV2Lora
+        for device, w in sorted(self.workers.items()):
+            w.send("load-lora", (directory, scaling))
+        ids = []
+        for device, w in sorted(self.workers.items()):
+            ids.append(w.recv())
+        # Mask buffers cover the cache's batch capacity (cfg.max_batch_size is not
+        # reliably set by the serving layer).
+        self.model._lora_mask_cap = self.cache.batch_size
+        lora = ExLlamaV2Lora.from_directory(self.model, directory, scaling)
+        if not hasattr(self, "_loras"):
+            self._loras = []
+        self._loras.append(lora)
+        lid = len(self._loras)
+        assert all(i == lid for i in ids), "LoRA load order desync across ranks"
+        return lid
+
+    def unload_loras(self):
+        for device, w in sorted(self.workers.items()):
+            w.send("unload-loras", ())
+        for device, w in sorted(self.workers.items()):
+            w.recv()
+        for l in getattr(self, "_loras", []):
+            l.unload()
+        self._loras = []
+        lids = getattr(self.cache, "lora_ids", None)
+        if lids:
+            for r in range(len(lids)):
+                self.set_row_lora(r, 0)
+
+    def set_row_lora(self, row: int, lora_id: int):
+        """Assign a cache row's adapter identity on every rank. The scheduler calls
+        this at job admission / reset / clone / cold-restore; reuse matching must
+        compare row_lora(row) against the incoming job's adapter (§13: K/V differs
+        across LoRA states, lineages never cross identities)."""
+        if not hasattr(self.cache, "lora_ids"):
+            self.cache.lora_ids = [0] * self.cache.batch_size
+        self.cache.lora_ids[row] = lora_id
+        for device, w in sorted(self.workers.items()):
+            w.send("set-lora-row", (row, lora_id))
+        for device, w in sorted(self.workers.items()):
+            w.recv()
+
+    def row_lora(self, row: int) -> int:
+        lids = getattr(self.cache, "lora_ids", None)
+        return lids[row] if lids else 0
+
     def prefill_staging_begin(self, row, needed):
         """INT8-primary batch prefill: open the fp16 staging for row ``row`` on
         every rank (depth >= needed = the position this prefill will reach).
@@ -2536,6 +2612,7 @@ class TPProcessGroup:
             _reset_gdn_row(self.cache, row)
         self._reset_mtp_kv_row(row)
         self.abort_flag.clear()
+        self.set_row_lora(row, 0)  # new lineage starts at base identity (§13)
 
     def clone_row(self, src, dst, p):
         """Shared-prefix prompt cache: copy slot ``src``'s committed K/V state at
@@ -2574,6 +2651,8 @@ class TPProcessGroup:
                 vs[dst, :p].copy_(vs[src, :p])
         mc.seq_lens[dst] = p
         mc.window_begs[dst] = wb
+        # LoRA identity travels with the cloned lineage (§13).
+        self.set_row_lora(dst, self.row_lora(src))
         if getattr(mc, "gdn_conv_states", None):
             snap = getattr(self, "_gdn_backup_rows", {}).get(src)
             assert snap is not None and snap[0] == p, \
@@ -2813,6 +2892,7 @@ class TPProcessGroup:
             "master_meta": meta,
             "pos": pos,
             "wb": wb,
+            "lora_id": self.row_lora(row),
             "local_snap": local_snap,
             "local_gdn": local_gdn,
             "shadow": shadow,
@@ -2841,6 +2921,8 @@ class TPProcessGroup:
             w.send("restore-row", (row, eid, p, wb, attach_snapshot))
         _restore_row_offload(self.cache, row, bundle["master_flat"],
                              bundle["master_meta"], p, wb)
+        # Cold-restore adopts the offloaded lineage's adapter identity (§13).
+        self.set_row_lora(row, bundle.get("lora_id", 0))
         if attach_snapshot and bundle.get("local_snap") is not None:
             backup, swb, sseq = bundle["local_snap"]
             if self.max_batch > 1:

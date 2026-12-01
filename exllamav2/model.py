@@ -1140,6 +1140,57 @@ class ExLlamaV2:
             if isinstance(module, ExLlamaV2MLP): module.update_loras()
             if isinstance(module, ExLlamaV2MoEMLP): module.update_loras()
 
+        # TP LoRA registry (theplan.md §13): collect every loaded adapter, build the
+        # persistent TP-local shard views, allocate the per-row mask buffers, and
+        # invalidate captured graphs -- they bake adapter tensor addresses, so an
+        # adapter load/unload must recapture (BUG-121 buffer-lifetime contract).
+        ctx = self.tp_context
+        if ctx is not None:
+            from exllamav2.linear import ExLlamaV2Linear
+            loras = []
+            def _collect(lin):
+                for l in lin.lora_a_tensors:
+                    if l not in loras:
+                        loras.append(l)
+            for module in self.modules:
+                if isinstance(module, ExLlamaV2Linear):
+                    _collect(module)
+                for v in vars(module).values():
+                    if isinstance(v, ExLlamaV2Linear):
+                        _collect(v)
+                for l in getattr(module, "lora_embed_shards", {}):
+                    if l not in loras:
+                        loras.append(l)
+            self._tp_loras = loras
+            for module in self.modules:
+                if isinstance(module, ExLlamaV2Linear):
+                    for l in loras: module.prepare_tp_lora(l)
+                for v in vars(module).values():
+                    if isinstance(v, ExLlamaV2Linear):
+                        for l in loras: v.prepare_tp_lora(l)
+            _cap = getattr(self, "_lora_mask_cap", None) or self.config.max_batch_size or 1
+            ctx.init_lora_masks(loras, _cap)
+            if self.tp_graph is not None:
+                self.tp_graph.clear()
+
+    def _stage_tp_lora_masks(self, cache, batch_size: int, seq_len: int, row_map = None):
+        """Refresh the per-row LoRA masks from the cache rows' adapter identity
+        (cache.lora_ids, maintained by the MP protocol). Host-side, runs OUTSIDE
+        capture before every replay / eager TP forward."""
+        ctx = self.tp_context
+        if ctx is None or not getattr(self, "_tp_loras", None):
+            return
+        if hasattr(cache, "_rc") and hasattr(cache, "_row"):
+            lids = getattr(cache._rc, "lora_ids", None)
+            row_lora_ids = [lids[cache._row] if lids else 0]
+        else:
+            lids = getattr(cache, "lora_ids", None)
+            if row_map is not None:
+                row_lora_ids = [lids[r] if lids else 0 for r in row_map]
+            else:
+                row_lora_ids = [lids[0] if lids else 0] * batch_size
+        ctx.stage_lora_masks(self._tp_loras, row_lora_ids, seq_len)
+
 
     def is_quant(self) -> bool:
 
@@ -1727,11 +1778,15 @@ class ExLlamaV2:
         # embedding; with multiple coexisting runners (decode / bonus / verify) the buffer must
         # be per-runner for the same reason.
 
+        _tp_loras = getattr(self, "_tp_loras", None) or None
+
         def run_embedding(ids: torch.Tensor) -> torch.Tensor:
-            """Embedding lookup on the host, result moved to dev0. Mirrors the eager path."""
+            """Embedding lookup on the host, result moved to dev0. Mirrors the eager path.
+            LoRA dual-table selection runs HERE (eager, per replay) with the masks staged
+            by stage_inputs -- the graph itself starts after the embedding."""
             with torch.inference_mode():
                 h = embed_module.forward(ids, cache = cache, attn_params = attn_params,
-                                        past_len = past_len, loras = None)
+                                        past_len = past_len, loras = _tp_loras)
             if h.device.type == "cpu":
                 h = h.to(ctx.device, non_blocking = False)
             return h
@@ -1784,6 +1839,8 @@ class ExLlamaV2:
             _prev = torch.cuda.current_stream(ctx.device)
             torch.cuda.set_stream(_dev0_stream)
             try:
+                self._stage_tp_lora_masks(cache, batch_size, seq_len,
+                                          row_map = _rmap if _batched else None)
                 _h0 = run_embedding(input_ids)
                 input_buf.copy_(_h0)
                 ctx.set_pos(past_len)
@@ -1816,6 +1873,8 @@ class ExLlamaV2:
 
         if runner is None:
             # First step of this shape: allocate the runner's static buffers, then capture.
+            self._stage_tp_lora_masks(cache, batch_size, seq_len,
+                                      row_map = _rmap if _batched else None)
             _h0 = run_embedding(input_ids)
             input_buf = torch.empty_like(_h0, device = ctx.device)
             # The bonus graph also returns the pre-final-norm hidden state. The copy into this
@@ -1887,7 +1946,7 @@ class ExLlamaV2:
                         cache = cache,
                         attn_params = attn_params,
                         past_len = past_len,
-                        loras = None,
+                        loras = _tp_loras,
                     )
                 # Keep a reference to the logits so they are not freed; the graph writes into
                 # this buffer on every replay.
@@ -2133,6 +2192,8 @@ class ExLlamaV2:
         attn_params.batch_seq_lens = list(seq_lens)
         attn_params.batch_window_begs = list(window_begs)
         attn_params.batch_row_map = list(row_map)
+        # Per-row LoRA identity for this batch (base + adapter rows coexist; §13).
+        self._stage_tp_lora_masks(cache, B, q_len, row_map = row_map)
         runner = self._tp_graph_step(
             input_ids, cache, attn_params, list(seq_lens), B, q_len, last_id_only,
             return_last_state = return_last_state,
@@ -2344,7 +2405,7 @@ class ExLlamaV2:
             and (seq_len == 1 or graph_verify)
             and not preprocess_only
             and (not extract_state_indices or graph_state or graph_aux)
-            and not loras
+            and (not loras or all(l in getattr(self, "_tp_loras", []) for l in loras))
             and not kwargs.get("indexed_embeddings")
             and self.tp_graph is not None
             and not (graph_verify and self._tp_graph_verify_failed)
@@ -2369,6 +2430,14 @@ class ExLlamaV2:
                     r["row_aux"] = graph_runner.aux_buf
 
         if graph_runner is None:
+
+            # Eager TP: apply every registered adapter, gated by the per-row masks
+            # (base rows get mask 0; the host-active flag skips unused adapters' GEMMs).
+            _loras_eff = loras
+            if self.tp_context is not None:
+                if not _loras_eff:
+                    _loras_eff = getattr(self, "_tp_loras", None) or None
+                self._stage_tp_lora_masks(cache, batch_size, seq_len)
 
             for idx, module in enumerate(self.modules):
 
@@ -2408,7 +2477,7 @@ class ExLlamaV2:
                 if idx == self.head_layer_idx and not getattr(self, "_tp_has_head", True):
                     break
 
-                x = module.forward(x, cache = cache, attn_params = attn_params, past_len = past_len, loras = loras, **kwargs)
+                x = module.forward(x, cache = cache, attn_params = attn_params, past_len = past_len, loras = _loras_eff, **kwargs)
 
                 # Sequence-parallel: the replicated embedding output enters the block
                 # stack as this rank's hidden shard (pure local slice, no collective).

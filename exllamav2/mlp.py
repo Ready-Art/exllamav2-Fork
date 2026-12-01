@@ -514,8 +514,10 @@ class ExLlamaV2MLP(ExLlamaV2Module):
                     _pn_in = _tf_out
                     _pre_tf = True
 
-        gate = self.gate_proj.forward_tp(_pn_in, output_split = True, pre_transformed = _pre_tf)
-        up = self.up_proj.forward_tp(_pn_in, output_split = True, pre_transformed = _pre_tf)
+        gate = self.gate_proj.forward_tp(_pn_in, loras = loras, output_split = True, pre_transformed = _pre_tf,
+                                         lora_input = post_norm if _pre_tf else None)
+        up = self.up_proj.forward_tp(_pn_in, loras = loras, output_split = True, pre_transformed = _pre_tf,
+                                     lora_input = post_norm if _pre_tf else None)
 
         outputs = []
         for idx, hs in enumerate(post_norm):
@@ -549,7 +551,7 @@ class ExLlamaV2MLP(ExLlamaV2Module):
             # decode_repl: gather the down RS output shard to FULL width, post-norm
             # full-width (no stat all_reduce), add the full residual. Mirrors attn.py.
             outputs = ctx.allgather(1, outputs, BROADCAST_ID, BROADCAST_ID)
-            down = self.down_proj.forward_tp(outputs, output_split = True)
+            down = self.down_proj.forward_tp(outputs, loras = loras, output_split = True)
             # Fused AG+post-norm+residual (EXL2_TP_FUSE_AGNR=1), mirrors attn.py.
             _fused = None
             _kv_for_fuse = (max(past_len) if isinstance(past_len, (list, tuple)) else (past_len or 0)) + q_len
@@ -573,6 +575,12 @@ class ExLlamaV2MLP(ExLlamaV2Module):
             # input slice (output_map remap), so the quantized row GEMM runs locally (no
             # intermediate allgather). Full-hidden partial reduce-scattered to the residual
             # shard. Serves prefill (q_len>32); decode_repl ROW_REPL uses the allreduce branch.
+            if loras:
+                # The row handle cannot serve the column-parallel LoRA fallthrough, and the
+                # remapped-input A geometry is unverified -- fail loud instead of silent salad.
+                raise NotImplementedError(
+                    "LoRA is not supported with EXL2_TP_DOWN_RS / EXL2_TP_ROW_REPL_DOWN "
+                    "row-parallel down_proj; use the default column-parallel down layout")
             partial = self.down_proj.forward(outputs[0], loras = loras)
             out_shard = ctx.reduce_scatter_hidden(partial)
             if self.post_layernorm is not None:
@@ -583,7 +591,7 @@ class ExLlamaV2MLP(ExLlamaV2Module):
 
         outputs = self.model.tp_context.allgather(1, outputs, BROADCAST_ID, BROADCAST_ID)
 
-        down = self.down_proj.forward_tp(outputs, output_split = True)
+        down = self.down_proj.forward_tp(outputs, loras = loras, output_split = True)
 
         if ctx.seqpar:
             # Sequence-parallel: down's RS-split output shard is the residual shard.
@@ -836,6 +844,10 @@ class ExLlamaV2MLP(ExLlamaV2Module):
             self._down_rs_row = True
         else:
             down_perm = self.down_proj.tp_load_rank(rank, BROADCAST_RS, unmap = True)
+            # LoRA (theplan.md §13): down's q_perm was dropped from the shard; its input
+            # arrives pre-permuted from gate/up (output_map = down_perm). The LoRA A must
+            # be gathered through the same permutation (prepare_tp_lora).
+            self.down_proj._tp_in_perm = down_perm
 
         if self.gate_proj is not None:
             self.gate_proj.tp_load_rank(rank, BROADCAST_ID, output_map = down_perm)

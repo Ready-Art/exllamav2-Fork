@@ -176,9 +176,6 @@ class ExLlamaV2Embedding(ExLlamaV2Module):
             if kwargs.get("indexed_embeddings"):
                 raise NotImplementedError(
                     "vocab-sharded embedding does not support indexed_embeddings")
-            if loras is not None and loras[0].embed_tokens is not None:
-                raise NotImplementedError(
-                    "vocab-sharded embedding does not support embed_tokens LoRAs")
 
         # Apply indexed embeddings
 
@@ -241,9 +238,9 @@ class ExLlamaV2Embedding(ExLlamaV2Module):
         # Call embedding module if no indexed embeddings
 
         else:
-            if loras is not None and loras[0].embed_tokens is not None:
-                hidden_states = loras[0].embed_tokens(hidden_states)
-            elif getattr(self, "_tp_vocab_shard", None) is not None:
+            _ctx = getattr(self.model, "tp_context", None)
+            _masks = _ctx.lora_masks if _ctx is not None else None
+            if getattr(self, "_tp_vocab_shard", None) is not None:
                 # Vocab-sharded lookup: out-of-range ids clamp to local row 0 and are
                 # zeroed, then the partials are SUM-reduced -- each id belongs to exactly
                 # one rank, so the sum is the exact full embedding row (no precision
@@ -253,17 +250,48 @@ class ExLlamaV2Embedding(ExLlamaV2Module):
                 a, b = self._tp_vocab_shard
                 ids = hidden_states
                 local = (ids - a).clamp(0, b - a - 1)
+                in_range = ((ids >= a) & (ids < b)).unsqueeze(-1)
                 part = self.embedding(local)
-                part.mul_(((ids >= a) & (ids < b)).unsqueeze(-1).to(part.dtype))
+                part.mul_(in_range.to(part.dtype))
+                # Dual-table per-row LoRA embedding (theplan.md §13): the adapter's
+                # trained embed_tokens rides as a second vocab shard; select base vs
+                # adapter per BATCH row with the persistent ctx mask BEFORE the SUM
+                # reduce. Graph-safe: both tables + mask are process-lifetime buffers.
+                _shards = getattr(self, "lora_embed_shards", {})
+                if _shards:
+                    _B = ids.shape[0]
+                    for _lora, _shard in _shards.items():
+                        _mask = _masks.get(_lora) if _masks is not None else None
+                        _lp = torch.nn.functional.embedding(local, _shard)
+                        _lp.mul_(in_range.to(_lp.dtype))
+                        if _mask is not None:
+                            part = torch.where(_mask[:_B].view(_B, 1, 1).bool(), _lp, part)
+                        elif loras is not None and _lora in loras:
+                            part = _lp
                 import torch.distributed as dist
                 if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
                     from exllamav2.tensor_p import _CollTimer, _PREFILL_TRACE
-                    _ctx = self.model.tp_context
                     with _CollTimer(_PREFILL_TRACE and ids.numel() > 32 and not _ctx.graph_mode):
                         _p2p = getattr(_ctx, "p2p", None)
                         if _p2p is None or not _p2p.allreduce(part):
                             dist.all_reduce(part, op = dist.ReduceOp.SUM)
                 hidden_states = part
+            elif _masks and loras is not None and any(l.embed_tokens is not None for l in loras):
+                # Replicated TP table (rank-local worker): per-row base vs adapter select.
+                _ids = hidden_states
+                _B = _ids.shape[0]
+                hidden_states = self.embedding(_ids)
+                for _lora in loras:
+                    if _lora.embed_tokens is None:
+                        continue
+                    _mask = _masks.get(_lora)
+                    _le = _lora.embed_tokens(_ids)
+                    if _mask is not None:
+                        hidden_states = torch.where(_mask[:_B].view(_B, 1, 1).bool(), _le, hidden_states)
+                    else:
+                        hidden_states = _le
+            elif loras is not None and loras[0].embed_tokens is not None:
+                hidden_states = loras[0].embed_tokens(hidden_states)
             else:
                 hidden_states = self.embedding(hidden_states)
 
