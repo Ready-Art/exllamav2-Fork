@@ -1545,8 +1545,11 @@ class TPProcessGroup:
         """Distributed rewind: moves the master cache AND every worker cache to ``n``.
         The SWA ring shift is a deterministic function of ``current_seq_len`` (BUG 94),
         so moving all ranks in lockstep keeps every ring in sync with no extra traffic."""
+        # Send to every worker first, then collect: the per-rank GDN rewind overlaps
+        # instead of serializing three send/recv round-trips (the rewind is pipe-bound).
         for device, w in sorted(self.workers.items()):
             w.send("set-seqlen", (n,))
+        for device, w in sorted(self.workers.items()):
             w.recv()
         # Master rank's own hybrid state mirrors the workers' set-seqlen handler.
         if hasattr(self.cache, "gdn_staging"):
@@ -2321,6 +2324,7 @@ class TPProcessGroup:
         seq_lens = list(seq_lens)
         for device, w in sorted(self.workers.items()):
             w.send("set-seqlens", (seq_lens,))
+        for device, w in sorted(self.workers.items()):
             w.recv()
         # Master rank's own GDN shard must rewind too (workers handle theirs in the
         # set-seqlens handler).
@@ -2331,6 +2335,7 @@ class TPProcessGroup:
     def mtp_set_seq_len_row(self, row, n):
         for device, w in sorted(self.workers.items()):
             w.send("set-seqlen-row", (row, n))
+        for device, w in sorted(self.workers.items()):
             w.recv()
         self.cache.seq_lens[row] = n
 
