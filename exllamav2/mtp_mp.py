@@ -682,10 +682,15 @@ class MTPMPBatchDriver:
     # -- per-row lifecycle -------------------------------------------------
 
     def begin_row(self, r: int, prompt_ids: torch.Tensor, logits, state,
-                  settings=None, tokenizer=None, seq_ids=None, ban_tokens=None):
+                  settings=None, tokenizer=None, seq_ids=None, ban_tokens=None,
+                  full_states=None):
         """Arm row r after its prefill. ``logits``/``state`` are the prefill's last-row
         outputs (None forces the heal recommit). The first bonus is decided here and
-        queued for emission; its KV is committed by the first verify round (mode B)."""
+        queued for emission; its KV is committed by the first verify round (mode B).
+        ``full_states`` (1, L, H) per-position target states prefills the built-in
+        drafter's own row KV (the assistant drafter gathers KV instead)."""
+        if full_states is not None and hasattr(self.drafter, "prefill_target_row"):
+            self.drafter.prefill_target_row(r, prompt_ids, full_states.float().cpu())
         # Sparse draft head: count the prompt's tokens and rebuild the subset at this
         # job boundary (never mid-round). A changed subset invalidates the captured
         # batch draft graphs; they recapture lazily on the next round. Other active
@@ -814,7 +819,9 @@ class MTPMPBatchDriver:
         # COMMITTED token), query at the bonus's OWN position pos over KV ending at
         # pos-1 (exl3: positions = kv_seqlens) -- the scalar driver's geometry.
         _t = self._time.perf_counter()
-        pg.gather_kv_mtp_batch(rows)
+        # Built-in drafters keep their own per-row KV (no target-KV shadow gather).
+        if not getattr(self.drafter, "is_builtin", False):
+            pg.gather_kv_mtp_batch(rows)
         self.drafter.gather_target_batch(rows)
         self.t_gather += self._time.perf_counter() - _t
         base_tok = torch.tensor([[self.rows[r]["pending_bonus"]] for r in rows],
@@ -1050,8 +1057,20 @@ class MTPMPBatchDriver:
             self.mtp_drafts += W
 
         self.t_accept += self._time.perf_counter() - _t
+        # Built-in MTP: advance each row's drafter KV over its accepted tokens (drafts +
+        # bonus) using the target's verified per-row states. The assistant drafter has no
+        # own KV (it re-gathers from the target each round), so this hook is built-in only.
+        if hasattr(self.drafter, "commit_batch"):
+            ids_list, states_list, pos_list = [], [], []
+            for bi, r in enumerate(rows):
+                pend = self.rows[r]["pending"]
+                ids_list.append(torch.tensor([pend], dtype=torch.long))
+                states_list.append(vstates[bi:bi + 1, :len(pend)].float().cpu())
+                pos_list.append(pos[bi])
+            self.drafter.commit_batch(rows, ids_list, states_list, pos_list)
         # One distributed rewind for every row (full layers: bookkeeping only; SWA: the
-        # ring fill shrinks, slots beyond it are ignored until overwritten).
+        # ring fill shrinks, slots beyond it are ignored until overwritten; hybrid GDN:
+        # per-row recurrent-state restore from the verify staging).
         _t = self._time.perf_counter()
         pg.mtp_set_seq_lens(new_lens)
         self.t_rewind += self._time.perf_counter() - _t

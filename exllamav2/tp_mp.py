@@ -265,9 +265,19 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 # (row, input_ids, last_id_only). MTP heal / recommit fallback.
                 result = _worker_forward_state_row(ctx, *args)
                 conn.send(("ok", result))
+            elif cmd == "forward-row-states":
+                # Eager prefill chunk returning (logits, per-position row_states):
+                # (row, input_ids). Built-in MTP drafter prefill state source.
+                result = _worker_forward_row_states(ctx, *args)
+                conn.send(("ok", result))
             elif cmd == "set-seqlens":
                 # Distributed per-row rewind: replace the whole seq_lens list.
-                ctx["cache"].seq_lens[:] = args[0]
+                # Hybrid GDN: restore each slot's recurrent state to its accepted
+                # prefix from the batched verify staging (full layers: bookkeeping only).
+                _c = ctx["cache"]
+                if hasattr(_c, "gdn_staging") and getattr(_c, "gdn_staging", False):
+                    ctx["model"].gdn_rewind_to_rows(_c, args[0])
+                _c.seq_lens[:] = args[0]
                 conn.send(("ok", None))
             elif cmd == "set-seqlen-row":
                 ctx["cache"].seq_lens[args[0]] = args[1]
@@ -966,6 +976,22 @@ def _worker_forward_state_row(ctx, row, input_ids, last_id_only):
     if isinstance(r, tuple):
         return r
     return (r, None)
+
+
+def _worker_forward_row_states(ctx, row, input_ids):
+    """Eager prefill chunk on one row returning (logits, row_states (1,T,H)) on rank 0.
+    Built-in MTP drafter prefill consumes the per-position target states."""
+    model = ctx["model"]
+    cache = ctx["cache"]
+    dev = ctx["device"]
+    if input_ids.device.index != dev:
+        input_ids = input_ids.to(dev)
+    r = model.forward(input_ids, cache = cache.row_view(row),
+                      last_id_only = True, return_row_states = True,
+                      cpu_logits = True, use_graphs = False)
+    if ctx["rank"] != 0:
+        return None
+    return r
 
 
 def _worker_kv_pack_batch(ctx, lf, ls, specs, mode = "fp16"):
@@ -2279,12 +2305,27 @@ class TPProcessGroup:
             w.recv()
         return out
 
+    def forward_row_states(self, row, input_ids):
+        """Eager prefill chunk on one row returning (logits, row_states) where
+        row_states is (1, T, H) pre-final-norm state per position. Built-in MTP
+        drafter prefill needs the target's per-position states over the prompt."""
+        for device, w in sorted(self.workers.items()):
+            w.send("forward-row-states", (row, input_ids))
+        out = _worker_forward_row_states(self.master_ctx, row, input_ids)
+        for device, w in sorted(self.workers.items()):
+            w.recv()
+        return out
+
     def mtp_set_seq_lens(self, seq_lens):
         """Distributed per-row rewind: replace every rank's seq_lens list at once."""
         seq_lens = list(seq_lens)
         for device, w in sorted(self.workers.items()):
             w.send("set-seqlens", (seq_lens,))
             w.recv()
+        # Master rank's own GDN shard must rewind too (workers handle theirs in the
+        # set-seqlens handler).
+        if hasattr(self.cache, "gdn_staging") and getattr(self.cache, "gdn_staging", False):
+            self.model.gdn_rewind_to_rows(self.cache, seq_lens)
         self.cache.seq_lens[:] = seq_lens
 
     def mtp_set_seq_len_row(self, row, n):

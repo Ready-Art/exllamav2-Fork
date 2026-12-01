@@ -38,6 +38,62 @@ def _l2norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     return x * torch.rsqrt(x.pow(2).sum(-1, keepdim=True) + eps)
 
 
+# Fused recurrent delta-scan kernel (exllamav2_ext/cuda/gdn_scan.cu): one block
+# per (batch, value-head), state column in registers across the whole T loop,
+# in-kernel l2norm. Replaces the per-token torch op chain. EXL2_GDN_CUDA=0
+# restores the torch reference. Small-T window: above it the chunked matmul
+# form wins (prefill); decode/verify/rewind all sit far below.
+_GDN_CUDA = os.environ.get("EXL2_GDN_CUDA", "1") != "0"
+_GDN_KERNEL_MAX_T = int(os.environ.get("EXL2_GDN_KERNEL_MAX_T", "64"))
+
+
+def _stage_put(stage: dict, key: str, src: torch.Tensor, max_rows: int | None = None) -> torch.Tensor:
+    """
+    Record a verify-staging tensor into a PERSISTENT buffer. The first call
+    allocates (eager warmup); every later call copies into the same buffer, so
+    the address is stable across CUDA-graph capture/replay (BUG 121: a per-call
+    clone frees the address baked into an earlier graph). Buffers live in the
+    cache's gdn_stage dict, which gdn_rewind_to keeps alive between rounds.
+    max_rows sizes the buffer to the cache's full batch so it never reallocates
+    when the active batch size B changes between per-B graphs (only the first
+    src.shape[0] rows are written/read).
+    """
+    buf = stage.get(key)
+    rows = max_rows if max_rows is not None else src.shape[0]
+    if buf is None or buf.shape[1:] != src.shape[1:] or buf.dtype != src.dtype or buf.shape[0] < rows:
+        buf = torch.empty((rows, *src.shape[1:]), dtype=src.dtype, device=src.device)
+        stage[key] = buf
+    buf[:src.shape[0]].copy_(src)
+    return buf
+
+
+def _recurrent_scan_raw(q, k, v, g, beta, state, row_map=None):
+    """
+    Recurrent scan over RAW (un-normalized) q/k — the CUDA kernel l2-normalizes
+    and pre-scales q internally; the torch fallback normalizes here. q/k/v
+    (B, T, H, D), g/beta (B, T, H), state (rows, H, dk, dv) fp32 advanced in place.
+    row_map (B,) int32 maps batch row -> state row (batched verify); None = identity.
+    """
+    B, T, H, dk = q.shape
+    dv = v.shape[-1]
+    if _GDN_CUDA and q.is_cuda and dk == 128 and 128 <= dv <= 1024 and dv % 32 == 0:
+        out = torch.empty((B, T, H, dv), dtype=torch.float32, device=q.device)
+        ext_c.gdn_recurrent_scan(
+            q.half().contiguous(), k.half().contiguous(), v.half().contiguous(),
+            g.float().contiguous(), beta.half().contiguous(), state, out,
+            row_map if row_map is not None else none_tensor)
+        return out
+    if row_map is not None:
+        # Torch fallback: gather/scatter the active state rows.
+        st = state.index_select(0, row_map)
+        o = _recurrent_scan(_l2norm(q.float()), _l2norm(k.float()),
+                            v.float(), g.float(), beta.float(), st)
+        state.index_copy_(0, row_map, st)
+        return o
+    return _recurrent_scan(_l2norm(q.float()), _l2norm(k.float()),
+                           v.float(), g.float(), beta.float(), state)
+
+
 def _recurrent_scan(q, k, v, g, beta, state):
     """
     Per-token gated delta recurrence, fp32. q/k/v: (B, T, H, D) (q/k already
@@ -480,16 +536,18 @@ class ExLlamaV2GatedDeltaNet(ExLlamaV2Module):
         out = on * gate
         return out.to(dtype).view(shape)
 
-    def _scan(self, q, k, v, g, beta, state, chunked: bool):
+    def _scan(self, q, k, v, g, beta, state, chunked: bool, row_map=None):
         """q/k/v (B, T, H, D) fp16 -> fp32 scan; state advanced in place."""
-        q = _l2norm(q.float())
-        k = _l2norm(k.float())
-        v = v.float()
-        g = g.float()
-        beta = beta.float()
-        if chunked and q.shape[1] > 1:
-            return _chunk_scan(q, k, v, g, beta, state)
-        return _recurrent_scan(q, k, v, g, beta, state)
+        if chunked and q.shape[1] > _GDN_KERNEL_MAX_T:
+            q = _l2norm(q.float())
+            k = _l2norm(k.float())
+            if row_map is not None:
+                st = state.index_select(0, row_map)
+                o = _chunk_scan(q, k, v.float(), g.float(), beta.float(), st)
+                state.index_copy_(0, row_map, st)
+                return o
+            return _chunk_scan(q, k, v.float(), g.float(), beta.float(), state)
+        return _recurrent_scan_raw(q, k, v, g, beta, state, row_map)
 
     def _local_state(self, cache, past_len: int):
         """
@@ -505,15 +563,17 @@ class ExLlamaV2GatedDeltaNet(ExLlamaV2Module):
         bconv = cache.gdn_conv_backup[li]
         bssm = cache.gdn_ssm_backup[li]
 
-        if past_len == 0:
-            conv.zero_()
-            ssm.zero_()
-            cache.gdn_backup_pos[li] = -1
-        elif cache.gdn_backup_pos.get(li, -1) == past_len:
-            # Rewound to the snapshot (e.g. token healing popped the last token):
-            # restore the pre-step state before re-advancing.
-            conv.copy_(bconv)
-            ssm.copy_(bssm)
+        # Host-decided reset/restore stay out of the captured region (see forward_tp_old).
+        if not getattr(self.model.tp_context, "graph_mode", False):
+            if past_len == 0:
+                conv.zero_()
+                ssm.zero_()
+                cache.gdn_backup_pos[li] = -1
+            elif cache.gdn_backup_pos.get(li, -1) == past_len:
+                # Rewound to the snapshot (e.g. token healing popped the last token):
+                # restore the pre-step state before re-advancing.
+                conv.copy_(bconv)
+                ssm.copy_(bssm)
         return conv, ssm, bconv, bssm
 
     def _stash_backup(self, cache, conv, ssm, bconv, bssm, past_len: int):
@@ -547,10 +607,57 @@ class ExLlamaV2GatedDeltaNet(ExLlamaV2Module):
             nk_l = stage.get("nk_l", self.nk)
             nv_l = stage.get("nv_l", self.nv)
             qc, kc, vc = co.split([kd_l, kd_l, vd_l], dim=-1)
-            qh = _l2norm(qc.view(Bn, n, nk_l, self.dk).float()).repeat_interleave(self.group, dim=2)
-            kh = _l2norm(kc.view(Bn, n, nk_l, self.dk).float()).repeat_interleave(self.group, dim=2)
-            vh = vc.view(Bn, n, nv_l, self.dv).float()
-            _recurrent_scan(qh, kh, vh, stage["g"][:, :n], stage["beta"][:, :n], ssm)
+            qh = qc.view(Bn, n, nk_l, self.dk).repeat_interleave(self.group, dim=2)
+            kh = kc.view(Bn, n, nk_l, self.dk).repeat_interleave(self.group, dim=2)
+            vh = vc.view(Bn, n, nv_l, self.dv)
+            _recurrent_scan_raw(qh, kh, vh, stage["g"][:, :n], stage["beta"][:, :n], ssm)
+        cache.gdn_backup_pos[self.layer_idx] = -1
+
+    @torch.inference_mode()
+    def rewind_state_row(self, cache, pos: int, slot: int, stage_start):
+        """
+        Per-cache-slot rewind for batched verify: restore slot `slot`'s recurrent
+        state to the prefix ending at `pos` from the staged window. The staging
+        buffers are batch-indexed (batch row bi -> cache slot row_map[bi]); base_ssm
+        is full-width (indexed by slot). Skips slots not in the staged batch.
+        """
+        stage = cache.gdn_stage.get(self.layer_idx)
+        if stage is None:
+            return
+        rmap = stage.get("row_map")
+        if rmap is not None:
+            if slot not in rmap:
+                return
+            bi = rmap.index(slot)
+        else:
+            if slot != 0:
+                return
+            bi = 0
+        # Slots admitted after this verify (or fully reset) were not advanced by it;
+        # nothing to restore. Only the staged window's own rows rewind.
+        if pos <= 0:
+            return
+        ss = stage_start[bi] if isinstance(stage_start, (list, tuple)) else stage_start
+        n = pos - ss
+        if n < 0 or n > cache.gdn_stage_len:
+            return
+        conv = cache.gdn_conv_states[self.layer_idx]
+        ssm = cache.gdn_ssm_states[self.layer_idx]
+        K = self.conv_kernel
+        conv[slot:slot + 1].copy_(stage["hist"][bi:bi + 1, :, n:n + K - 1])
+        ssm[slot:slot + 1].copy_(stage["base_ssm"][bi:bi + 1])
+        if n > 0:
+            co = stage["qkv"][bi:bi + 1, :n]
+            kd_l = stage.get("kd_l", self.kd)
+            vd_l = stage.get("vd_l", self.vd)
+            nk_l = stage.get("nk_l", self.nk)
+            nv_l = stage.get("nv_l", self.nv)
+            qc, kc, vc = co.split([kd_l, kd_l, vd_l], dim=-1)
+            qh = qc.view(1, n, nk_l, self.dk).repeat_interleave(self.group, dim=2)
+            kh = kc.view(1, n, nk_l, self.dk).repeat_interleave(self.group, dim=2)
+            vh = vc.view(1, n, nv_l, self.dv)
+            _recurrent_scan_raw(qh, kh, vh, stage["g"][bi:bi + 1, :n],
+                                stage["beta"][bi:bi + 1, :n], ssm[slot:slot + 1])
         cache.gdn_backup_pos[self.layer_idx] = -1
 
     def forward(
@@ -598,10 +705,10 @@ class ExLlamaV2GatedDeltaNet(ExLlamaV2Module):
                 # MTP verify: record base state + conv history + scan inputs so the
                 # accepted prefix can be restored afterwards (gdn_rewind_to).
                 stage = cache.gdn_stage.setdefault(self.layer_idx, {})
-                stage["base_conv"] = conv.clone()
-                stage["base_ssm"] = ssm.clone()
+                _stage_put(stage, "base_conv", conv)
+                _stage_put(stage, "base_ssm", ssm)
                 xh = torch.cat([conv, qkv.transpose(1, 2)], dim=-1)
-                stage["hist"] = xh.clone()
+                _stage_put(stage, "hist", xh)
                 C, K = self.conv_dim, self.conv_kernel
                 conv_out = F.conv1d(xh, self.conv1d_weight.view(C, 1, K), groups=C).transpose(1, 2)
                 conv.copy_(xh[..., -(K - 1):])
@@ -635,9 +742,9 @@ class ExLlamaV2GatedDeltaNet(ExLlamaV2Module):
 
         beta, g = self._gates(b, a)
         if staging:
-            stage["qkv"] = conv_out.detach().clone()
-            stage["beta"] = beta.detach().clone()
-            stage["g"] = g.detach().clone()
+            _stage_put(stage, "qkv", conv_out.detach())
+            _stage_put(stage, "beta", beta.detach())
+            _stage_put(stage, "g", g.detach())
         if split_scan:
             # Scan the prefix (chunked) to reach the state after T-1 tokens, fix the
             # SSM backup to that state (the early stash captured the pre-scan state),
@@ -747,6 +854,7 @@ class ExLlamaV2GatedDeltaNet(ExLlamaV2Module):
             nv_l = vb - va
             nk_l = nv_l // self.group
             ka = va // self.group
+            _rmap_t = None
 
             qkv = torch.cat([q[idx], k[idx], v[idx]], dim=-1)   # (rows, local_conv_dim)
             qkv = qkv.view(B, T, -1)
@@ -766,9 +874,32 @@ class ExLlamaV2GatedDeltaNet(ExLlamaV2Module):
                     dev_cache = cache.caches[dev]
                 conv_full = dev_cache.gdn_conv_states[self.layer_idx]
                 ssm_full = dev_cache.gdn_ssm_states[self.layer_idx]
+                # Batched verify: batch row b -> cache slot row_map[b]. Gather the
+                # active conv rows into a contiguous (B, ...) working tensor (the conv
+                # ops align with the B-row qkv); the ssm kernel scatters via row_map.
+                _rmap_list = getattr(attn_params, "batch_row_map", None) if rank_local else None
+                if _rmap_list is not None:
+                    # index_select/index_copy_ require int64; ctx.row_map_tp is int32
+                    # (kv_write kernel). Keep a persistent long buffer and copy_ the
+                    # refreshed int32 map into it each step (the copy_ is captured, so
+                    # replays pick up the current row_map -- graph-safe).
+                    _rmap_i32 = ctx.row_map_tp[dev]
+                    if not hasattr(self, "_rmap_long") or self._rmap_long.numel() < _rmap_i32.numel():
+                        self._rmap_long = torch.empty(_rmap_i32.numel(), dtype=torch.long, device=qkv.device)
+                    _rmap_t = self._rmap_long[:B]
+                    _rmap_t.copy_(_rmap_i32[:B])
+                else:
+                    _rmap_t = None
                 if rank_local:
-                    conv_state = conv_full
-                    ssm = ssm_full
+                    if _rmap_t is not None:
+                        conv_state = conv_full.index_select(0, _rmap_t)
+                        ssm = ssm_full
+                    else:
+                        # Scalar forward on a multi-batch cache: operate on the first
+                        # B rows (views; updates propagate). Batched verify scatters
+                        # via row_map instead.
+                        conv_state = conv_full[:B]
+                        ssm = ssm_full[:B]
                 else:
                     # Full-size per-device state: view this device's slice.
                     q_lo, q_hi = ka * self.dk, (ka + nk_l) * self.dk
@@ -784,18 +915,31 @@ class ExLlamaV2GatedDeltaNet(ExLlamaV2Module):
                 bconv = dev_cache.gdn_conv_backup[self.layer_idx]
                 bssm = dev_cache.gdn_ssm_backup[self.layer_idx]
                 if rank_local:
-                    bconv_s, bssm_s = bconv, bssm
+                    bconv_s, bssm_s = bconv[:B], bssm[:B]
                 else:
                     bconv_s = bconv[:, cidx, :]
                     bssm_s = bssm[:, va:vb]
                 pl = past_len
-                if pl == 0:
-                    conv_state.zero_()
-                    ssm.zero_()
-                    dev_cache.gdn_backup_pos[self.layer_idx] = -1
-                elif dev_cache.gdn_backup_pos.get(self.layer_idx, -1) == pl:
-                    conv_state.copy_(bconv_s)
-                    ssm.copy_(bssm_s)
+                # The reset (pos 0) / one-token restore (backup_pos == pl) are host-decided
+                # branches that a replay cannot re-evaluate; _gdn_graph_ok runs those rounds
+                # EAGER. In graph mode bake only the steady-state branch: during capture
+                # warmup the stash sets backup_pos == pl, which would otherwise bake the
+                # restore branch and reset the recurrent state on every replay (repetition).
+                if not getattr(ctx, "graph_mode", False):
+                    if pl == 0:
+                        conv_state.zero_()
+                        if _rmap_t is not None:
+                            ssm.index_fill_(0, _rmap_t, 0)
+                        else:
+                            ssm.zero_()
+                        dev_cache.gdn_backup_pos[self.layer_idx] = -1
+                    elif dev_cache.gdn_backup_pos.get(self.layer_idx, -1) == pl:
+                        if _rmap_t is not None:
+                            conv_state.copy_(bconv.index_select(0, _rmap_t))
+                            ssm.index_copy_(0, _rmap_t, bssm.index_select(0, _rmap_t))
+                        else:
+                            conv_state.copy_(bconv_s)
+                            ssm.copy_(bssm_s)
 
             # Conv (local channels)
             cw = self.conv1d_weight
@@ -812,19 +956,31 @@ class ExLlamaV2GatedDeltaNet(ExLlamaV2Module):
                 # advanced past the accepted tokens whenever acceptance is partial.
                 tp_staging = True
                 stage = dev_cache.gdn_stage.setdefault(self.layer_idx, {})
-                stage["base_conv"] = conv_state.clone()
-                stage["base_ssm"] = ssm.clone()
+                _mr = dev_cache.batch_size
+                _stage_put(stage, "base_conv", conv_state, _mr)
+                # base_ssm batch-indexed (B_active rows) like base_conv/hist; the
+                # row rewind maps batch index bi -> cache slot via stage["row_map"].
+                _stage_put(stage, "base_ssm",
+                           ssm.index_select(0, _rmap_t) if _rmap_t is not None else ssm, _mr)
                 xh = torch.cat([conv_state, qkv.transpose(1, 2)], dim=-1)
-                stage["hist"] = xh.clone()
+                _stage_put(stage, "hist", xh, _mr)
                 C, K = conv_state.shape[1], self.conv_kernel
                 conv_out = F.conv1d(xh, cw.view(C, 1, K), groups=C).transpose(1, 2)
                 conv_state.copy_(xh[..., -(K - 1):])
-                dev_cache.gdn_stage_start = pl
+                if _rmap_list is not None:
+                    dev_cache.gdn_stage_start = list(attn_params.batch_seq_lens)
+                    stage["row_map"] = list(_rmap_list)
+                else:
+                    dev_cache.gdn_stage_start = pl
                 dev_cache.gdn_stage_len = T
             elif T == 1:
                 if bconv_s is not None:
-                    bconv_s.copy_(conv_state)
-                    bssm_s.copy_(ssm)
+                    if _rmap_t is not None:
+                        bconv.index_copy_(0, _rmap_t, conv_state)
+                        bssm.index_copy_(0, _rmap_t, ssm.index_select(0, _rmap_t))
+                    else:
+                        bconv_s.copy_(conv_state)
+                        bssm_s.copy_(ssm)
                     dev_cache.gdn_backup_pos[self.layer_idx] = pl
                 conv_out = self._conv_decode_with(qkv, conv_state, cw)
             else:
@@ -837,6 +993,10 @@ class ExLlamaV2GatedDeltaNet(ExLlamaV2Module):
                 conv_out = torch.cat([conv_out, last], dim=1)
                 conv_state.copy_(new_conv)
                 tp_split = True
+
+            # Scatter the updated active conv rows back to their cache slots (batch).
+            if _rmap_t is not None:
+                conv_full.index_copy_(0, _rmap_t, conv_state)
 
             conv_out = F.silu(conv_out)
             kd_l = nk_l * self.dk
@@ -864,23 +1024,27 @@ class ExLlamaV2GatedDeltaNet(ExLlamaV2Module):
             beta = beta.view(B, T, nv_l)
             g = g.view(B, T, nv_l)
             if tp_staging:
-                stage["qkv"] = conv_out.detach().clone()
-                stage["beta"] = beta.detach().clone()
-                stage["g"] = g.detach().clone()
+                _stage_put(stage, "qkv", conv_out.detach(), _mr)
+                _stage_put(stage, "beta", beta.detach(), _mr)
+                _stage_put(stage, "g", g.detach(), _mr)
                 stage["kd_l"], stage["vd_l"] = kd_l, vd_l
                 stage["nk_l"], stage["nv_l"] = nk_l, nv_l
             if tp_split:
                 # Fix the SSM backup to the state after T-1 tokens (the early stash
                 # captured the pre-scan state); see the non-TP forward for rationale.
                 o = self._scan(qh[:, :-1], kh[:, :-1], vh[:, :-1], g[:, :-1], beta[:, :-1],
-                               ssm, chunked=True)
+                               ssm, chunked=True, row_map=_rmap_t)
                 if bssm_s is not None:
-                    bssm_s.copy_(ssm)
+                    if _rmap_t is not None:
+                        bssm.index_copy_(0, _rmap_t, ssm.index_select(0, _rmap_t))
+                    else:
+                        bssm_s.copy_(ssm)
                 o_last = self._scan(qh[:, -1:], kh[:, -1:], vh[:, -1:], g[:, -1:], beta[:, -1:],
-                                    ssm, chunked=False)
+                                    ssm, chunked=False, row_map=_rmap_t)
                 o = torch.cat([o, o_last], dim=1)
             else:
-                o = self._scan(qh, kh, vh, g, beta, ssm, chunked=(cache is None or T > 1))
+                o = self._scan(qh, kh, vh, g, beta, ssm, chunked=(cache is None or T > 1),
+                               row_map=_rmap_t)
             nw = self.norm_weight if rank_local else self.norm_weight_full
             o = self._gated_norm_with(o.view(B, T, nv_l, self.dv),
                                       z[idx].view(B, T, nv_l, self.dv), nw)

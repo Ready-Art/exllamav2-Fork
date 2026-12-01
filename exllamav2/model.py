@@ -743,11 +743,14 @@ class ExLlamaV2:
         if any(isinstance(m, ExLlamaV2MoEMLP) and (m.offload_experts > 0 or m._tp_shard)
                for m in self.modules):
             self.tp_graph.disable("MoE offload/sharding: data-dependent routing is not graph-capturable")
-        # Hybrid backbones (GDN torch scan + hyper-connection stash + PLE n-gram
-        # lookup) are not CUDA-graph-capturable yet; run eager. The GDN CUDA decode
-        # kernel (Qwen27B-Plan.md Phase 1) is the follow-up that re-enables graphs.
+        # Hybrid backbones: pure GDN (Qwen3.5/Qwen3.8) is graph-capturable now that
+        # the scan is a fused kernel and the verify staging uses persistent buffers
+        # (gdn.py _stage_put). Hyper-connection stash + PLE n-gram lookup (Qwen4-Exp)
+        # are still data-dependent host work -> those hybrids stay eager.
         if getattr(self.config, "hybrid_linear_attn", False):
-            self.tp_graph.disable("Hybrid GDN backbone: eager until the GDN CUDA kernel lands")
+            from exllamav2.qwen4_exp import ExLlamaV2HyperConnection, ExLlamaV2PLELayer
+            if any(isinstance(m, (ExLlamaV2HyperConnection, ExLlamaV2PLELayer)) for m in self.modules):
+                self.tp_graph.disable("Hybrid backbone with hyper-connections/PLE: eager (stash/n-gram lookup not capturable)")
         if getattr(self.config.arch.lm, "gemma4_moe_block", False):
             self.tp_graph.disable("Gemma-4 MoE block: data-dependent torch routing is not graph-capturable")
 
@@ -1791,6 +1794,23 @@ class ExLlamaV2:
                 ctx.set_row_map(_rmap)
                 for _pl in ctx.past_len_tp.values():
                     ctx.fill_tp(_pl, past_len)
+                # Hybrid GDN host bookkeeping the captured kernels cannot update:
+                # the decode step stashes its one-token backup at this position;
+                # the verify staging records its window for the post-acceptance
+                # rewind. Refresh per replay exactly as the eager forward would.
+                if hasattr(cache, "gdn_conv_states"):
+                    if _batched:
+                        if seq_len > 1:
+                            cache.gdn_stage_start = list(past_len)
+                            cache.gdn_stage_len = seq_len
+                            for _st in cache.gdn_stage.values():
+                                _st["row_map"] = list(_rmap)
+                    elif seq_len == 1:
+                        for _li in cache.gdn_backup_pos:
+                            cache.gdn_backup_pos[_li] = past_len
+                    else:
+                        cache.gdn_stage_start = past_len
+                        cache.gdn_stage_len = seq_len
             finally:
                 torch.cuda.set_stream(_prev)
 
@@ -2003,6 +2023,21 @@ class ExLlamaV2:
                     ctx.set_row_map(_rmap)
                     for _pl in ctx.past_len_tp.values():
                         ctx.fill_tp(_pl, past_len)
+                    # Hybrid GDN host bookkeeping (same refresh as stage_inputs at
+                    # capture): the captured kernels cannot update these Python ints.
+                    if hasattr(cache, "gdn_conv_states"):
+                        if _batched:
+                            if seq_len > 1:
+                                cache.gdn_stage_start = list(past_len)
+                                cache.gdn_stage_len = seq_len
+                                for _st in cache.gdn_stage.values():
+                                    _st["row_map"] = list(_rmap)
+                        elif seq_len == 1:
+                            for _li in cache.gdn_backup_pos:
+                                cache.gdn_backup_pos[_li] = past_len
+                        else:
+                            cache.gdn_stage_start = past_len
+                            cache.gdn_stage_len = seq_len
                     # Refresh the hd>256 FlashInfer decode plans for this step's kv_len
                     # (host work, outside the graph) and order the replay after them.
                     if _batched:
@@ -2050,6 +2085,12 @@ class ExLlamaV2:
         B, q_len = input_ids.shape
         assert B == len(seq_lens) == len(window_begs) == len(row_map), \
             "forward_tp_batch: per-row bookkeeping must match the batch"
+
+        # Hybrid GDN verify staging (mirrors the scalar _worker_forward): the verify
+        # window advances recurrent state for rejected rows too; stage the per-token
+        # inputs so the distributed rewind restores the accepted prefix.
+        if graph_verify and return_row_states and hasattr(cache, "gdn_staging"):
+            cache.gdn_staging = True
 
         # Per-row SWA ring prep: the decode-size fill cap and page-granular overflow
         # shift from model.forward's chunk loop, scoped to each row so slots at different
@@ -2126,6 +2167,22 @@ class ExLlamaV2:
             return logits, torch.cat(state_rows, dim = 0)
         return logits
 
+    def _gdn_graph_ok(self, cache, past_len) -> bool:
+        """
+        A captured GDN step bakes the steady-state branch. The state reset (pos 0)
+        and one-token-rewind restore (backup_pos == pos) are host-deided branches
+        that a replay cannot re-evaluate; run those rounds eager. Steady-state
+        decode/verify rounds never take them (rewind clears backup_pos to -1).
+        """
+        if isinstance(past_len, (list, tuple)):
+            return all(self._gdn_graph_ok(cache, p) for p in past_len)
+        if past_len <= 0:
+            return False
+        bp = getattr(cache, "gdn_backup_pos", None)
+        if not bp:
+            return True
+        return all(v != past_len for v in bp.values())
+
     def gdn_rewind_to(self, cache, pos: int):
         """
         Restore the hybrid backbone's gated-delta-net recurrent state to the prefix
@@ -2137,7 +2194,7 @@ class ExLlamaV2:
         for c in caches:
             if c is None:
                 continue
-            if getattr(c, "gdn_stage", None):
+            if getattr(c, "gdn_staging", False) and getattr(c, "gdn_stage", None):
                 for m in self.modules:
                     if isinstance(m, ExLlamaV2GatedDeltaNet):
                         m.rewind_state(c, pos)
@@ -2147,7 +2204,29 @@ class ExLlamaV2:
                         m.rewind_state(c, pos)
                 c.ple_stage = None
             c.gdn_staging = False
-            c.gdn_stage = {}
+            # Keep the staging BUFFERS alive: their addresses are baked into the
+            # verify CUDA graph (BUG 121). The next verify overwrites them in place
+            # (_stage_put); only the window bookkeeping resets.
+            c.gdn_stage_start = -1
+            c.gdn_stage_len = 0
+
+    def gdn_rewind_to_rows(self, cache, pos_list):
+        """
+        Per-slot hybrid rewind for the batched MTP driver's distributed set-seqlens:
+        restore each cache slot's GDN state to its own accepted prefix from the
+        batched verify staging. Slots not in the staged batch are left untouched.
+        """
+        caches = cache.caches if hasattr(cache, "caches") else [cache]
+        for c in caches:
+            if c is None:
+                continue
+            if getattr(c, "gdn_staging", False) and getattr(c, "gdn_stage", None):
+                ss = c.gdn_stage_start
+                for slot, pos in enumerate(pos_list):
+                    for m in self.modules:
+                        if isinstance(m, ExLlamaV2GatedDeltaNet):
+                            m.rewind_state_row(c, pos, slot, ss)
+            c.gdn_staging = False
             c.gdn_stage_start = -1
             c.gdn_stage_len = 0
 
@@ -2259,9 +2338,9 @@ class ExLlamaV2:
             use_graphs
             and self.tp_context is not None
             and cache is not None
-            # Hybrid GDN/PLE caches run EAGER: the recurrent-state staging clones
-            # (MTP verify) and per-layer state advances are not CUDA-graph-safe.
-            and not hasattr(cache, "gdn_conv_states")
+            # Hybrid GDN: capturable in the steady state (persistent staging buffers,
+            # fused scan). The host-decided reset/restore rounds run eager (_gdn_graph_ok).
+            and (not hasattr(cache, "gdn_conv_states") or self._gdn_graph_ok(cache, past_len))
             and (seq_len == 1 or graph_verify)
             and not preprocess_only
             and (not extract_state_indices or graph_state or graph_aux)

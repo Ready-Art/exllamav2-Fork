@@ -39,12 +39,29 @@ if TYPE_CHECKING:
 
 
 def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """Qwen3.5 RMSNorm: zero-centered (1 + w), fp32 reduction."""
-    dtype = x.dtype
-    xf = x.float()
-    var = xf.pow(2).mean(-1, keepdim=True)
-    xn = xf * torch.rsqrt(var + eps)
-    return (xn * (1.0 + weight.float())).to(dtype)
+    """Qwen3.5 RMSNorm: zero-centered (1 + w), fp32 reduction. The loader pre-adds
+    the 1.0 bias into the fp16 weight (rmsnorm.py norm_constant_bias pattern), so
+    the fused ext kernel does the identical math in one launch instead of the
+    ~8-dispatch pure-torch fp32 chain (BUG 38 / mtp_drafter._rmsnorm)."""
+    shape = x.shape
+    x2 = x.reshape(-1, shape[-1])
+    if not x2.is_contiguous():
+        x2 = x2.contiguous()
+    y = torch.empty_like(x2)
+    ext_c.rms_norm(x2, weight, y, eps)
+    return y.view(shape)
+
+
+# Norm weights that carry the zero-centered (1 + w) bias; pre-added at load.
+_NORM_KEYS = [
+    "mtp.pre_fc_norm_hidden.weight",
+    "mtp.pre_fc_norm_embedding.weight",
+    "mtp.layers.0.input_layernorm.weight",
+    "mtp.layers.0.post_attention_layernorm.weight",
+    "mtp.layers.0.self_attn.q_norm.weight",
+    "mtp.layers.0.self_attn.k_norm.weight",
+    "mtp.norm.weight",
+]
 
 
 class Qwen35MTPDrafter:
@@ -55,11 +72,15 @@ class Qwen35MTPDrafter:
         device: int | str = 0,
         num_draft_tokens: int = 3,
         max_seq_len: int | None = None,
+        max_batch: int = 1,
     ):
         self.model = model
         self.cfg = model.config
         self.device = torch.device(device if isinstance(device, str) else f"cuda:{device}")
         self.num_draft_tokens = num_draft_tokens
+        self.max_batch = max_batch
+        self._row = 0
+        self.kv_lens = [0] * max_batch
         self.hidden_size = self.cfg.hidden_size
         self.nq = self.cfg.num_attention_heads
         self.nkv = self.cfg.num_key_value_heads
@@ -71,6 +92,8 @@ class Qwen35MTPDrafter:
 
         self.weights = {}
         self._load_weights()
+        for k in _NORM_KEYS:
+            self.weights[k] = (self.weights[k].float() + 1.0).half()
 
         # The MTP driver pipes the target's PRE-final-norm hidden state
         # (extract_state_indices taps the norm module's input). HF's MTP fusion
@@ -82,7 +105,7 @@ class Qwen35MTPDrafter:
             fn = self.cfg.tensor_file_map.get(tn_key)
             if fn is not None:
                 st = STFile.open(fn, keymap=self.cfg.arch.keymap)
-                self.target_norm_w = st.get_tensor(tn_key, device=self.device).half()
+                self.target_norm_w = (st.get_tensor(tn_key, device=self.device).float() + 1.0).half()
 
         # On MP the master's embedding/lm_head are VOCAB-SHARDED; the drafter
         # runs on the master alone (workers idle), so it needs full tables.
@@ -106,11 +129,21 @@ class Qwen35MTPDrafter:
         # Own K/V cache for the single MTP attention layer. Allocated OUTSIDE
         # InferenceMode (mtp_drafter convention): __init__ runs under the loader's
         # mode, but the job thread mutates these in place -- inference tensors
-        # forbid that outside the mode.
+        # forbid that outside the mode. Depth rounded to whole 128-token pages so
+        # the cache doubles as a FlashInfer paged KV tensor (NHD page layout).
+        self.page_size = 128
+        self.max_seq_len = ((self.max_seq_len + self.page_size - 1) // self.page_size) * self.page_size
+        self.npages = self.max_seq_len // self.page_size
         with torch.inference_mode(False):
-            self.k_cache = torch.zeros((1, self.max_seq_len, self.nkv, self.hd), dtype=torch.half, device=self.device)
-            self.v_cache = torch.zeros((1, self.max_seq_len, self.nkv, self.hd), dtype=torch.half, device=self.device)
-        self.kv_len = 0
+            self.k_cache = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.half, device=self.device)
+            self.v_cache = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.half, device=self.device)
+
+        # FlashInfer wrappers over the own-KV pages: batch-decode for the T=1
+        # draft steps, paged-prefill (causal, lower-right) for prefill/commit.
+        # Replaces the fp32 materialized-matmul attention (which upcast + repeated
+        # the whole KV prefix to nq heads -- GB-scale at long context).
+        self._fi_decode = None
+        self._fi_prefill = None
 
         # RoPE tables: same geometry as the target's full-attention layers.
         self._build_rope()
@@ -211,26 +244,18 @@ class Qwen35MTPDrafter:
         ext_c.rope_(q, self.sin, self.cos, start_pos, self.nq, self.hd, none_tensor, True)
         ext_c.rope_(k, self.sin, self.cos, start_pos, self.nkv, self.hd, none_tensor, True)
 
-        # Write own KV at the contiguous positions.
-        self.k_cache[0, start_pos:start_pos + T] = k[0]
-        self.v_cache[0, start_pos:start_pos + T] = v[0]
+        # Write own KV at the contiguous positions (current row).
+        r = self._row
+        self.k_cache[r, start_pos:start_pos + T] = k[0]
+        self.v_cache[r, start_pos:start_pos + T] = v[0]
         kv_len = start_pos + T
         self.kv_len = max(self.kv_len, kv_len)
 
-        # Causal attention over own KV prefix (lower-right mask).
-        qf = q.transpose(1, 2).float()
-        kf = self.k_cache[:B, :kv_len].transpose(1, 2).float()
-        vf = self.v_cache[:B, :kv_len].transpose(1, 2).float()
-        kf = kf.repeat_interleave(self.nkg, dim=1)
-        vf = vf.repeat_interleave(self.nkg, dim=1)
-        qpos = torch.arange(start_pos, start_pos + T, device=self.device)[:, None]
-        kpos = torch.arange(kv_len, device=self.device)[None, :]
-        mask = kpos <= qpos                          # (T, kv_len)
-        attn = torch.matmul(qf, kf.transpose(-1, -2)) * (self.hd ** -0.5)
-        attn = attn.masked_fill(~mask[None, None, :, :], float("-inf"))
-        attn = torch.softmax(attn, dim=-1)
-        ao = torch.matmul(attn, vf).to(x.dtype)      # (B, nq, T, hd)
-        ao = ao.transpose(1, 2).contiguous()         # (B, T, nq, hd)
+        # Causal attention over own KV prefix (lower-right), FlashInfer over the
+        # paged view of the cache: one decode kernel per draft step, one paged
+        # prefill kernel for multi-token passes. GQA handled natively (no fp32
+        # upcast / repeat_interleave of the KV prefix).
+        ao = self._attn_own_kv(q, kv_len)            # (B, T, nq, hd) fp16
         ao = ao * torch.sigmoid(gate)
         ao = ao.view(B, T, self.nq * self.hd)
         attn_proj = F.linear(ao, w("mtp.layers.0.self_attn.o_proj.weight"))
@@ -242,6 +267,123 @@ class Qwen35MTPDrafter:
         u = F.linear(xn, w("mtp.layers.0.mlp.up_proj.weight"))
         d = F.linear(F.silu(g) * u, w("mtp.layers.0.mlp.down_proj.weight"))
         return d + residual
+
+    def _fi_wrappers(self):
+        if self._fi_decode is None:
+            import flashinfer
+            from exllamav2 import attn_backend
+            # Allocate OUTSIDE InferenceMode so the wrappers' internal metadata
+            # buffers are normal tensors: plan() mutates them from the scheduler
+            # thread (begin_row prefill) which is not under InferenceMode.
+            with torch.inference_mode(False):
+                ws = attn_backend.FlashInferPaged._get_workspace(self.device)
+                self._fi_decode = flashinfer.BatchDecodeWithPagedKVCacheWrapper(ws, "NHD", backend="fa2")
+                self._fi_prefill = flashinfer.BatchPrefillWithPagedKVCacheWrapper(ws, "NHD", backend="fa2")
+
+    def _attn_own_kv(self, q: torch.Tensor, kv_len: int) -> torch.Tensor:
+        """q (B, T, nq, hd) fp16, B=1; causal attention over own KV [0, kv_len)."""
+        self._fi_wrappers()
+        B, T, _, _ = q.shape
+        r = self._row
+        kp = self.k_cache[r].view(self.npages, self.page_size, self.nkv, self.hd)
+        vp = self.v_cache[r].view(self.npages, self.page_size, self.nkv, self.hd)
+        pv = (kv_len + self.page_size - 1) // self.page_size
+        indptr = torch.tensor([0, pv], dtype=torch.int32, device=self.device)
+        indices = torch.arange(pv, dtype=torch.int32, device=self.device)
+        lpl = torch.tensor([kv_len - (pv - 1) * self.page_size], dtype=torch.int32, device=self.device)
+        if T == 1:
+            self._fi_decode.plan(
+                indptr=indptr, indices=indices, last_page_len=lpl,
+                num_qo_heads=self.nq, num_kv_heads=self.nkv, head_dim=self.hd,
+                page_size=self.page_size, pos_encoding_mode="NONE",
+                logits_soft_cap=None, sm_scale=self.hd ** -0.5,
+                q_data_type=torch.half, kv_data_type=torch.half)
+            return self._fi_decode.run(q.view(B, self.nq, self.hd), (kp, vp)).view(B, T, self.nq, self.hd)
+        qo_indptr = torch.tensor([0, T], dtype=torch.int32, device=self.device)
+        self._fi_prefill.plan(
+            qo_indptr=qo_indptr,
+            paged_kv_indptr=indptr, paged_kv_indices=indices, paged_kv_last_page_len=lpl,
+            num_qo_heads=self.nq, num_kv_heads=self.nkv, head_dim_qk=self.hd,
+            page_size=self.page_size, causal=True, pos_encoding_mode="NONE",
+            logits_soft_cap=None, sm_scale=self.hd ** -0.5,
+            q_data_type=torch.half, kv_data_type=torch.half)
+        return self._fi_prefill.run(q.view(T, self.nq, self.hd), (kp, vp)).view(B, T, self.nq, self.hd)
+
+    def _attn_own_kv_batch_decode(self, q: torch.Tensor, kv_lens: list) -> torch.Tensor:
+        """Batched T=1 decode: q (B, nq, hd), per-row KV prefix lengths kv_lens.
+        One FlashInfer batch-decode over all rows' own-KV pages (vs B scalar runs)."""
+        self._fi_wrappers()
+        B = q.shape[0]
+        kp = self.k_cache.view(self.max_batch * self.npages, self.page_size, self.nkv, self.hd)
+        vp = self.v_cache.view(self.max_batch * self.npages, self.page_size, self.nkv, self.hd)
+        indptr = [0]
+        indices = []
+        lpl = []
+        for bi in range(B):
+            l = max(1, kv_lens[bi])
+            pv = (l + self.page_size - 1) // self.page_size
+            base = bi * self.npages
+            indices.extend(range(base, base + pv))
+            indptr.append(indptr[-1] + pv)
+            lpl.append(l - (pv - 1) * self.page_size)
+        self._fi_decode.plan(
+            indptr=torch.tensor(indptr, dtype=torch.int32, device=self.device),
+            indices=torch.tensor(indices, dtype=torch.int32, device=self.device),
+            last_page_len=torch.tensor(lpl, dtype=torch.int32, device=self.device),
+            num_qo_heads=self.nq, num_kv_heads=self.nkv, head_dim=self.hd,
+            page_size=self.page_size, pos_encoding_mode="NONE",
+            logits_soft_cap=None, sm_scale=self.hd ** -0.5,
+            q_data_type=torch.half, kv_data_type=torch.half)
+        return self._fi_decode.run(q.view(B, self.nq, self.hd), (kp, vp))
+
+    def _mtp_layer_batch_decode(self, x: torch.Tensor, pos_list: list) -> torch.Tensor:
+        """Batched single-token MTP layer: x (B, 1, H), per-row absolute positions."""
+        B = x.shape[0]
+        w = self._w
+        residual = x
+        xn = _rms_norm(x, w("mtp.layers.0.input_layernorm.weight"), self.eps)
+        q = F.linear(xn, w("mtp.layers.0.self_attn.q_proj.weight"))
+        k = F.linear(xn, w("mtp.layers.0.self_attn.k_proj.weight"))
+        v = F.linear(xn, w("mtp.layers.0.self_attn.v_proj.weight"))
+        qg = q.view(B, 1, self.nq, 2 * self.hd)
+        q = qg[..., :self.hd].contiguous()
+        gate = qg[..., self.hd:].contiguous()
+        k = k.view(B, 1, self.nkv, self.hd)
+        v = v.view(B, 1, self.nkv, self.hd)
+        q = _rms_norm(q, w("mtp.layers.0.self_attn.q_norm.weight"), self.eps)
+        k = _rms_norm(k, w("mtp.layers.0.self_attn.k_norm.weight"), self.eps)
+        pos_t = torch.tensor(pos_list, dtype=torch.int32, device=self.device)
+        ext_c.rope_(q, self.sin, self.cos, -1, self.nq, self.hd, pos_t, True)
+        ext_c.rope_(k, self.sin, self.cos, -1, self.nkv, self.hd, pos_t, True)
+        kv_lens = []
+        for bi in range(B):
+            p = pos_list[bi]
+            self.k_cache[bi, p] = k[bi, 0]
+            self.v_cache[bi, p] = v[bi, 0]
+            self.kv_lens[bi] = max(self.kv_lens[bi], p + 1)
+            kv_lens.append(p + 1)
+        ao = self._attn_own_kv_batch_decode(q.view(B, self.nq, self.hd), kv_lens)
+        ao = ao.view(B, 1, self.nq, self.hd) * torch.sigmoid(gate)
+        ao = ao.view(B, 1, self.nq * self.hd)
+        x = F.linear(ao, w("mtp.layers.0.self_attn.o_proj.weight")) + residual
+        residual = x
+        xn = _rms_norm(x, w("mtp.layers.0.post_attention_layernorm.weight"), self.eps)
+        g = F.linear(xn, w("mtp.layers.0.mlp.gate_proj.weight"))
+        u = F.linear(xn, w("mtp.layers.0.mlp.up_proj.weight"))
+        d = F.linear(F.silu(g) * u, w("mtp.layers.0.mlp.down_proj.weight"))
+        return d + residual
+
+    def _step_batch(self, tok: torch.Tensor, h: torch.Tensor, pos_list: list):
+        """Batched drafter step: tok (B,1), h (B,1,H), per-row positions. Returns
+        (logits (B,1,V), next post-norm hidden (B,1,H))."""
+        emb = self._embed(tok)
+        en = _rms_norm(emb, self._w("mtp.pre_fc_norm_embedding.weight"), self.eps)
+        hn = _rms_norm(h, self._w("mtp.pre_fc_norm_hidden.weight"), self.eps)
+        x = F.linear(torch.cat([en, hn], dim=-1), self._w("mtp.fc.weight"))
+        hl = self._mtp_layer_batch_decode(x, pos_list)
+        out = self._norm_out(hl)
+        logits = self._head_logits(out)
+        return logits, out
 
     def _norm_out(self, h: torch.Tensor) -> torch.Tensor:
         return _rms_norm(h, self._w("mtp.norm.weight"), self.eps)
@@ -268,9 +410,18 @@ class Qwen35MTPDrafter:
 
     # ---------------------------------------------------- streaming interface
 
+    @property
+    def kv_len(self):
+        return self.kv_lens[self._row]
+
+    @kv_len.setter
+    def kv_len(self, value):
+        self.kv_lens[self._row] = int(value)
+
     def reset(self):
         self.kv_len = 0
 
+    @torch.inference_mode()
     def prefill(self, ids: torch.Tensor, target_states: torch.Tensor):
         """
         Draft-extend: build the MTP layer's KV over the given positions using the
@@ -297,6 +448,7 @@ class Qwen35MTPDrafter:
         # Built-in MTP keeps its own KV; nothing to gather from the target.
         pass
 
+    @torch.inference_mode()
     def draft_window(self, base_tok: torch.Tensor, base_state: torch.Tensor, pos: int, num_tokens: int):
         """
         Greedy autoregressive draft of `num_tokens` tokens starting at frontier
@@ -322,6 +474,7 @@ class Qwen35MTPDrafter:
         self.kv_len = kv_save
         return torch.cat(drafts, dim=-1), None
 
+    @torch.inference_mode()
     def commit(self, ids: torch.Tensor, target_states: torch.Tensor, pos: int):
         """
         Advance own KV over committed tokens (accepted drafts + bonus) using the
@@ -342,3 +495,51 @@ class Qwen35MTPDrafter:
     def rewind(self, pos: int):
         """Truncate own KV to `pos` tokens (after a rejected verify tail)."""
         self.kv_len = min(self.kv_len, pos)
+
+    # ---------------------------------------------------- multi-batch interface
+    # The target verify is batched + graphed by MTPMPBatchDriver; the drafter runs
+    # per-row (each row owns an independent KV slice). draft_window_batch loops the
+    # verified scalar draft over rows -- correct by construction, the expensive
+    # target pass stays batched.
+
+    def gather_target_batch(self, rows):
+        # Built-in drafter keeps its own per-row KV; nothing to gather.
+        pass
+
+    def prefill_row(self, row: int, ids: torch.Tensor, target_states: torch.Tensor):
+        self._row = row
+        self.prefill(ids, target_states)
+
+    def reset_row(self, row: int):
+        self.kv_lens[row] = 0
+
+    @torch.inference_mode()
+    def draft_window_batch(self, base_tok: torch.Tensor, base_state: torch.Tensor,
+                           pos: list, num_tokens: int):
+        # True batched draft: one FI batch-decode per step over all rows (not B
+        # scalar chains). Own KV advanced provisionally then rewound to the frontier.
+        B = base_tok.shape[0]
+        kv_save = list(self.kv_lens[:B])
+        tok = base_tok.to(self.device)
+        h = self._target_hidden(base_state.to(self.device))
+        p = list(pos)
+        drafts = []
+        for _ in range(num_tokens):
+            logits, h = self._step_batch(tok, h, p)
+            tok = logits.argmax(dim=-1)
+            drafts.append(tok)
+            p = [pi + 1 for pi in p]
+        self.kv_lens[:B] = kv_save
+        return torch.cat(drafts, dim=-1).cpu()
+
+    def commit_batch(self, rows: list, ids_list: list, states_list: list, pos_list: list):
+        for bi, r in enumerate(rows):
+            self._row = bi
+            self.commit(ids_list[bi], states_list[bi], pos_list[bi])
+
+    def rewind_batch(self, rows: list, pos_list: list):
+        for bi, r in enumerate(rows):
+            self.kv_lens[bi] = min(self.kv_lens[bi], pos_list[bi])
+
+    def rewind_row(self, row: int, n: int):
+        self.kv_lens[row] = min(self.kv_lens[row], n)

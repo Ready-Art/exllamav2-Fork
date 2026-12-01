@@ -25,6 +25,7 @@
 #include "ext_verify.h"
 #include "ext_p2p.h"
 #include "ext_ngram.h"
+#include "ext_gdn.h"
 
 #include "cuda/cache.cuh"
 
@@ -153,6 +154,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("layer_norm_", &layer_norm_, "layer_norm_");
     m.def("head_norm", &head_norm, "head_norm");
     m.def("head_norm_", &head_norm_, "head_norm_");
+
+    // gdn
+
+    m.def("gdn_recurrent_scan", &gdn_recurrent_scan, "gdn_recurrent_scan");
 
     // rope/mrope
 

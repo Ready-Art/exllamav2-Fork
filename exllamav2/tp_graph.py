@@ -103,6 +103,37 @@ class TPGraphRunner:
         self.state_buf = None
         self.aux_buf = None
 
+    def _gdn_caches(self):
+        c = self.cache
+        if c is None:
+            return []
+        cs = c.caches if hasattr(c, "caches") else [c]
+        return [x for x in cs if x is not None and hasattr(x, "gdn_conv_states")]
+
+    def _snapshot_gdn(self):
+        """Clone the hybrid recurrent state (conv/ssm + one-deep backups + backup_pos)
+        so capture warmup can advance it without corrupting the caller's live state."""
+        snap = []
+        for c in self._gdn_caches():
+            snap.append((c, {
+                "conv": [t.clone() if t is not None else None for t in c.gdn_conv_states],
+                "ssm": [t.clone() if t is not None else None for t in c.gdn_ssm_states],
+                "bconv": [t.clone() if t is not None else None for t in c.gdn_conv_backup],
+                "bssm": [t.clone() if t is not None else None for t in c.gdn_ssm_backup],
+                "bp": dict(c.gdn_backup_pos),
+            }))
+        return snap
+
+    def _restore_gdn(self, snap):
+        for c, s in snap:
+            for lst, key in ((c.gdn_conv_states, "conv"), (c.gdn_ssm_states, "ssm"),
+                             (c.gdn_conv_backup, "bconv"), (c.gdn_ssm_backup, "bssm")):
+                for t, st in zip(lst, s[key]):
+                    if t is not None and st is not None:
+                        t.copy_(st)
+            c.gdn_backup_pos.clear()
+            c.gdn_backup_pos.update(s["bp"])
+
     def capture(self):
         """
         Warm up, then capture. Raises on failure.
@@ -145,6 +176,18 @@ class TPGraphRunner:
         # cache to be exactly where it was, and a stale position makes every replay write KV at
         # the wrong row (the graph-first divergence at step 2).
         _saved_seq_len = self.cache.current_seq_len if self.cache is not None else None
+
+        # Hybrid GDN recurrent state is CUMULATIVE, unlike the idempotent full-attn KV
+        # writes: the 3 warmup iterations + the capture body each advance the conv/ssm
+        # state in place. Restoring current_seq_len alone leaves the state advanced by 4
+        # phantom tokens -> the first replay corrupts the backbone (graph-first divergence).
+        # Snapshot the recurrent state and restore it after capture so replays start from
+        # the caller's real state.
+        _gdn_snap = self._snapshot_gdn()
+        # The clones run on the current (pre-capture) stream; the warmup below advances
+        # the originals on the capture stream. Sync so the snapshot reads the pre-warmup
+        # state, not a partially-advanced one (stream race -> corrupt restore).
+        torch.cuda.synchronize(dev0)
 
         # Warm up on the real per-device streams, with dev0's stream current so the
         # torch-current-stream kernels warm up where they will run during capture.
@@ -289,6 +332,12 @@ class TPGraphRunner:
         # The capture region ran the step once more, so restore the position again.
         if _saved_seq_len is not None:
             self.cache.current_seq_len = _saved_seq_len
+        # Undo the warmup + capture advance of the hybrid recurrent state (see above).
+        # Sync first so the restore copies order after the capture body's writes, and
+        # sync after so the first replay (capture stream) sees the restored state.
+        torch.cuda.synchronize(dev0)
+        self._restore_gdn(_gdn_snap)
+        torch.cuda.synchronize(dev0)
 
         torch.cuda.synchronize(dev0)
         print(f"[TP graph] captured key={self.key} dev={dev0}", flush=True)
@@ -472,9 +521,22 @@ class TPGraphManager:
         # head_dim 512/4-kv-head layers), which routes attention through ``forward_tp_old`` -- the
         # pure-torch path this graph was built and verified against. That is the supported case.
         cfg = self.model.config
-        if not bool(getattr(cfg.arch.lm, "tp_per_layer_geometry", False)):
+        # Mirror attn.py's dispatch exactly: the fused TP kernel (not capturable,
+        # BUG 45) runs only when there is no per-layer geometry AND no qk/v norm
+        # AND head_dim in (256, 512). Everything else -- Gemma-4 (per-layer
+        # geometry), Qwen3.5/Qwen3.8 (qk_norm) -- takes forward_tp_old, the
+        # capturable path. Checking the modules instead of the arch proxy lets
+        # the hybrid GDN models capture too.
+        from exllamav2.attn import ExLlamaV2Attention
+        _per_layer_geo = bool(getattr(cfg.arch.lm, "tp_per_layer_geometry", False))
+        _fused = any(
+            (not _per_layer_geo) and m.q_norm is None and m.v_norm is None
+            and m.head_dim in (256, 512)
+            for m in self.model.modules if isinstance(m, ExLlamaV2Attention)
+        )
+        if _fused:
             self.disabled_reason = (
-                "fused TP attention path (no tp_per_layer_geometry) is not graph-capturable"
+                "fused TP attention path is not graph-capturable"
             )
             self.failed = True
             return False

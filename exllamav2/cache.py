@@ -1697,6 +1697,31 @@ class _RowCacheView(ExLlamaV2CacheBase):
         return {l: tuple(t[self._row:self._row + 1] for t in pair)
                 for l, pair in self._rc.kv_i8.items()}
 
+    # Hybrid GDN recurrent state: narrow each per-layer tensor to this slot so the
+    # eager row-view prefill/heal advances THIS row's state (not row 0's). The views
+    # share storage with the parent; the GDN scan writes row 0 of the narrowed view
+    # = physical row r. gdn_backup_pos stays cache-global (eager row forwards are
+    # sequential per slot; the batched verify graph skips the restore branch).
+    @property
+    def gdn_conv_states(self):
+        return [t[self._row:self._row + 1] if t is not None else None
+                for t in self._rc.gdn_conv_states]
+
+    @property
+    def gdn_ssm_states(self):
+        return [t[self._row:self._row + 1] if t is not None else None
+                for t in self._rc.gdn_ssm_states]
+
+    @property
+    def gdn_conv_backup(self):
+        return [t[self._row:self._row + 1] if t is not None else None
+                for t in self._rc.gdn_conv_backup]
+
+    @property
+    def gdn_ssm_backup(self):
+        return [t[self._row:self._row + 1] if t is not None else None
+                for t in self._rc.gdn_ssm_backup]
+
     def begin_prefill_staging(self, needed, row = None):
         self._rc.begin_prefill_staging(needed, row = self._row)
 

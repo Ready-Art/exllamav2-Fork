@@ -67,10 +67,23 @@ class BuiltinMTPMPAdapter:
         # driver's token-healing rewind (n = committed - 1) and full resets.
         self.d.rewind(n)
 
-    # -------------------------------------------------- batch-driver stubs
-    # The multi-batch driver requires per-row draft KV shadowing the target's
-    # batch rows; the built-in drafters are single-sequence. tabby keeps
-    # max_batch=1 for built-in MTP on MP.
+    # -------------------------------------------------- batch-driver protocol
+    # The built-in drafter keeps per-row own KV (max_batch slices). The target
+    # verify is batched + graphed; drafting loops the verified scalar chain per
+    # row. The target GDN state is staged per-row during verify and restored by
+    # the distributed set-seqlens -> model.gdn_rewind_to_rows.
 
-    def draft_window_batch(self, *a, **k):
-        raise NotImplementedError("built-in MTP on MP is single-sequence (max_batch=1)")
+    def draft_window_batch(self, base_tok, base_state, pos, num_tokens):
+        return self.d.draft_window_batch(base_tok, base_state, pos, num_tokens)
+
+    def commit_batch(self, rows, ids_list, states_list, pos_list):
+        self.d.commit_batch(rows, ids_list, states_list, pos_list)
+
+    def prefill_target_row(self, row, ids, states):
+        self.d.prefill_row(row, ids, states)
+
+    def reset_row(self, row):
+        self.d.reset_row(row)
+
+    def trim_row(self, row, n):
+        self.d.rewind_row(row, n)

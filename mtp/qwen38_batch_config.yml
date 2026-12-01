@@ -1,0 +1,22 @@
+network:
+  host: 127.0.0.1
+  port: 5002
+  disable_auth: true
+
+model:
+  model_dir: /home/westfox35/exl2work/models
+  model_name: Qwen3.8-27B-EXL25-6U-HAD-AWQ-HB16
+  backend: exllamav2
+  max_seq_len: 16384
+  cache_size: 16384
+  chunk_size: 2048
+  tensor_parallel: true
+  tensor_parallel_backend: mp
+  gpu_split: [19, 22, 22, 22]
+  tp_graphs: true
+  reasoning: true
+  max_batch_size: 4
+draft_model:
+  draft_mode: mtp
+  draft_num_tokens: 3
+  draft_device: 0
