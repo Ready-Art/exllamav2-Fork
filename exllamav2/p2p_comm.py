@@ -25,6 +25,15 @@ import torch
 
 class P2PComm:
     SLOT_BYTES = 1 << 20
+    # Allreduce scratch slot: the AR tensors are decode_repl row-parallel partials
+    # (rows <= max_batch, hidden) in fp16 -- ~43 KB at B=4/H=5376, far below the 1 MB
+    # allgather slot. Right-sizing the AR slot lets the per-(epoch,key) AR region budget
+    # cover MANY more call sites at the SAME arena VRAM. DOWN_RS adds a second AR key
+    # ("__down_rs__") per decode epoch alongside "o_proj"; with the old 1 MB slot and
+    # _ar_nkeys=8 the budget exhausted at the B=4 decode capture (5 epochs x 2 keys = 10
+    # > 8), silently falling back to NCCL MID-GRAPH -> NCCL/P2P rendezvous deadlock (all
+    # GPUs pinned 100% during load). 256 KB slot x 32 keys = the same 64 MB as 1 MB x 8.
+    AR_SLOT_BYTES = 1 << 18
     # 32 double-buffered slots (32 MB arena). The model uses ~14; headroom avoids
     # silent slot-exhaustion fallback (which would drop a collective to NCCL mid-graph).
     # 64 slots: eager (~12) + each captured graph gets its OWN permanent slot region
@@ -91,8 +100,8 @@ class P2PComm:
             # ack spin can be deferred inside graphs (graph-start barrier covers the
             # cross-replay hazard). A GLOBAL counter would alias distinct keys onto the
             # same region across capture warmup vs capture (the ROW_REPL parity bug).
-            self.ar_region_bytes = world * self.SLOT_BYTES
-            self._ar_nkeys = 8
+            self.ar_region_bytes = world * self.AR_SLOT_BYTES
+            self._ar_nkeys = 32
             self.flags_off = self.ar_off + self._ar_nkeys * 2 * self.ar_region_bytes
             self.acks_off = self.flags_off + world * 8
             self.counter_off = self.acks_off + world * 8
@@ -319,23 +328,40 @@ class P2PComm:
 
     def _ar_raw(self, t: torch.Tensor, key="__ar__") -> bool:
         from exllamav2.ext import ext_c
+        dbg = os.environ.get("EXL2_P2P_DEBUG", "0") != "0"
+
+        def _reject(reason):
+            if dbg and self._epoch != 0:
+                print(f"[p2p-ar] rank {self.rank} REJECT key={key!r} epoch={self._epoch} "
+                      f"reason={reason} shape={tuple(t.shape)} dtype={t.dtype} "
+                      f"contig={t.is_contiguous()} -> NCCL fallback MID-GRAPH", flush = True)
+            return False
+
         if t.dtype == torch.half:
             dtype = 0
         elif t.dtype == torch.float32:
             dtype = 1
         else:
-            return False
+            return _reject("dtype")
         elems = t.numel()
-        if elems * t.element_size() > self.SLOT_BYTES or elems == 0:
-            return False
+        if elems * t.element_size() > self.AR_SLOT_BYTES or elems == 0:
+            return _reject(f"size {elems * t.element_size()} > {self.AR_SLOT_BYTES}")
         if not t.is_contiguous():
-            return False
+            return _reject("noncontig")
         # Per-key double-buffered region (epoch-scoped like the AG slots): each captured
         # graph owns distinct regions; alternate the pair per call for deferred-ack safety.
         k = (self._epoch, key)
         s = self._ar_slots.get(k)
         if s is None:
             if self._ar_next >= self._ar_nkeys:
+                # Exhaustion mid-graph would silently drop this AR to NCCL and deadlock
+                # against the P2P spin rendezvous. Surface it loudly (the budget should
+                # be sized so this never fires in a supported config).
+                if not getattr(self, "_ar_exhaust_warned", False):
+                    self._ar_exhaust_warned = True
+                    print(f"[p2p] rank {self.rank}: AR region budget exhausted "
+                          f"({self._ar_nkeys} keys); falling back to NCCL for key {key!r} "
+                          f"epoch {self._epoch} -- mid-graph this DEADLOCKS", flush = True)
                 return False
             s = self._ar_next
             self._ar_next += 1
@@ -345,7 +371,7 @@ class P2PComm:
         scratch_off = self.ar_off + (s * 2 + self._ar_alt[k]) * self.ar_region_bytes
         ext_c.p2p_allreduce(
             self.arena.data_ptr(), self.peer_ptrs_dev.data_ptr(), t.data_ptr(),
-            scratch_off, self.SLOT_BYTES // t.element_size(), elems,
+            scratch_off, self.AR_SLOT_BYTES // t.element_size(), elems,
             self.world, self.rank, self.flags_off, self.acks_off, self.counter_off, dtype,
             1 if self._epoch == 0 else 0)
         return True

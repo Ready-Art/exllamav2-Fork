@@ -856,7 +856,7 @@ class ExLlamaV2MLP(ExLlamaV2Module):
                 and os.environ.get("EXL2_TP_ROW_REPL_DOWN", "0") != "0":
             down_perm = self.down_proj.tp_load_rank_row(rank, BROADCAST_ID, BROADCAST_RS)
             self._down_row_repl = True
-        elif self.model.tp_context.seqpar and os.environ.get("EXL2_TP_DOWN_RS", "0") != "0":
+        elif self.model.tp_context.seqpar and os.environ.get("EXL2_TP_DOWN_RS", "1") != "0":
             down_perm = self.down_proj.tp_load_rank_row(rank, BROADCAST_ID, BROADCAST_RS)
             self._down_rs_row = True
         else:
