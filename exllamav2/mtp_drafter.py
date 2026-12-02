@@ -587,8 +587,10 @@ class Gemma4AssistantDrafter:
 
         # vLLM-style distributed cross-attn (opt-in EXL2_MTP_DIST_XATTN=1): workers attend
         # their LOCAL KV shard, NCCL combines tiny partials -- no peer KV over P2P. Eager
-        # fan-out path; the graph path captures the same NCCL ops per-rank (Phase 1b).
-        if (os.environ.get("EXL2_MTP_DIST_XATTN", "0") != "0"
+        # fan-out path; the graph path captures the same NCCL ops per-rank. DEFAULT ON
+        # (2026-12-02 user order): ~2x long-ctx gen vs IPC peer-KV read; verified Gemma-4
+        # INT8 B=1..4 parity MATCH + bit-exact. =0 restores the IPC peer-read path.
+        if (os.environ.get("EXL2_MTP_DIST_XATTN", "1") != "0"
                 and hasattr(self.target, "draft_cross_attn_dist")):
             if layer.is_full:
                 li, kl, wl, tk = self.t_last_full, self.kv_full_len, -1, self.num_global_kv_heads
@@ -1267,8 +1269,11 @@ class Gemma4AssistantDrafter:
         if ent is not None:
             return ent
         _ipc = self._ipc_graph_ok()
-        _dist = (os.environ.get("EXL2_MTP_DIST_XATTN", "0") != "0"
-                 and hasattr(self.target, "draft_cross_attn_dist_graph"))
+        # Dist graph FULL layer uses int8_decode (needs INT8-primary KV); fp16 KV falls back
+        # to eager dist (the _cross_attn path), so gate the graph on int8_primary.
+        _dist = (os.environ.get("EXL2_MTP_DIST_XATTN", "1") != "0"
+                 and hasattr(self.target, "draft_cross_attn_dist_graph")
+                 and getattr(getattr(self.target, "cache", None), "int8_primary", False))
         if B in self._b_graph_failed or (not _ipc and self._b_st is None):
             return None
         try:
@@ -1613,8 +1618,9 @@ class Gemma4AssistantDrafter:
             W = self.num_draft_tokens
             page = 128
             self._ensure_gpu_embed()
-            _dist = (os.environ.get("EXL2_MTP_DIST_XATTN", "0") != "0"
-                     and hasattr(self.target, "draft_cross_attn_dist_graph"))
+            _dist = (os.environ.get("EXL2_MTP_DIST_XATTN", "1") != "0"
+                     and hasattr(self.target, "draft_cross_attn_dist_graph")
+                     and getattr(getattr(self.target, "cache", None), "int8_primary", False))
             self._g_dist = _dist
             self._g_ipc = _ipc and not _dist
             _dist_specs = [(self.t_last_full if L.is_full else self.t_last_swa,
