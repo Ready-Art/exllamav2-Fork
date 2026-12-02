@@ -209,6 +209,12 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 m = ctx["model"]
                 head = m.modules[m.head_layer_idx]
                 conn.send(("ok", head.linear.weight.detach().cpu()))
+            elif cmd == "draft-head":
+                # Multi-GPU drafter: raw vocab-shard head GEMV + VC allgather.
+                conn.send(("ok", _worker_draft_head(ctx, args[0])))
+            elif cmd == "head-rows":
+                # Multi-GPU drafter sparse rebuild: this rank's rows for global ids.
+                conn.send(("ok", _worker_head_rows(ctx, args[0])))
             elif cmd == "rope-tables":
                 # MTP drafter on this worker's GPU: lend the parent our RoPE tables
                 # (CUDA IPC, zero-copy). They stay alive in this rank's persistent
@@ -568,6 +574,43 @@ def _join_aux(aux0, worker_auxes, n_features, hidden_size):
     assert full.shape[2] == hidden_size, \
         f"DFlash aux shard join width {full.shape[2]} != hidden {hidden_size}"
     return full.reshape(rows, full_w)
+
+
+def _worker_draft_head(ctx, hidden):
+    """Multi-GPU drafter: raw vocab-shard head GEMV + VC allgather -> full logits.
+    Every rank participates (symmetric NCCL, same contract as the target head
+    forward); the assembled logits slice off head padding. RAW GEMV (no headnorm)
+    -- the drafter feeds already-normed hidden, matching its old full-head GEMV."""
+    from exllamav2.tensor_p import BROADCAST_VC
+    model = ctx["model"]
+    head = model.modules[model.head_layer_idx]
+    # The gather's cached padded buffer is an inference tensor (created under the
+    # loader/forward InferenceMode); the command handler runs outside it, so wrap.
+    with torch.inference_mode():
+        h = hidden.to(ctx["device"])
+        shard = h @ head.linear.weight.t()
+        full = model.tp_context._gather_nccl(shard.view(-1, shard.shape[-1]), BROADCAST_VC, 1, tag = 3)
+        full = full.view(shard.shape[0], -1)
+        return full[:, :model.config.vocab_size].contiguous()
+
+
+def _worker_head_rows(ctx, ids):
+    """Multi-GPU drafter sparse rebuild: this rank's head rows for the global vocab
+    ids in its VC range. Returns (global_ids, rows) on CPU."""
+    from exllamav2.tensor_p import BROADCAST_VC
+    model = ctx["model"]
+    head = model.modules[model.head_layer_idx]
+    a = b = 0
+    for d, aa, bb in model.tp_context.get_split(BROADCAST_VC):
+        if d == ctx["rank"]:
+            a, b = aa, bb
+            break
+    w = head.linear.weight
+    ids = ids.to("cpu").long()
+    gids = ids[(ids >= a) & (ids < b)]
+    with torch.inference_mode():
+        rows = w[(gids - a).to(w.device)].detach().cpu()
+    return (gids, rows)
 
 
 def _worker_kv_slice(ctx, layer_idx, start, end):
@@ -1710,6 +1753,35 @@ class TPProcessGroup:
                             self.config.hidden_size)
             return logits, state, aux
         return out
+
+    def draft_head_logits(self, hidden):
+        """Multi-GPU drafter: full-head logits via the target's vocab-parallel head
+        shards (no full head copy on the master). hidden (B, H) -> (B, vocab) on
+        the master device. Every rank runs the raw shard GEMV + VC allgather."""
+        hc = hidden.detach().cpu()
+        for device, w in sorted(self.workers.items()):
+            w.send("draft-head", (hc,))
+        out = _worker_draft_head(self.master_ctx, hidden)
+        for _, w in sorted(self.workers.items()):
+            w.recv()
+        return out
+
+    def draft_head_rows(self, ids):
+        """Gather head rows for global vocab ids from the ranks' shards (drafter
+        sparse-head rebuild). ids sorted ascending -> (len(ids), H) fp16 on master."""
+        ids_cpu = ids.detach().cpu().long()
+        for device, w in sorted(self.workers.items()):
+            w.send("head-rows", (ids_cpu,))
+        parts = [_worker_head_rows(self.master_ctx, ids_cpu)]
+        for _, w in sorted(self.workers.items()):
+            parts.append(w.recv())
+        H = self.model.modules[self.model.head_layer_idx].linear.weight.shape[1]
+        out = torch.empty(ids_cpu.numel(), H, dtype=torch.half)
+        for gids, rows in parts:
+            if gids.numel() == 0:
+                continue
+            out[torch.searchsorted(ids_cpu, gids)] = rows
+        return out.to(self.master_ctx["device"])
 
     def mtp_set_seq_len(self, n):
         """Distributed rewind: moves the master cache AND every worker cache to ``n``.

@@ -30,6 +30,9 @@ class BuiltinMTPMPAdapter:
         import inspect
         self.d = drafter
         self.pg = pg
+        # Multi-GPU drafter (EXL2_MTP_TP): the drafter fans full-head probe/rebuild
+        # out to the workers' vocab shards through the process group.
+        drafter._pg = pg
         self.is_dflash = False
         self.is_builtin = True
         self.num_draft_tokens = drafter.num_draft_tokens

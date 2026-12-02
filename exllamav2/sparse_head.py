@@ -50,8 +50,15 @@ class SparseHead:
     """
 
     def __init__(self, full_head: torch.Tensor, columns: int, stats_key: str,
-                 vocab_size: int, device: torch.device, int8: bool = False):
+                 vocab_size: int, device: torch.device, int8: bool = False,
+                 full_logits_fn=None, full_rows_fn=None):
+        # full_head may be None when the full head is DISTRIBUTED across TP ranks
+        # (multi-GPU drafter): full_logits_fn(hidden)->(B,vocab) and
+        # full_rows_fn(ids)->(len(ids),hidden) fetch from the workers' vocab shards
+        # for the rare probe / rebuild, so no full copy lives on the master.
         self.full = full_head
+        self.full_logits_fn = full_logits_fn
+        self.full_rows_fn = full_rows_fn
         self.columns = int(columns)
         self.device = device
         self.vocab_size = int(vocab_size)
@@ -63,8 +70,9 @@ class SparseHead:
         self.subset_s = None
         # NORMAL tensor: constructed under the loader's InferenceMode, but observe()
         # does in-place += on the job thread OUTSIDE it (inference tensors forbid that).
+        _n = full_head.shape[0] if full_head is not None else int(vocab_size)
         with torch.inference_mode(False):
-            self.counts = torch.zeros(full_head.shape[0], dtype=torch.long)
+            self.counts = torch.zeros(_n, dtype=torch.long)
         self._load()
         self.observed = int(self.counts.sum())
         self._since_save = 0
@@ -76,7 +84,10 @@ class SparseHead:
         self.disabled = False
         self.window_count = 0
         self._observed_at_rebuild = 0
-        self.rebuild()
+        # Provider mode (distributed full head): defer the first rebuild to the
+        # job-boundary refresh — the process group is wired after construction.
+        if self.full is not None:
+            self.rebuild()
 
     # ------------------------------------------------------------------ stats
 
@@ -157,7 +168,10 @@ class SparseHead:
         self._ids_cpu = top
         self._observed_at_rebuild = self.observed
         with torch.inference_mode(False):
-            self.subset = self.full[top.to(self.full.device)].contiguous()
+            if self.full is not None:
+                self.subset = self.full[top.to(self.full.device)].contiguous()
+            else:
+                self.subset = self.full_rows_fn(top).contiguous()
             self.ids = top.to(self.device)
             if self.int8:
                 from exllamav2.mtp_drafter import Gemma4AssistantDrafter
@@ -198,7 +212,10 @@ class SparseHead:
         """Full-vs-sparse argmax on the same hidden state (the exl3 'probe' flag)."""
         if not self.active:
             return
-        full_id = (x @ self.full.t()).argmax(dim = -1)
+        if self.full is not None:
+            full_id = (x @ self.full.t()).argmax(dim = -1)
+        else:
+            full_id = self.full_logits_fn(x).argmax(dim = -1)
         sparse_id = self.argmax(x)
         self.probes += int(full_id.numel())
         self.misses += int((full_id != sparse_id).sum())

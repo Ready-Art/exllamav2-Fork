@@ -115,8 +115,14 @@ class Qwen35MTPDrafter:
                 st = STFile.open(fn, keymap=self.cfg.arch.keymap)
                 self.target_norm_w = (st.get_tensor(tn_key, device=self.device).float() + 1.0).half()
 
-        # On MP the master's embedding/lm_head are VOCAB-SHARDED; the drafter
-        # runs on the master alone (workers idle), so it needs full tables.
+        # On MP the master's embedding/lm_head are VOCAB-SHARDED. EXL2_MTP_TP
+        # (multi-GPU drafter, opt-in): the full HEAD is NOT copied to the master --
+        # the rare full-head uses (sparse probe / rebuild / inactive fallback) fan
+        # out to the workers' vocab shards via the process group (self._pg, set by
+        # BuiltinMTPMPAdapter). The hot draft path keeps the small sparse subset on
+        # the master, so draft tok/s is unchanged. The embed copy stays for now.
+        self._tp_head = os.environ.get("EXL2_MTP_TP", "0") != "0"
+        self._pg = None
         self._full_embed = None
         self._full_head = None
         emb_mod = self.model.modules[0]
@@ -127,7 +133,7 @@ class Qwen35MTPDrafter:
                 st = STFile.open(fn, keymap=self.cfg.arch.keymap)
                 self._full_embed = st.get_tensor(key, device=self.device).half()
         head = self.model.modules[self.model.head_layer_idx]
-        if getattr(head, "_tp_vocab_parallel", False):
+        if getattr(head, "_tp_vocab_parallel", False) and not self._tp_head:
             key = self.cfg.arch.lm_prefix + "lm_head.weight"
             fn = self.cfg.tensor_file_map.get(key)
             if fn is not None:
@@ -154,22 +160,31 @@ class Qwen35MTPDrafter:
         # on the drafter device (subset rebuild + miss-gate probe read it).
         self.sparse = None
         if sparse_head_columns > 0:
-            if self._full_head is None:
-                key = self.cfg.arch.lm_prefix + "lm_head.weight"
-                fn = self.cfg.tensor_file_map.get(key)
-                if fn is not None:
-                    st = STFile.open(fn, keymap=self.cfg.arch.keymap)
-                    self._full_head = st.get_tensor(key, device=self.device).half()
-            if self._full_head is not None:
-                from exllamav2.sparse_head import SparseHead, stats_key_for
+            from exllamav2.sparse_head import SparseHead, stats_key_for
+            _skey = stats_key_for(getattr(self.cfg, "model_dir", "model"), self.cfg.vocab_size)
+            if self._tp_head:
+                # Distributed full head: subset rows + probe logits fetched from the
+                # workers' vocab shards (no full copy on master).
                 self.sparse = SparseHead(
-                    self._full_head, sparse_head_columns,
-                    stats_key_for(getattr(self.cfg, "model_dir", "model"),
-                                  self._full_head.shape[0]),
-                    self.cfg.vocab_size, self.device, int8=self._int8_w)
+                    None, sparse_head_columns, _skey, self.cfg.vocab_size,
+                    self.device, int8=self._int8_w,
+                    full_logits_fn=self._tp_full_logits, full_rows_fn=self._tp_full_rows)
             else:
-                print("[mtp-builtin] sparse_draft_head needs an fp16 lm_head in the "
-                      "checkpoint; staying full head", flush=True)
+                if self._full_head is None:
+                    key = self.cfg.arch.lm_prefix + "lm_head.weight"
+                    fn = self.cfg.tensor_file_map.get(key)
+                    if fn is not None:
+                        st = STFile.open(fn, keymap=self.cfg.arch.keymap)
+                        self._full_head = st.get_tensor(key, device=self.device).half()
+                if self._full_head is not None:
+                    self.sparse = SparseHead(
+                        self._full_head, sparse_head_columns,
+                        stats_key_for(getattr(self.cfg, "model_dir", "model"),
+                                      self._full_head.shape[0]),
+                        self.cfg.vocab_size, self.device, int8=self._int8_w)
+                else:
+                    print("[mtp-builtin] sparse_draft_head needs an fp16 lm_head in the "
+                          "checkpoint; staying full head", flush=True)
 
         self._vram_stage("sparse head")
 
@@ -296,7 +311,18 @@ class Qwen35MTPDrafter:
             w = w[0]
         return F.embedding(ids.to(w.device), w).to(self.device)
 
+    def _tp_full_logits(self, h: torch.Tensor) -> torch.Tensor:
+        """Distributed full-head logits (workers' vocab shards + VC allgather)."""
+        shp = h.shape
+        return self._pg.draft_head_logits(h.reshape(-1, shp[-1])).view(*shp[:-1], -1)
+
+    def _tp_full_rows(self, ids: torch.Tensor) -> torch.Tensor:
+        """Distributed full-head rows for the sparse subset rebuild."""
+        return self._pg.draft_head_rows(ids)
+
     def _head_logits(self, h: torch.Tensor) -> torch.Tensor:
+        if self._tp_head:
+            return self._tp_full_logits(h)
         if getattr(self, "_full_head", None) is not None:
             return self._lin(h.to(self._full_head.device), self._full_head).to(self.device)
         head = self.model.modules[self.model.head_layer_idx]
