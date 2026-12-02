@@ -712,10 +712,12 @@ class Gemma4AssistantDrafter:
 
     def _tp_head_logits(self, x: torch.Tensor) -> torch.Tensor:
         shp = x.shape
-        return self.target.draft_head_logits_assist(x.reshape(-1, shp[-1])).view(*shp[:-1], -1)
+        # Fanout assembles on the master device; move to the drafter device so
+        # draft_device != 0 (e.g. cuda:3) doesn't mix devices in probe/argmax.
+        return self.target.draft_head_logits_assist(x.reshape(-1, shp[-1])).view(*shp[:-1], -1).to(self.dev)
 
     def _tp_head_rows(self, ids: torch.Tensor) -> torch.Tensor:
-        return self.target.draft_head_rows_assist(ids)
+        return self.target.draft_head_rows_assist(ids).to(self.dev)
 
     # ------------------------------------------------------------------ draft window
 

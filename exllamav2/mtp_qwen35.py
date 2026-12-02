@@ -314,11 +314,13 @@ class Qwen35MTPDrafter:
     def _tp_full_logits(self, h: torch.Tensor) -> torch.Tensor:
         """Distributed full-head logits (workers' vocab shards + VC allgather)."""
         shp = h.shape
-        return self._pg.draft_head_logits(h.reshape(-1, shp[-1])).view(*shp[:-1], -1)
+        # Fanout assembles on the master device; move to the drafter device so
+        # draft_device != 0 doesn't mix devices in probe/argmax.
+        return self._pg.draft_head_logits(h.reshape(-1, shp[-1])).view(*shp[:-1], -1).to(self.device)
 
     def _tp_full_rows(self, ids: torch.Tensor) -> torch.Tensor:
         """Distributed full-head rows for the sparse subset rebuild."""
-        return self._pg.draft_head_rows(ids)
+        return self._pg.draft_head_rows(ids).to(self.device)
 
     def _head_logits(self, h: torch.Tensor) -> torch.Tensor:
         if self._tp_head:
