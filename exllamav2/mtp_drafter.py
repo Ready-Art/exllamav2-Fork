@@ -1036,7 +1036,9 @@ class Gemma4AssistantDrafter:
         path), and ``pos[b]`` the row's frontier query position. Call
         gather_target_batch(rows) first; the per-row K/V lengths are fixed for the round.
         """
-        assert self._b_st is not None, "call gather_target_batch(rows) first"
+        # _b_rows is set by gather_target_batch regardless of shadow (no-shadow mode
+        # has _b_st=None but still records rows + per-row lengths).
+        assert self._b_rows is not None, "call gather_target_batch(rows) first"
         window = self.num_draft_tokens if window is None else window
         B = len(self._b_rows)
         # Sparse head: subset logits + id map for the greedy draft (the batch driver
