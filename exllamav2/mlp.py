@@ -832,11 +832,14 @@ class ExLlamaV2MLP(ExLlamaV2Module):
         # q_perm into gate/up's outputs, so the row GEMM needs no permutation (BUG 113
         # does not apply here). forward_tp_old then reduce-scatters the full-hidden
         # partial to the residual shard instead of allgathering the full intermediate
-        # (4x the bytes). EXL2_TP_DOWN_RS default ON. The quantized row GEMM applies
-        # down's q_perm in-kernel, so gate/up must load NATURAL (no output_map remap) --
-        # see _gup_map below. Pre-remapping double-permuted the had+awq activation
-        # (the 99/200 salad + batch hang); fixed by loading gate/up natural for the row
-        # path, mirroring the o_proj O_RS row GEMM. =0 restores column-parallel.
+        # (4x the bytes). EXL2_TP_DOWN_RS default OFF -- WIP: =1 STILL STALLS at the B>1
+        # decode-graph capture/first-replay (all GPUs 100%, P2P spin deadlock). The AR-region
+        # budget bump (2fc56a6, _ar_nkeys 8->32 + 256KB AR slot) was INSUFFICIENT: no AR
+        # fallback fires, so the deadlock is a deeper cross-rank P2P capture-rendezvous race
+        # (deferred-ack double-buffer reuse-distance violated when ranks drift; DOWN_RS doubles
+        # the per-round P2P op count). Unresolved -- keep =0 (column-parallel) until fixed.
+        # The quantized row GEMM applies down's q_perm in-kernel, so gate/up must load NATURAL
+        # (no output_map remap) -- see _gup_map below. =0 restores column-parallel.
         self._down_rs_row = False
         # Stage 3 (EXL2_TP_ROW_REPL): row-parallel down via an fp16 LOGICAL-order shard
         # (mirrors the o_proj O_RS path). matmul(gate/up shard in NATURAL column order,
@@ -856,7 +859,7 @@ class ExLlamaV2MLP(ExLlamaV2Module):
                 and os.environ.get("EXL2_TP_ROW_REPL_DOWN", "0") != "0":
             down_perm = self.down_proj.tp_load_rank_row(rank, BROADCAST_ID, BROADCAST_RS)
             self._down_row_repl = True
-        elif self.model.tp_context.seqpar and os.environ.get("EXL2_TP_DOWN_RS", "1") != "0":
+        elif self.model.tp_context.seqpar and os.environ.get("EXL2_TP_DOWN_RS", "0") != "0":
             down_perm = self.down_proj.tp_load_rank_row(rank, BROADCAST_ID, BROADCAST_RS)
             self._down_rs_row = True
         else:
