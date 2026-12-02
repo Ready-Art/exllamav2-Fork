@@ -39,6 +39,13 @@ _MISS_RATE_MAX = 0.05     # disable above this probe miss rate
 # Minimum fraction of columns that must turn over before a rebuild swaps the subset
 # (and invalidates captured draft graphs). Debounces per-reply tie-boundary churn.
 _REBUILD_MIN_CHANGE = float(os.environ.get("EXL2_SPARSE_REBUILD_MIN_CHANGE", "0.02"))
+# After the miss gate disables the head, re-enable (force a fresh subset re-selection +
+# re-probe) once this many NEW tokens have been observed -- INDEPENDENT of subset change.
+# Without this, a disabled head only re-enabled on a material subset swap, so a stable
+# frequency subset stayed disabled forever (the "never re-enables" bug). The cooldown
+# avoids rapid enable/disable oscillation while letting the subset re-adapt to a shifted
+# workload (prompt-cache reuse / batch-slot mix).
+_REENABLE_TOKENS = int(os.environ.get("EXL2_SPARSE_REENABLE_TOKENS", "8192"))
 
 
 class SparseHead:
@@ -82,6 +89,7 @@ class SparseHead:
         self.probes = 0
         self.misses = 0
         self.disabled = False
+        self._disabled_at = None     # observed count when the miss gate last disabled
         self.window_count = 0
         self._observed_at_rebuild = 0
         # Provider mode (distributed full head): defer the first rebuild to the
@@ -135,20 +143,27 @@ class SparseHead:
         (callers must invalidate captured draft graphs then)."""
         if self.columns <= 0 or self.observed < _MIN_OBSERVED:
             return False
+        # Re-enable a miss-gate-disabled head after a cooldown, INDEPENDENT of subset
+        # change. The old code reset `disabled` only on a material subset swap, so a
+        # stable frequency subset stayed disabled forever ("never re-enables"). Force a
+        # fresh re-selection + re-probe so the subset re-adapts to the current workload.
+        reenable = (self.disabled and self.subset is not None
+                    and self._disabled_at is not None
+                    and (self.observed - self._disabled_at) >= _REENABLE_TOKENS)
         # Throttle re-selection: a rebuild invalidates every captured draft graph, so
         # doing it at EVERY job boundary (each reply re-observes the whole prompt and
         # nudges the rank-`columns` tie boundary) churned the graphs and ratcheted VRAM
         # up to an OOM. Only re-select once enough NEW tokens accumulated to shift the
         # frequency ranking meaningfully; between rebuilds the subset (and the graphs
-        # baked from it) stay valid.
-        if self._ids_cpu is not None and \
+        # baked from it) stay valid. (Bypassed when re-enabling a disabled head.)
+        if not reenable and self._ids_cpu is not None and \
                 (self.observed - self._observed_at_rebuild) < max(_MIN_OBSERVED, self.columns // 4):
             return False
         c = self.counts.clone()
         c[self.vocab_size:] = 0            # head padding rows are never real tokens
         c[0] = 0                           # pad id
         top = torch.topk(c, min(self.columns, c.shape[0])).indices.sort().values
-        if self._ids_cpu is not None:
+        if self._ids_cpu is not None and not reenable:
             if torch.equal(top, self._ids_cpu):
                 self._observed_at_rebuild = self.observed
                 return False
@@ -179,6 +194,7 @@ class SparseHead:
         self.probes = 0
         self.misses = 0
         self.disabled = False
+        self._disabled_at = None
         return True
 
     @property
@@ -221,9 +237,10 @@ class SparseHead:
         self.misses += int((full_id != sparse_id).sum())
         if self.probes >= _PROBE_MIN and self.misses / self.probes > _MISS_RATE_MAX:
             self.disabled = True
+            self._disabled_at = self.observed
             print(f"[sparse-head] miss rate {self.misses}/{self.probes} > "
-                  f"{_MISS_RATE_MAX:.0%}; disabling sparse draft head (full head resumes)",
-                  flush = True)
+                  f"{_MISS_RATE_MAX:.0%}; disabling sparse draft head (full head resumes; "
+                  f"re-enables after {_REENABLE_TOKENS} new tokens)", flush = True)
 
 
 def stats_key_for(model_dir: str, vocab_size: int) -> str:
