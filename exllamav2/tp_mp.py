@@ -224,6 +224,8 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 conn.send(("ok", _worker_draft_head_assist(ctx, args[0])))
             elif cmd == "head-rows-assist":
                 conn.send(("ok", _worker_head_rows_assist(ctx, args[0])))
+            elif cmd == "draft-xattn":
+                conn.send(("ok", _worker_draft_xattn(ctx, *args)))
             elif cmd == "rope-tables":
                 # MTP drafter on this worker's GPU: lend the parent our RoPE tables
                 # (CUDA IPC, zero-copy). They stay alive in this rank's persistent
@@ -722,6 +724,62 @@ def _worker_head_rows_assist(ctx, ids):
     with torch.inference_mode():
         rows = w[(gids - a).to(w.device)].detach().cpu()
     return (gids, rows)
+
+
+def _worker_draft_xattn(ctx, q, layer_idx, kv_lens, window_left, nq_global, total_kvh, row_map):
+    """No-shadow distributed drafter cross-attention: this rank attends its NATIVE
+    target-cache KV slice (no gathered shadow) for the query-head group belonging to
+    its kv-head shard, returns the partial output (B, nq_local, hd) on CPU. The master
+    concatenates rank partials along the head axis. q is (B, nq_global, hd), RoPE'd."""
+    from exllamav2 import attn_backend
+    from exllamav2.ext import exllamav2_ext as ext_c
+    cache = ctx["cache"]; rank = ctx["rank"]; dev = ctx["device"]
+    q = q.to(dev)
+    B, _, hd = q.shape
+    i8 = getattr(cache, "int8_primary", False) and layer_idx in getattr(cache, "kv_i8", {})
+    if i8:
+        ki, vi, ks, vs = cache.kv_i8[layer_idx]
+        kvh_local = ki.shape[2]; depth = ki.shape[1]
+    else:
+        kvh_local = cache.key_states[layer_idx].shape[2]; depth = cache.key_states[layer_idx].shape[1]
+    kv_start = rank * kvh_local
+    g = nq_global // total_kvh
+    q_loc = q[:, kv_start * g:(kv_start + kvh_local) * g, :].contiguous()
+    nq_loc = q_loc.shape[1]
+    splits = max(8, min(256, depth // 512))
+    outs = []
+    with torch.inference_mode():
+        for b in range(B):
+            r = int(row_map[b]) if row_map is not None else b
+            kl = max(1, int(kv_lens[b]))
+            if i8:
+                o = torch.empty(1, nq_loc, hd, device=dev, dtype=torch.half)
+                kvl = torch.tensor([kl], dtype=torch.int32, device=dev)
+                po = torch.empty(1, splits, nq_loc, hd, device=dev, dtype=torch.float32)
+                pl = torch.empty(1, splits, nq_loc, 2, device=dev, dtype=torch.float32)
+                ext_c.int8_decode(q_loc[b:b + 1], ki[r:r + 1], vi[r:r + 1], ks[r:r + 1], vs[r:r + 1],
+                                  o, po, pl, kvl, 1, nq_loc, kvh_local, splits, 1.0, hd, none_tensor)
+                outs.append(o[0])
+            else:
+                k = cache.key_states[layer_idx][r, :kl]
+                v = cache.value_states[layer_idx][r, :kl]
+                if attn_backend.has_flashinfer:
+                    import flashinfer
+                    o = flashinfer.single_decode_with_kv_cache(
+                        q_loc[b], k, v, kv_layout="NHD", pos_encoding_mode="NONE",
+                        window_left=window_left, sm_scale=1.0)
+                else:
+                    nqv, hdv = q_loc[b].shape
+                    gg = nqv // kvh_local
+                    qg = q_loc[b].view(kvh_local, gg, hdv).float()
+                    kf = k.permute(1, 0, 2).float(); vf = v.permute(1, 0, 2).float()
+                    sc = torch.bmm(qg, kf.transpose(-1, -2))
+                    S = k.shape[0]
+                    if 0 <= window_left < S - 1:
+                        sc[:, :, :S - (window_left + 1)] = float("-inf")
+                    o = torch.bmm(torch.softmax(sc, dim=-1), vf).reshape(nqv, hdv).to(q_loc.dtype)
+                outs.append(o)
+    return torch.stack(outs).detach().cpu()
 
 
 def _worker_kv_slice(ctx, layer_idx, start, end):
@@ -1644,10 +1702,12 @@ class TPProcessGroup:
         if getattr(self.cache, "int8_primary", False) \
                 and drafter.num_q_heads % drafter.num_global_kv_heads == 0:
             drafter._int8_kv = True
-        # Allocate the joined KV shadow NOW, at load time with a clean allocator --
-        # not lazily on the first gather after a long prefill (debug10.txt OOM).
+        # NO SHADOW: the drafter cross-attention reads each rank's NATIVE target-cache
+        # KV slice via the distributed draft_cross_attn collective (no gathered copy on
+        # the master). The joined KV shadow is not allocated -- reclaiming ~1.9 GB on the
+        # draft device at B=4/102400 (the drafter-init OOM). gather_kv_mtp supplies only
+        # the per-row lengths the drafter needs.
         self._mtp_kv = None
-        self._alloc_mtp_kv()
         # TP head: load the assistant head shards on every rank (master keeps none).
         if getattr(drafter, "_tp_head", False):
             self.load_draft_head_shards(drafter.draft_dir)
@@ -1934,6 +1994,22 @@ class TPProcessGroup:
                 continue
             out[torch.searchsorted(ids_cpu, gids)] = rows
         return out.to(self.master_ctx["device"])
+
+    def draft_cross_attn(self, q, layer_idx, kv_lens, window_left, nq_global, total_kvh, row_map=None):
+        """No-shadow distributed drafter cross-attention. q (B, nq_global, hd) RoPE'd on
+        the drafter device; each rank attends its native target-cache KV slice for its
+        kv-head group; partials concatenated along the head axis -> (B, nq_global, hd).
+        No gathered KV shadow exists."""
+        qc = q.detach().cpu()
+        rm = row_map.detach().cpu() if row_map is not None else None
+        kl = list(kv_lens)
+        for device, w in sorted(self.workers.items()):
+            w.send("draft-xattn", (qc, layer_idx, kl, window_left, nq_global, total_kvh, rm))
+        parts = [_worker_draft_xattn(self.master_ctx, q, layer_idx, kl, window_left,
+                                     nq_global, total_kvh, row_map)]
+        for _, w in sorted(self.workers.items()):
+            parts.append(w.recv())
+        return torch.cat(parts, dim=1).to(q.device)
 
     def mtp_set_seq_len(self, n):
         """Distributed rewind: moves the master cache AND every worker cache to ``n``.
@@ -2317,7 +2393,9 @@ class TPProcessGroup:
 
         st = self._mtp_kv
         if st is None:
-            st = self._alloc_mtp_kv()
+            # No-shadow mode: the distributed draft_cross_attn reads native per-rank KV;
+            # the gather supplies only the lengths the drafter needs (no joined buffers).
+            return None, None, None, None, seq_len, window_beg
 
         # Opt-in sub-phase cost trace (EXL2_MTP_COST_TRACE=1): separates the mirror
         # device copy, the master D2H + pipe sends, the worker-reply wait (worker pack
@@ -2484,7 +2562,11 @@ class TPProcessGroup:
         lf, ls = d.t_last_full, d.t_last_swa
         mc = self.cache
         st = self._mtp_kv
-        assert st is not None and st["kf"].dim() == 4, "batch gather needs max_batch > 1"
+        if st is None:
+            # No-shadow: distributed cross-attn reads native per-rank KV; the drafter
+            # gets per-row lengths from gather_target_batch (cache.seq_lens). No gather.
+            return
+        assert st["kf"].dim() == 4, "batch gather needs max_batch > 1"
         ring = mc.kv_state_size
         # Per-rank KV head widths (uneven splits on 3/5 GPUs); see gather_kv_mtp.
         fw = self._kv_head_widths(lf)

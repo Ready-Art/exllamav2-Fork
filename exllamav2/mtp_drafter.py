@@ -470,11 +470,13 @@ class Gemma4AssistantDrafter:
             self.kv_full_len = seq_len
             self.kv_swa = (k_swa, v_swa)
             # Change98: the gathered SWA tensor is 3-D (S, kvh, hd) -- the valid length is
-            # shape[0]. shape[1] is the kv-head COUNT (16), which made the drafter's three
-            # sliding layers attend to only the oldest 16 ring rows instead of the last
-            # `sliding_window` keys, depressing MP acceptance. The non-MP branch below
-            # already uses the correct length.
-            self.kv_swa_len = k_swa.shape[0]
+            # shape[0]. No-shadow mode returns None buffers: compute the valid ring length
+            # from seq_len/window_beg (the distributed cross-attn reads native KV).
+            if k_swa is not None:
+                self.kv_swa_len = k_swa.shape[0]
+            else:
+                _ring = getattr(self.target.cache, "kv_state_size", self.sliding_window)
+                self.kv_swa_len = max(0, min(seq_len - window_beg, _ring))
             self.kv_swa_window_beg = window_beg
             # Change98: the draft graph reads the FULL-DEPTH buffers (fixed shape, stable
             # address) with device-side length masks, not the per-round prefix slices.
@@ -582,6 +584,16 @@ class Gemma4AssistantDrafter:
         # RoPE the query at absolute position pos (NEOX), matching the target's keys.
         sin, cos = self._get_rope()[layer.rope_index]
         ext_c.rope_(q, sin, cos, pos, nq, hd, none_tensor, True)
+
+        # No-shadow distributed cross-attention (MP): each rank attends its NATIVE
+        # target-cache KV slice; no gathered shadow on the master.
+        if hasattr(self.target, "draft_cross_attn"):
+            if layer.is_full:
+                li, kl, wl, tk = self.t_last_full, self.kv_full_len, -1, self.num_global_kv_heads
+            else:
+                li, kl, wl, tk = self.t_last_swa, self.kv_swa_len, self.sliding_window - 1, self.num_kv_heads
+            out = self.target.draft_cross_attn(q.view(1, nq, hd), li, [kl], wl, nq, tk)
+            return self._lin(out.view(1, 1, nq * hd), layer.o_proj)
 
         # Select the source K/V and its valid length.
         if layer.is_full:
@@ -765,6 +777,7 @@ class Gemma4AssistantDrafter:
         if ((self._kf_base is not None or self._int8_kv)
                 and not self._graph_failed and not return_logits
                 and not self._tp_head
+                and getattr(self.target, "_mtp_kv", None) is not None
                 and window == self.num_draft_tokens
                 and os.environ.get("EXL2_MTP_DRAFT_GRAPH", "0") == "1"):
             self._ensure_draft_graph()
@@ -806,27 +819,27 @@ class Gemma4AssistantDrafter:
         are active and their valid lengths. Call after gather_kv_mtp_batch(rows).
         """
         st = getattr(self.target, "_mtp_kv", None)
-        assert st is not None and st["kf"].dim() == 4, \
-            "batched drafting requires the multi-batch MTP shadows (max_batch > 1)"
+        # No-shadow mode (st is None): the distributed cross-attn reads native per-rank
+        # KV; only the per-row lengths + logical->physical row map are needed here.
         self._b_st = st
         self._b_rows = list(rows)
         cache = self.target.cache
         self._b_full_lens = [cache.seq_lens[r] for r in rows]
-        ring = st["ks"].shape[1]
-        self._b_swa_lens = [min(cache.seq_lens[r] - cache.window_begs[r], ring)
+        ring = st["ks"].shape[1] if st is not None \
+            else getattr(cache, "kv_state_size", self.sliding_window)
+        self._b_swa_lens = [max(0, min(cache.seq_lens[r] - cache.window_begs[r], ring))
                             for r in rows]
-        # INT8 KV: refresh the persistent per-row kv_lens + logical->physical row map
-        # (fixed within the round; the drafter writes no K/V). Normal tensors: mutated
-        # in place on the scheduler thread outside the loader's InferenceMode.
-        if self._int8_kv and "kf8" in st:
-            B = len(rows)
-            with torch.inference_mode(False):
-                if self._b_kvl is None or self._b_kvl.numel() < B:
-                    mb = max(B, getattr(self.target, "max_batch", B))
-                    self._b_kvl = torch.zeros(mb, dtype = torch.int32, device = self.dev)
-                    self._b_rowmap = torch.zeros(mb, dtype = torch.int32, device = self.dev)
-                self._b_kvl[:B].copy_(torch.tensor(self._b_full_lens, dtype = torch.int32))
-                self._b_rowmap[:B].copy_(torch.tensor(self._b_rows, dtype = torch.int32))
+        # Per-row kv_lens + row map (fixed within the round; the drafter writes no K/V).
+        # Needed by the distributed cross-attn regardless of INT8. Normal tensors:
+        # mutated in place on the scheduler thread outside the loader's InferenceMode.
+        B = len(rows)
+        with torch.inference_mode(False):
+            if self._b_rowmap is None or self._b_rowmap.numel() < B:
+                mb = max(B, getattr(self.target, "max_batch", B))
+                self._b_kvl = torch.zeros(mb, dtype = torch.int32, device = self.dev)
+                self._b_rowmap = torch.zeros(mb, dtype = torch.int32, device = self.dev)
+            self._b_kvl[:B].copy_(torch.tensor(self._b_full_lens, dtype = torch.int32))
+            self._b_rowmap[:B].copy_(torch.tensor(self._b_rows, dtype = torch.int32))
 
     def _b_ensure_wrappers(self):
         import flashinfer
@@ -893,6 +906,15 @@ class Gemma4AssistantDrafter:
         q = _head_rmsnorm(q, layer.q_norm, self.rms_norm_eps)
         sin, cos = self._get_rope()[layer.rope_index]
         ext_c.rope_(q, sin, cos, -1, nq, hd, pos_t, True)
+        # No-shadow distributed cross-attention (MP): native per-rank target KV.
+        if hasattr(self.target, "draft_cross_attn"):
+            if layer.is_full:
+                li, lens, wl, tk = self.t_last_full, self._b_full_lens, -1, self.num_global_kv_heads
+            else:
+                li, lens, wl, tk = self.t_last_swa, self._b_swa_lens, self.sliding_window - 1, self.num_kv_heads
+            out = self.target.draft_cross_attn(q.view(B, nq, hd), li, list(lens[:B]), wl, nq, tk,
+                                               self._b_rowmap[:B])
+            return self._lin(out.view(B, 1, nq * hd), layer.o_proj)
         st = self._b_st
         page = 128
         if layer.is_full:
@@ -1023,7 +1045,7 @@ class Gemma4AssistantDrafter:
         probe = use_sparse and self.sparse.should_probe()
         graph = None
         if (window == self.num_draft_tokens and B not in self._b_graph_failed
-                and not self._tp_head
+                and not self._tp_head and self._b_st is not None
                 and os.environ.get("EXL2_MTP_DRAFT_GRAPH", "0") == "1"):
             graph = self._ensure_draft_graph_batch(B)
             if graph is not None and probe:
@@ -1051,8 +1073,9 @@ class Gemma4AssistantDrafter:
         # in place by every later plan()/fill from the scheduler thread OUTSIDE it.
         # Inference tensors would raise on those later in-place updates.
         with torch.inference_mode(False):
-            self._b_ensure_wrappers()
-            self._b_plan()
+            if self._b_st is not None:
+                self._b_ensure_wrappers()
+                self._b_plan()
             self._b_ensure_pos(B, pos)
         tok = base_tok.to(self.dev, non_blocking = True).long()
         state = base_state.to(self.dev, non_blocking = True).half()
