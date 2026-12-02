@@ -14,7 +14,7 @@ Run from ~/exl2work:  python exllamav2-fork/mtp/mtp_mp_parity.py [window]
 """
 import os, sys, time, torch
 
-MD = "models/gemma-4-31b-exl2-6.0bpw-hb16-2gpu"
+MD = os.environ.get("PARITY_MD", "models/Gemma-4-31B-IT-EXL2-6.0BPW-HB16")
 DRAFT_DIR = os.path.expanduser(
     "~/.cache/huggingface/hub/models--google--gemma-4-31B-it-assistant"
     "/snapshots/627c5ec1458b9086b841a91e0512fd31fd2fbbf1")

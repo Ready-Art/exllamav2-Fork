@@ -215,6 +215,13 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
             elif cmd == "head-rows":
                 # Multi-GPU drafter sparse rebuild: this rank's rows for global ids.
                 conn.send(("ok", _worker_head_rows(ctx, args[0])))
+            elif cmd == "load-draft-head":
+                # Assistant drafter TP head: load this rank's assistant head shard.
+                conn.send(("ok", _worker_load_draft_head(ctx, *args)))
+            elif cmd == "draft-head-assist":
+                conn.send(("ok", _worker_draft_head_assist(ctx, args[0])))
+            elif cmd == "head-rows-assist":
+                conn.send(("ok", _worker_head_rows_assist(ctx, args[0])))
             elif cmd == "rope-tables":
                 # MTP drafter on this worker's GPU: lend the parent our RoPE tables
                 # (CUDA IPC, zero-copy). They stay alive in this rank's persistent
@@ -606,6 +613,62 @@ def _worker_head_rows(ctx, ids):
             a, b = aa, bb
             break
     w = head.linear.weight
+    ids = ids.to("cpu").long()
+    gids = ids[(ids >= a) & (ids < b)]
+    with torch.inference_mode():
+        rows = w[(gids - a).to(w.device)].detach().cpu()
+    return (gids, rows)
+
+
+def _draft_head_shard_from_ckpt(draft_dir, a, b):
+    """Load assistant head rows [a:b) (VC range) from the draft checkpoint, zero-padded
+    to the split width (b-a) so the VC allgather widths match the target head's."""
+    from safetensors import safe_open
+    st_path = os.path.join(draft_dir, "model.safetensors")
+    if not os.path.exists(st_path):
+        cands = sorted(f for f in os.listdir(draft_dir) if f.endswith(".safetensors"))
+        st_path = os.path.join(draft_dir, cands[0])
+    with safe_open(st_path, framework="pt") as f:
+        key = "model.embed_tokens.weight" if "model.embed_tokens.weight" in f.keys() \
+            else next(k for k in f.keys() if k.endswith("embed_tokens.weight"))
+        full = f.get_tensor(key)
+    rows = full[a:min(b, full.shape[0])].to(torch.half)
+    if rows.shape[0] < b - a:
+        rows = torch.nn.functional.pad(rows, (0, 0, 0, (b - a) - rows.shape[0]))
+    return rows.contiguous()
+
+
+def _worker_load_draft_head(ctx, draft_dir):
+    from exllamav2.tensor_p import BROADCAST_VC
+    model = ctx["model"]
+    a = b = 0
+    for d, aa, bb in model.tp_context.get_split(BROADCAST_VC):
+        if d == ctx["rank"]:
+            a, b = aa, bb
+            break
+    ctx["draft_head_shard"] = _draft_head_shard_from_ckpt(draft_dir, a, b).to(ctx["device"])
+    ctx["draft_head_a"] = a
+    return None
+
+
+def _worker_draft_head_assist(ctx, hidden):
+    """Assistant drafter distributed head: raw shard GEMV (assistant-hidden dim) + VC
+    allgather. Reads this rank's assistant head shard (ctx['draft_head_shard'])."""
+    from exllamav2.tensor_p import BROADCAST_VC
+    model = ctx["model"]
+    w = ctx["draft_head_shard"]
+    with torch.inference_mode():
+        h = hidden.to(w.device)
+        shard = h @ w.t()
+        full = model.tp_context._gather_nccl(shard.view(-1, shard.shape[-1]), BROADCAST_VC, 1, tag = 3)
+        full = full.view(shard.shape[0], -1)
+        return full[:, :model.config.vocab_size].contiguous()
+
+
+def _worker_head_rows_assist(ctx, ids):
+    w = ctx["draft_head_shard"]
+    a = ctx["draft_head_a"]
+    b = a + w.shape[0]
     ids = ids.to("cpu").long()
     gids = ids[(ids >= a) & (ids < b)]
     with torch.inference_mode():
@@ -1537,6 +1600,9 @@ class TPProcessGroup:
         # not lazily on the first gather after a long prefill (debug10.txt OOM).
         self._mtp_kv = None
         self._alloc_mtp_kv()
+        # TP head: load the assistant head shards on every rank (master keeps none).
+        if getattr(drafter, "_tp_head", False):
+            self.load_draft_head_shards(drafter.draft_dir)
         if os.environ.get("EXL2_VRAM_TRACE", "1") != "0":
             self._vram_breakdown()
 
@@ -1776,6 +1842,43 @@ class TPProcessGroup:
         for _, w in sorted(self.workers.items()):
             parts.append(w.recv())
         H = self.model.modules[self.model.head_layer_idx].linear.weight.shape[1]
+        out = torch.empty(ids_cpu.numel(), H, dtype=torch.half)
+        for gids, rows in parts:
+            if gids.numel() == 0:
+                continue
+            out[torch.searchsorted(ids_cpu, gids)] = rows
+        return out.to(self.master_ctx["device"])
+
+    # ---------------------------------------------- assistant drafter TP head
+    # The Gemma-4 assistant head is its OWN tied embed (assistant-hidden dim), not
+    # the target lm_head, so it is sharded from the assistant checkpoint over the
+    # same VC vocab ranges and fanned out separately from draft_head_logits.
+
+    def load_draft_head_shards(self, draft_dir):
+        # Each rank computes its OWN VC range (geometry is rank-local at this point).
+        for device, w in sorted(self.workers.items()):
+            w.send("load-draft-head", (draft_dir,))
+        _worker_load_draft_head(self.master_ctx, draft_dir)
+        for _, w in sorted(self.workers.items()):
+            w.recv()
+
+    def draft_head_logits_assist(self, hidden):
+        hc = hidden.detach().cpu()
+        for device, w in sorted(self.workers.items()):
+            w.send("draft-head-assist", (hc,))
+        out = _worker_draft_head_assist(self.master_ctx, hidden)
+        for _, w in sorted(self.workers.items()):
+            w.recv()
+        return out
+
+    def draft_head_rows_assist(self, ids):
+        ids_cpu = ids.detach().cpu().long()
+        for device, w in sorted(self.workers.items()):
+            w.send("head-rows-assist", (ids_cpu,))
+        parts = [_worker_head_rows_assist(self.master_ctx, ids_cpu)]
+        for _, w in sorted(self.workers.items()):
+            parts.append(w.recv())
+        H = self.master_ctx["draft_head_shard"].shape[1]
         out = torch.empty(ids_cpu.numel(), H, dtype=torch.half)
         for gids, rows in parts:
             if gids.numel() == 0:

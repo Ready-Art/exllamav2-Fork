@@ -136,6 +136,12 @@ class Gemma4AssistantDrafter:
         self.num_draft_tokens = num_draft_tokens
         self.sparse_head_columns = int(sparse_head_columns or
                                        os.environ.get("EXL2_SPARSE_DRAFT_HEAD", "0"))
+        self.draft_dir = draft_dir
+        # TP head (EXL2_MTP_TP, MP only): the assistant head is sharded across the
+        # workers' VC vocab ranges (loaded at enable_mtp); the master keeps no full
+        # copy. Full-head logits/rows fan out via the process group. The hot sparse
+        # subset stays on the master; the draft graph is disabled (can't bake fanout).
+        self._tp_head = os.environ.get("EXL2_MTP_TP", "0") != "0" and hasattr(target, "workers")
 
         # Drafter geometry from its own config.json (fall back to the known defaults).
         self._read_config(draft_dir)
@@ -203,10 +209,17 @@ class Gemma4AssistantDrafter:
         self.sparse = None
         if self.sparse_head_columns > 0:
             from exllamav2.sparse_head import SparseHead, stats_key_for
-            self.sparse = SparseHead(
-                self.head, self.sparse_head_columns,
-                stats_key_for(getattr(self.tcfg, "model_dir", "model"), self.head.shape[0]),
-                self.vocab_size, self.dev, int8 = self._int8_w)
+            if self._tp_head:
+                self.sparse = SparseHead(
+                    None, self.sparse_head_columns,
+                    stats_key_for(getattr(self.tcfg, "model_dir", "model"), self.vocab_size),
+                    self.vocab_size, self.dev, int8 = self._int8_w,
+                    full_logits_fn = self._tp_head_logits, full_rows_fn = self._tp_head_rows)
+            else:
+                self.sparse = SparseHead(
+                    self.head, self.sparse_head_columns,
+                    stats_key_for(getattr(self.tcfg, "model_dir", "model"), self.head.shape[0]),
+                    self.vocab_size, self.dev, int8 = self._int8_w)
 
         # Per-round gathered target K/V (None until gather_target runs).
         self.kv_full = None   # (1, L, num_global_kv_heads, global_head_dim)
@@ -324,7 +337,8 @@ class Gemma4AssistantDrafter:
 
         self.pre_projection = g("pre_projection.weight")      # (h, 2*backbone)
         self.post_projection = g("post_projection.weight")    # (backbone, h)
-        self.head = g("model.embed_tokens.weight")            # (vocab, h)  tied
+        # TP head: no master copy; shards loaded on every rank at enable_mtp.
+        self.head = None if self._tp_head else g("model.embed_tokens.weight")  # (vocab, h) tied
         self.final_norm = g("model.norm.weight")              # (h,)
 
         self.layers = []
@@ -376,7 +390,7 @@ class Gemma4AssistantDrafter:
     def _quantize_weights(self):
         """Quantize every drafter GEMV weight (fp16 originals kept: the sparse head
         rebuilds its subset from the full head, and the fp16 path stays the fallback)."""
-        ws = [self.pre_projection, self.post_projection, self.head]
+        ws = [w for w in [self.pre_projection, self.post_projection, self.head] if w is not None]
         for L in self.layers:
             ws += [L.q_proj, L.o_proj, L.gate, L.up, L.down]
         with torch.inference_mode(False):
@@ -688,8 +702,20 @@ class Gemma4AssistantDrafter:
         if use_sparse and self.sparse is not None and self.sparse.active:
             logits = self.sparse.logits(x)               # (1,1,columns)
         else:
-            logits = self._lin(x, self.head)             # (1,1,vocab)
+            logits = self._head_logits(x)                # (1,1,vocab)
         return logits, next_state
+
+    def _head_logits(self, x: torch.Tensor) -> torch.Tensor:
+        if self._tp_head:
+            return self._tp_head_logits(x)
+        return self._lin(x, self.head)
+
+    def _tp_head_logits(self, x: torch.Tensor) -> torch.Tensor:
+        shp = x.shape
+        return self.target.draft_head_logits_assist(x.reshape(-1, shp[-1])).view(*shp[:-1], -1)
+
+    def _tp_head_rows(self, ids: torch.Tensor) -> torch.Tensor:
+        return self.target.draft_head_rows_assist(ids)
 
     # ------------------------------------------------------------------ draft window
 
@@ -736,6 +762,7 @@ class Gemma4AssistantDrafter:
         # would unpack a single ids tensor and crash.
         if ((self._kf_base is not None or self._int8_kv)
                 and not self._graph_failed and not return_logits
+                and not self._tp_head
                 and window == self.num_draft_tokens
                 and os.environ.get("EXL2_MTP_DRAFT_GRAPH", "0") == "1"):
             self._ensure_draft_graph()
@@ -971,7 +998,7 @@ class Gemma4AssistantDrafter:
         if use_sparse and self.sparse is not None and self.sparse.active:
             logits = self.sparse.logits(x)               # (B,1,columns)
         else:
-            logits = self._lin(x, self.head)
+            logits = self._head_logits(x)
         return logits, next_state
 
     def draft_window_batch(self, base_tok: torch.Tensor, base_state: torch.Tensor,
@@ -1535,7 +1562,9 @@ class Gemma4AssistantDrafter:
     # ------------------------------------------------------------------ helpers
 
     def footprint(self) -> int:
-        n = self.pre_projection.numel() + self.post_projection.numel() + self.head.numel() + self.final_norm.numel()
+        n = self.pre_projection.numel() + self.post_projection.numel() + self.final_norm.numel()
+        if self.head is not None:
+            n += self.head.numel()
         for L in self.layers:
             n += (L.input_ln.numel() + L.q_proj.numel() + L.q_norm.numel() + L.o_proj.numel()
                   + L.post_attn_ln.numel() + L.pre_ff_ln.numel() + L.gate.numel() + L.up.numel()
