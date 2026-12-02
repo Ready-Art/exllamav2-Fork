@@ -775,10 +775,11 @@ class Gemma4AssistantDrafter:
         # when the caller needs logits for probabilistic acceptance (return_logits=True) we
         # must use the eager path, which returns (ids, logits). Otherwise the sampling caller
         # would unpack a single ids tensor and crash.
-        if ((self._kf_base is not None or self._int8_kv)
+        _ipc = self._ipc_graph_ok()
+        if ((self._kf_base is not None or self._int8_kv or _ipc)
                 and not self._graph_failed and not return_logits
                 and not self._tp_head
-                and getattr(self.target, "_mtp_kv", None) is not None
+                and (getattr(self.target, "_mtp_kv", None) is not None or _ipc)
                 and window == self.num_draft_tokens
                 and os.environ.get("EXL2_MTP_DRAFT_GRAPH", "1") == "1"):
             self._ensure_draft_graph()
@@ -1048,7 +1049,8 @@ class Gemma4AssistantDrafter:
         probe = use_sparse and self.sparse.should_probe()
         graph = None
         if (window == self.num_draft_tokens and B not in self._b_graph_failed
-                and not self._tp_head and self._b_st is not None
+                and not self._tp_head
+                and (self._b_st is not None or self._ipc_graph_ok())
                 and os.environ.get("EXL2_MTP_DRAFT_GRAPH", "1") == "1"):
             graph = self._ensure_draft_graph_batch(B)
             if graph is not None and probe:
@@ -1056,8 +1058,9 @@ class Gemma4AssistantDrafter:
                 # states (the scalar graph path's contract). A tripped gate drops the
                 # graphs and falls through to the eager full-head window.
                 with torch.inference_mode(False):
-                    self._b_ensure_wrappers()
-                    self._b_plan()
+                    if self._b_st is not None:
+                        self._b_ensure_wrappers()
+                        self._b_plan()
                     self._b_ensure_pos(B, pos)
                 tok0 = base_tok.to(self.dev, non_blocking = True).long()
                 st0 = base_state.to(self.dev, non_blocking = True).half()
@@ -1113,6 +1116,15 @@ class Gemma4AssistantDrafter:
         run()'s addresses stay stable (the target's BUG 103 graph contract)."""
         page = 128
         ent = self._b_graphs[B]
+        if ent.get("ipc"):
+            # No-shadow IPC graph: the FULL layer's int8_decode reads per-row lengths +
+            # the logical->physical row map from persistent device buffers; the fp16 SWA
+            # layer's per-rank FI paged wrappers are replanned here (host, outside graph).
+            ent["kvl_full"].copy_(torch.tensor(full_lens, dtype = torch.int32))
+            ent["rowmap"].copy_(torch.tensor(self._b_rows, dtype = torch.int32))
+            self.target.plan_xattn_swa_graph(ent["swa_ipc"], swa_lens, self._b_rows,
+                                             self.sliding_window - 1)
+            return
         if "kvl" in ent:
             ent["kvl"].copy_(torch.tensor(full_lens, dtype = torch.int32))
             ent["rowmap"].copy_(torch.tensor(self._b_rows, dtype = torch.int32))
@@ -1163,21 +1175,34 @@ class Gemma4AssistantDrafter:
         q = _head_rmsnorm(q, layer.q_norm, self.rms_norm_eps)
         sin, cos = self._get_rope()[layer.rope_index]
         ext_c.rope_(q, sin, cos, -1, nq, hd, ent["pos"], True)
-        kf_pages, vf_pages, ks_pages, vs_pages = self._bg_pages
-        if layer.is_full:
-            if self._int8_kv and "kvl" in ent:
-                out = self._cross_attn_int8(q.view(B, nq, hd), B, nq, hd,
-                                            ent["kvl"], self._b_st["kf8"].shape[1],
-                                            ent["rowmap"])
-                a = self._lin(out, layer.o_proj)
+        if ent.get("ipc"):
+            # No-shadow graph-safe: FULL source layer INT8 (int8_decode over peer k8,
+            # per-row lengths + row map from device buffers); SWA source layer fp16
+            # (FI paged decode over peer ring pages). Both capturable, no shadow.
+            if layer.is_full:
+                out = self.target.draft_cross_attn_ipc_graph_b(
+                    q.view(B, nq, hd), self.t_last_full, ent["kvl_full"],
+                    ent["rowmap"], nq, self.num_global_kv_heads, B)
             else:
-                e, pages = ent["full"], (kf_pages, vf_pages)
+                out = self.target.draft_cross_attn_ipc_graph_swa(
+                    q.view(B, nq, hd), ent["swa_ipc"], nq, self.num_kv_heads)
+            a = self._lin(out.view(B, 1, nq * hd), layer.o_proj)
+        else:
+            kf_pages, vf_pages, ks_pages, vs_pages = self._bg_pages
+            if layer.is_full:
+                if self._int8_kv and "kvl" in ent:
+                    out = self._cross_attn_int8(q.view(B, nq, hd), B, nq, hd,
+                                                ent["kvl"], self._b_st["kf8"].shape[1],
+                                                ent["rowmap"])
+                    a = self._lin(out, layer.o_proj)
+                else:
+                    e, pages = ent["full"], (kf_pages, vf_pages)
+                    out = e["wrapper"].run(q.view(B, nq, hd), pages)
+                    a = self._lin(out.view(B, 1, nq * hd), layer.o_proj)
+            else:
+                e, pages = ent["swa"], (ks_pages, vs_pages)
                 out = e["wrapper"].run(q.view(B, nq, hd), pages)
                 a = self._lin(out.view(B, 1, nq * hd), layer.o_proj)
-        else:
-            e, pages = ent["swa"], (ks_pages, vs_pages)
-            out = e["wrapper"].run(q.view(B, nq, hd), pages)
-            a = self._lin(out.view(B, 1, nq * hd), layer.o_proj)
         a = _rmsnorm(a, layer.post_attn_ln, self.rms_norm_eps)
         x = x + a
         y = _rmsnorm(x, layer.pre_ff_ln, self.rms_norm_eps)
@@ -1203,7 +1228,8 @@ class Gemma4AssistantDrafter:
         ent = self._b_graphs.get(B)
         if ent is not None:
             return ent
-        if B in self._b_graph_failed or self._b_st is None:
+        _ipc = self._ipc_graph_ok()
+        if B in self._b_graph_failed or (not _ipc and self._b_st is None):
             return None
         try:
             import flashinfer
@@ -1213,18 +1239,27 @@ class Gemma4AssistantDrafter:
             W = self.num_draft_tokens
             page = 128
             self._ensure_gpu_embed()
-            st = self._b_st
-            kf, vf, ks, vs = st["kf"], st["vf"], st["ks"], st["vs"]
-            i8p = bool(st.get("i8p"))
-            if kf.dim() != 4 or (not i8p and kf.shape[1] % page) or ks.shape[1] % page:
-                raise RuntimeError(f"batch shadows not 4-D/page-aligned: {tuple(kf.shape)}")
-            if self._bg_pages is None:
-                self._bg_pages = (
-                    None if i8p else kf.view(-1, page, kf.shape[2], kf.shape[3]),
-                    None if i8p else vf.view(-1, page, vf.shape[2], vf.shape[3]),
-                    ks.view(-1, page, ks.shape[2], ks.shape[3]),
-                    vs.view(-1, page, vs.shape[2], vs.shape[3]),
-                )
+            if _ipc:
+                # No-shadow: attention is int8_decode over IPC-mapped peer KV; no
+                # gathered shadow, no FI wrappers/pages. Per-row lengths + row map
+                # live in persistent device buffers replanned outside the graph.
+                st = None
+                i8p = True
+                kf = vf = ks = vs = None
+                self._bg_pages = None
+            else:
+                st = self._b_st
+                kf, vf, ks, vs = st["kf"], st["vf"], st["ks"], st["vs"]
+                i8p = bool(st.get("i8p"))
+                if kf.dim() != 4 or (not i8p and kf.shape[1] % page) or ks.shape[1] % page:
+                    raise RuntimeError(f"batch shadows not 4-D/page-aligned: {tuple(kf.shape)}")
+                if self._bg_pages is None:
+                    self._bg_pages = (
+                        None if i8p else kf.view(-1, page, kf.shape[2], kf.shape[3]),
+                        None if i8p else vf.view(-1, page, vf.shape[2], vf.shape[3]),
+                        ks.view(-1, page, ks.shape[2], ks.shape[3]),
+                        vs.view(-1, page, vs.shape[2], vs.shape[3]),
+                    )
             workspace = attn_backend.FlashInferPaged._get_workspace(dev)
 
             def mk_entry(npages):
@@ -1249,14 +1284,20 @@ class Gemma4AssistantDrafter:
             with torch.inference_mode(False):
                 ent = {
                     "graph": None,
-                    "full": None if i8p else mk_entry(kf.shape[1] // page),
-                    "swa": mk_entry(ks.shape[1] // page),
+                    "ipc": _ipc,
+                    "full": None if (i8p or _ipc) else mk_entry(kf.shape[1] // page),
+                    "swa": None if _ipc else mk_entry(ks.shape[1] // page),
                     "state": torch.empty((B, 1, H), dtype = torch.half, device = dev),
                     "id_in": torch.empty((B, 1), dtype = torch.long, device = dev),
                     "ids": torch.empty((B, W), dtype = torch.long, device = dev),
                     "pos": torch.zeros((B,), dtype = torch.int32, device = dev),
                 }
-                if self._int8_kv and "kf8" in st:
+                if _ipc:
+                    ent["kvl_full"] = torch.zeros(B, dtype = torch.int32, device = dev)
+                    ent["rowmap"] = torch.zeros(B, dtype = torch.int32, device = dev)
+                    ent["swa_ipc"] = self.target.build_xattn_swa_graph(
+                        self.t_last_swa, self.num_q_heads, self.num_kv_heads, dev, workspace, B)
+                elif self._int8_kv and "kf8" in st:
                     ent["kvl"] = torch.zeros(B, dtype = torch.int32, device = dev)
                     ent["rowmap"] = torch.zeros(B, dtype = torch.int32, device = dev)
                 # Valid (non-degenerate) capture inputs: token 0's embed row, zero
@@ -1355,6 +1396,14 @@ class Gemma4AssistantDrafter:
         the captured run()'s addresses stable (the target's BUG 103 graph contract).
         """
         page = 128
+        if getattr(self, "_g_ipc", False):
+            # No-shadow IPC graph: the FULL layer's int8_decode reads its kv length from
+            # a persistent device buffer; the fp16 SWA layer's per-rank FI paged wrappers
+            # are replanned here (host, outside the graph) at the round's ring length.
+            self._g_kvl_full.fill_(full_len)
+            self.target.plan_xattn_swa_graph(self._g_swa_ipc, [swa_len], [0],
+                                             self.sliding_window - 1)
+            return
         if self._g_kvl is not None:
             self._g_kvl.fill_(full_len)
         for ent, l, nkv, hd, window in (
@@ -1396,7 +1445,19 @@ class Gemma4AssistantDrafter:
         q = _head_rmsnorm(q, layer.q_norm, self.rms_norm_eps)
         sin, cos = self._get_rope()[layer.rope_index]
         ext_c.rope_(q, sin, cos, -1, nq, hd, self._g_pos, True)
-        if layer.is_full:
+        if getattr(self, "_g_ipc", False):
+            # No-shadow graph-safe: FULL source layer is INT8 (int8_decode over peer k8,
+            # kv length from a persistent device buffer); SWA source layer is fp16 (FI
+            # paged decode over peer ring pages). Both capturable, no host work, no shadow.
+            if layer.is_full:
+                out = self.target.draft_cross_attn_ipc_graph(
+                    q.view(1, nq, hd), self.t_last_full, self._g_kvl_full,
+                    nq, self.num_global_kv_heads)
+            else:
+                out = self.target.draft_cross_attn_ipc_graph_swa(
+                    q.view(1, nq, hd), self._g_swa_ipc, nq, self.num_kv_heads)
+            a = self._lin(out.view(1, 1, nq * hd), layer.o_proj)
+        elif layer.is_full:
             if self._int8_kv and self._g_kvl is not None:
                 st = self.target._mtp_kv
                 out = self._cross_attn_int8(q.view(1, nq, hd), 1, nq, hd,
@@ -1422,6 +1483,15 @@ class Gemma4AssistantDrafter:
         x = x + y
         return x * layer.layer_scalar
 
+    def _ipc_graph_ok(self):
+        """No-shadow IPC draft graph is available: the target keeps no gathered MTP
+        shadow, its KV is INT8-primary (each rank's k8/v8 IPC-mapped on the master),
+        and the process group exposes the graph-safe in-place cross-attention. fp16
+        no-shadow stays eager (FI single_decode over dynamic slices is not capturable)."""
+        return (getattr(self.target, "_mtp_kv", None) is None
+                and getattr(getattr(self.target, "cache", None), "int8_primary", False)
+                and hasattr(self.target, "draft_cross_attn_ipc_graph"))
+
     def _ensure_draft_graph(self):
         """Capture the WHOLE draft window (W steps x 4 blocks + head + argmax) into one
         CUDA graph, lazily after the first gather. All chaining is device-side: embed
@@ -1436,7 +1506,8 @@ class Gemma4AssistantDrafter:
         """
         if self._draft_graph is not None or self._graph_failed:
             return
-        if self._kf_base is None and not self._int8_kv:
+        _ipc = self._ipc_graph_ok()
+        if not _ipc and self._kf_base is None and not self._int8_kv:
             return
         try:
             import flashinfer
@@ -1446,14 +1517,18 @@ class Gemma4AssistantDrafter:
             W = self.num_draft_tokens
             page = 128
             self._ensure_gpu_embed()
-            kf, vf = self._kf_base, self._vf_base
-            ks, vs = self._ks_base, self._vs_base
-            if (kf is not None and kf.shape[0] % page) or ks.shape[0] % page:
+            self._g_ipc = _ipc
+            if _ipc:
+                kf = vf = ks = vs = None
+            else:
+                kf, vf = self._kf_base, self._vf_base
+                ks, vs = self._ks_base, self._vs_base
+            if not _ipc and ((kf is not None and kf.shape[0] % page) or ks.shape[0] % page):
                 raise RuntimeError(f"shadow depth not page-aligned")
             self._g_kf_pages = kf.view(-1, page, kf.shape[1], kf.shape[2]) if kf is not None else None
             self._g_vf_pages = vf.view(-1, page, vf.shape[1], vf.shape[2]) if vf is not None else None
-            self._g_ks_pages = ks.view(-1, page, ks.shape[1], ks.shape[2])
-            self._g_vs_pages = vs.view(-1, page, vs.shape[1], vs.shape[2])
+            self._g_ks_pages = ks.view(-1, page, ks.shape[1], ks.shape[2]) if ks is not None else None
+            self._g_vs_pages = vs.view(-1, page, vs.shape[1], vs.shape[2]) if vs is not None else None
 
             workspace = attn_backend.FlashInferPaged._get_workspace(dev)
 
@@ -1475,13 +1550,17 @@ class Gemma4AssistantDrafter:
                 }
 
             with torch.inference_mode(False):
-                self._g_full = mk_entry(kf.shape[0] // page) if kf is not None else None
-                self._g_swa = mk_entry(ks.shape[0] // page)
+                self._g_full = mk_entry(kf.shape[0] // page) if (not _ipc and kf is not None) else None
+                self._g_swa = mk_entry(ks.shape[0] // page) if not _ipc else None
                 self._g_state = torch.empty((1, 1, H), dtype = torch.half, device = dev)
                 self._g_id_in = torch.empty((1, 1), dtype = torch.long, device = dev)
                 self._g_ids = torch.empty((1, W), dtype = torch.long, device = dev)
                 self._g_pos = torch.zeros((1,), dtype = torch.int32, device = dev)
-                if self._int8_kv and "kf8" in getattr(self.target, "_mtp_kv", {}):
+                if _ipc:
+                    self._g_kvl_full = torch.zeros(1, dtype = torch.int32, device = dev)
+                    self._g_swa_ipc = self.target.build_xattn_swa_graph(
+                        self.t_last_swa, self.num_q_heads, self.num_kv_heads, dev, workspace, 1)
+                elif self._int8_kv and "kf8" in getattr(self.target, "_mtp_kv", {}):
                     self._g_kvl = torch.zeros(1, dtype = torch.int32, device = dev)
                 # Valid (non-degenerate) capture inputs: token 0's embed row, zero state
                 # (RMSNorm eps guards), lengths >= 1 avoid an all-masked softmax.

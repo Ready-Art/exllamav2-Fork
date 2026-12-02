@@ -63,14 +63,28 @@ int64_t p2p_ipc_open(const std::string& handle)
 // Wrap an IPC-opened peer pointer as a CUDA tensor WITHOUT copying (no-op deleter:
 // the memory is owned by the peer process). Lets the master attend peer KV in place
 // via P2P (graph-safe int8_decode / FI read the data_ptr). exemplar supplies dtype+device.
+//
+// torch::from_blob is unusable here: it queries cudaPointerGetAttributes and rejects
+// the wrap because an IPC-opened pointer reports its ORIGIN device (the peer's GPU),
+// not the accessing device. The memory IS validly mapped for access from the master
+// device (cudaIpcOpenMemHandle + peer access), so we build the Storage with an explicit
+// DataPtr that trusts the exemplar (master) device and labels the tensor accordingly.
 torch::Tensor p2p_wrap_ptr(int64_t ptr, std::vector<int64_t> shape, torch::Tensor exemplar)
 {
 #ifdef _WIN32
     TORCH_CHECK(false, "p2p_wrap_ptr: CUDA IPC P2P is Linux-only");
     return {};
 #else
-    auto opts = torch::TensorOptions().device(exemplar.device()).dtype(exemplar.scalar_type());
-    return torch::from_blob((void*)ptr, shape, [](void*){}, opts);
+    auto dev = exemplar.device();
+    auto dt = exemplar.scalar_type();
+    int64_t nbytes = c10::elementSize(dt);
+    for (auto s : shape) nbytes *= s;
+    auto storage = c10::Storage(c10::Storage::use_byte_size_t(), nbytes,
+                                at::DataPtr((void*)ptr, (void*)ptr, [](void*){}, dev),
+                                /*allocator=*/nullptr, /*resizable=*/false);
+    auto t = at::empty({0}, torch::TensorOptions().device(dev).dtype(dt));
+    t.set_(storage, /*storage_offset=*/0, shape, /*strides=*/{});
+    return t;
 #endif
 }
 

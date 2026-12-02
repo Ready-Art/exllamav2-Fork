@@ -2035,12 +2035,19 @@ class TPProcessGroup:
 
         def wrap(ent, exemplar):
             sh = ent["shape"]
+            dev = exemplar.device
+            # Per-key dtype: k8/v8 are int8, k/v and the per-(token,head) scales ks/vs
+            # are fp16. A single exemplar mislabels them (INT8-primary has no fp16
+            # key_states, so the k8 exemplar would tag the fp16 scales int8).
+            half_ex = torch.empty(0, dtype=torch.half, device=dev)
+            i8_ex = torch.empty(0, dtype=torch.int8, device=dev)
             d = {}
             for key in ("k", "v", "k8", "v8", "ks", "vs"):
                 if key in ent:
                     ptr = ext_c.p2p_ipc_open(bytes.fromhex(ent[key]))
+                    ex = i8_ex if key in ("k8", "v8") else half_ex
                     d[key] = ext_c.p2p_wrap_ptr(ptr, sh if key in ("k", "v", "k8", "v8")
-                                              else (sh[0], sh[1], sh[2]), exemplar)
+                                              else (sh[0], sh[1], sh[2]), ex)
             return d
 
         self._xattn_peer_kv = {}
@@ -2054,8 +2061,11 @@ class TPProcessGroup:
             if li8 is not None:
                 local["k8"], local["v8"], local["ks"], local["vs"] = li8
             ranks = [local]
-            for dev, w in sorted(self.workers.items()):
-                ranks.append(wrap(peer[dev][li], exemplar))
+            # Open the peer IPC handles with the MASTER device current so the mapping
+            # is valid for master-side P2P access (cudaIpcMemLazyEnablePeerAccess).
+            with torch.cuda.device(exemplar.device):
+                for dev, w in sorted(self.workers.items()):
+                    ranks.append(wrap(peer[dev][li], exemplar))
             self._xattn_peer_kv[li] = ranks
 
     def draft_cross_attn_ipc(self, q, layer_idx, kv_lens, window_left, nq_global, total_kvh, row_map=None):
@@ -2067,27 +2077,36 @@ class TPProcessGroup:
         world = len(ranks)
         dev = q.device
         B, _, hd = q.shape
-        kvh_local = ranks[0]["k8"].shape[2] if "k8" in ranks[0] else ranks[0]["k"].shape[2]
         g = nq_global // total_kvh
-        nq_loc = g * kvh_local
-        outs = []
         depth = ranks[0]["k8"].shape[1] if "k8" in ranks[0] else ranks[0]["k"].shape[1]
         splits = max(8, min(256, depth // 512))
+        outs = []
+        # TP shards kv heads with largest-remainder integer_split, so ranks hold DIFFERENT
+        # widths (Gemma-4 SWA kv 16 -> 6/5/5 on 3 GPUs). Use each rank's OWN width and a
+        # cumulative q-head offset (shards are contiguous in device order) -- a uniform
+        # ranks[0] width mis-partitions the query and breaks GQA divisibility on the ranks
+        # whose shard differs (num_qo_heads % num_kv_heads != 0).
+        q_off = 0
         for r in range(world):
-            q_loc = q[:, r * nq_loc:(r + 1) * nq_loc, :].contiguous()
             kv = ranks[r]
+            kvh_r = kv["k8"].shape[2] if "k8" in kv else kv["k"].shape[2]
+            if kvh_r == 0:
+                continue
+            nq_r = g * kvh_r
+            q_loc = q[:, q_off:q_off + nq_r, :].contiguous()
+            q_off += nq_r
             ro = []
             for b in range(B):
                 rr = int(row_map[b]) if row_map is not None else b
                 kl = max(1, int(kv_lens[b]))
                 if "k8" in kv:
-                    o = torch.empty(1, nq_loc, hd, device=dev, dtype=torch.half)
+                    o = torch.empty(1, nq_r, hd, device=dev, dtype=torch.half)
                     kvl = torch.tensor([kl], dtype=torch.int32, device=dev)
-                    po = torch.empty(1, splits, nq_loc, hd, device=dev, dtype=torch.float32)
-                    pl = torch.empty(1, splits, nq_loc, 2, device=dev, dtype=torch.float32)
+                    po = torch.empty(1, splits, nq_r, hd, device=dev, dtype=torch.float32)
+                    pl = torch.empty(1, splits, nq_r, 2, device=dev, dtype=torch.float32)
                     ext_c.int8_decode(q_loc[b:b + 1], kv["k8"][rr:rr + 1], kv["v8"][rr:rr + 1],
                                       kv["ks"][rr:rr + 1], kv["vs"][rr:rr + 1], o, po, pl, kvl,
-                                      1, nq_loc, kvh_local, splits, 1.0, hd, none_tensor)
+                                      1, nq_r, kvh_r, splits, 1.0, hd, none_tensor)
                     ro.append(o[0])
                 else:
                     import flashinfer
@@ -2097,6 +2116,148 @@ class TPProcessGroup:
                         window_left=window_left, sm_scale=1.0)
                     ro.append(o)
             outs.append(torch.stack(ro))
+        return torch.cat(outs, dim=1)
+
+    def draft_cross_attn_ipc_graph(self, q, layer_idx, kvl_dev, nq_global, total_kvh, row0=0):
+        """Graph-safe IPC cross-attn: int8_decode over peer INT8 KV with the kv length read
+        from a PERSISTENT device buffer (kvl_dev) -- no host tensor creation, capturable.
+        Scalar graph (B=1), physical row row0. Head-partitioned by kv-head shard."""
+        from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
+        ranks = self._xattn_peer_kv[layer_idx]
+        dev = q.device
+        _, _, hd = q.shape
+        g = nq_global // total_kvh
+        depth = ranks[0]["k8"].shape[1]
+        splits = max(8, min(256, depth // 512))
+        outs = []
+        q_off = 0   # per-rank kv-head widths differ (integer_split); cumulative q offset
+        for r in range(len(ranks)):
+            kv = ranks[r]
+            kvh_r = kv["k8"].shape[2]
+            if kvh_r == 0:
+                continue
+            nq_r = g * kvh_r
+            q_loc = q[:, q_off:q_off + nq_r, :].contiguous()
+            q_off += nq_r
+            o = torch.empty(1, nq_r, hd, device=dev, dtype=torch.half)
+            po = torch.empty(1, splits, nq_r, hd, device=dev, dtype=torch.float32)
+            pl = torch.empty(1, splits, nq_r, 2, device=dev, dtype=torch.float32)
+            ext_c.int8_decode(q_loc, kv["k8"][row0:row0 + 1], kv["v8"][row0:row0 + 1],
+                              kv["ks"][row0:row0 + 1], kv["vs"][row0:row0 + 1], o, po, pl,
+                              kvl_dev, 1, nq_r, kvh_r, splits, 1.0, hd, none_tensor)
+            outs.append(o)
+        return torch.cat(outs, dim=1)
+
+    def draft_cross_attn_ipc_graph_b(self, q, layer_idx, kvl_dev, rowmap_dev,
+                                     nq_global, total_kvh, B):
+        """Graph-safe batched IPC cross-attn: int8_decode over peer INT8 KV with per-row
+        kv lengths (kvl_dev, (B,)) and logical->physical row map (rowmap_dev, (B,)) read
+        from PERSISTENT device buffers -- capturable, no host work, no gathered shadow.
+        q (B, nq_global, hd) RoPE'd; head-partitioned by the rank's kv-head shard."""
+        from exllamav2.ext import exllamav2_ext as ext_c
+        ranks = self._xattn_peer_kv[layer_idx]
+        dev = q.device
+        _, _, hd = q.shape
+        g = nq_global // total_kvh
+        depth = ranks[0]["k8"].shape[1]
+        splits = max(8, min(256, depth // 512))
+        outs = []
+        q_off = 0   # per-rank kv-head widths differ (integer_split); cumulative q offset
+        for r in range(len(ranks)):
+            kv = ranks[r]
+            kvh_r = kv["k8"].shape[2]
+            if kvh_r == 0:
+                continue
+            nq_r = g * kvh_r
+            q_loc = q[:, q_off:q_off + nq_r, :].contiguous()
+            q_off += nq_r
+            o = torch.empty(B, nq_r, hd, device=dev, dtype=torch.half)
+            po = torch.empty(B, splits, nq_r, hd, device=dev, dtype=torch.float32)
+            pl = torch.empty(B, splits, nq_r, 2, device=dev, dtype=torch.float32)
+            ext_c.int8_decode(q_loc, kv["k8"], kv["v8"], kv["ks"], kv["vs"],
+                              o, po, pl, kvl_dev, B, nq_r, kvh_r, splits,
+                              1.0, hd, rowmap_dev)
+            outs.append(o)
+        return torch.cat(outs, dim=1)
+
+    # ---- fp16 SWA source layer: graph-safe FI paged decode over IPC-mapped peer KV ----
+    # The target's SWA layers are never INT8 (cache skips them), so the drafter's SWA
+    # cross-attention reads fp16 peer rings. single_decode over dynamic slices is not
+    # capturable; a graph-mode paged wrapper with fixed metadata buffers (BUG 103
+    # contract) replanned per round OUTSIDE the graph is. Head-partitioned per rank.
+
+    def build_xattn_swa_graph(self, layer_idx, nq_global, total_kvh, dev, workspace, B, page=128):
+        import flashinfer
+        ranks = self._xattn_peer_kv[layer_idx]
+        g = nq_global // total_kvh
+        ents = []
+        for r in range(len(ranks)):
+            kv = ranks[r]
+            k, v = kv["k"], kv["v"]                 # (rows, ring, kvh_local, hd) fp16
+            rows, ring, kvh_local, hd = k.shape
+            if kvh_local == 0:
+                continue                            # rank holds no heads of this geometry
+            if ring % page:
+                raise RuntimeError(f"SWA ring depth {ring} not page-aligned")
+            nq_loc = g * kvh_local
+            npages_row = ring // page
+            indptr = torch.zeros(B + 1, dtype=torch.int32, device=dev)
+            indices = torch.empty(B * npages_row, dtype=torch.int32, device=dev)
+            lpl = torch.zeros(B, dtype=torch.int32, device=dev)
+            wrap = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+                workspace, "NHD", use_cuda_graph=True, backend="fa2",
+                paged_kv_indptr_buffer=indptr,
+                paged_kv_indices_buffer=indices,
+                paged_kv_last_page_len_buffer=lpl)
+            ents.append({
+                "wrapper": wrap, "indptr": indptr, "indices": indices, "lpl": lpl,
+                "page_ids": torch.arange(rows * npages_row, dtype=torch.int32, device=dev),
+                "kpages": k.view(-1, page, kvh_local, hd),
+                "vpages": v.view(-1, page, kvh_local, hd),
+                "nq_loc": nq_loc, "kvh_local": kvh_local, "hd": hd,
+                "npages_row": npages_row,
+            })
+        return ents
+
+    def plan_xattn_swa_graph(self, ents, swa_lens, rows, window_left, page=128):
+        """Host-side per-round plan (OUTSIDE the graph). swa_lens/rows are per logical
+        batch row; rows maps logical -> physical cache row (page base = row*npages_row)."""
+        for e in ents:
+            npr = e["npages_row"]
+            indptr = [0]
+            indices = []
+            lpl = []
+            for b, l in enumerate(swa_lens):
+                l = max(1, int(l))
+                pv = (l + page - 1) // page
+                base = int(rows[b]) * npr
+                indices.extend(range(base, base + pv))
+                indptr.append(indptr[-1] + pv)
+                lpl.append(l - (pv - 1) * page)
+            e["indptr"].copy_(torch.tensor(indptr, dtype=torch.int32))
+            e["indices"][:len(indices)].copy_(torch.tensor(indices, dtype=torch.int32))
+            e["lpl"].copy_(torch.tensor(lpl, dtype=torch.int32))
+            e["wrapper"].plan(
+                indptr=e["indptr"], indices=e["indices"][:len(indices)], last_page_len=e["lpl"],
+                num_qo_heads=e["nq_loc"], num_kv_heads=e["kvh_local"], head_dim=e["hd"],
+                page_size=page, pos_encoding_mode="NONE", window_left=window_left,
+                logits_soft_cap=None, sm_scale=1.0,
+                q_data_type=torch.half, kv_data_type=torch.half)
+
+    def draft_cross_attn_ipc_graph_swa(self, q, ents, nq_global, total_kvh):
+        """Capturable SWA cross-attn: per-rank FI paged-decode run over the peer fp16
+        ring pages, head-partitioned; partials concatenated. q (B, nq_global, hd)."""
+        B = q.shape[0]
+        outs = []
+        q_off = 0   # per-rank kv-head widths differ (integer_split); cumulative q offset
+        for r, e in enumerate(ents):
+            nq_loc = e["nq_loc"]
+            if nq_loc == 0:
+                continue
+            q_loc = q[:, q_off:q_off + nq_loc, :].contiguous()
+            q_off += nq_loc
+            out = e["wrapper"].run(q_loc.view(B, nq_loc, e["hd"]), (e["kpages"], e["vpages"]))
+            outs.append(out.view(B, nq_loc, e["hd"]))
         return torch.cat(outs, dim=1)
 
     def draft_cross_attn(self, q, layer_idx, kv_lens, window_left, nq_global, total_kvh, row_map=None):
