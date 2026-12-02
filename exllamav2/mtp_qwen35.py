@@ -94,10 +94,14 @@ class Qwen35MTPDrafter:
         self.rope_dim = int(self.hd * self.cfg.partial_rotary_factor)
         self.max_seq_len = max_seq_len or self.cfg.max_seq_len
 
+        self._vram_trace = os.environ.get("EXL2_VRAM_TRACE", "1") != "0"
+        self._vram_stage("init start (target loaded, drafter empty)")
+
         self.weights = {}
         self._load_weights()
         for k in _NORM_KEYS:
             self.weights[k] = (self.weights[k].float() + 1.0).half()
+        self._vram_stage("layer weights fp16")
 
         # The MTP driver pipes the target's PRE-final-norm hidden state
         # (extract_state_indices taps the norm module's input). HF's MTP fusion
@@ -129,6 +133,7 @@ class Qwen35MTPDrafter:
             if fn is not None:
                 st = STFile.open(fn, keymap=self.cfg.arch.keymap)
                 self._full_head = st.get_tensor(key, device=self.device).half()
+        self._vram_stage("full embed/head copies")
 
         # INT8 opt-ins (default OFF, fp16 path unchanged), same env flags as the
         # assistant drafter:
@@ -166,8 +171,11 @@ class Qwen35MTPDrafter:
                 print("[mtp-builtin] sparse_draft_head needs an fp16 lm_head in the "
                       "checkpoint; staying full head", flush=True)
 
+        self._vram_stage("sparse head")
+
         if self._int8_w:
             self._quantize_weights()
+        self._vram_stage("int8 weight copies")
 
         # Own K/V cache for the single MTP attention layer. Allocated OUTSIDE
         # InferenceMode (mtp_drafter convention): __init__ runs under the loader's
@@ -196,6 +204,7 @@ class Qwen35MTPDrafter:
                 self._i8_splits = splits
                 self._i8_po = torch.empty((max_batch, splits, self.nq, self.hd), dtype=torch.float32, device=self.device)
                 self._i8_pl = torch.empty((max_batch, splits, self.nq, 2), dtype=torch.float32, device=self.device)
+        self._vram_stage("own KV (fp16 write path + int8 copy)")
 
         # FlashInfer wrappers over the own-KV pages: batch-decode for the T=1
         # draft steps, paged-prefill (causal, lower-right) for prefill/commit.
@@ -216,6 +225,14 @@ class Qwen35MTPDrafter:
 
         # RoPE tables: same geometry as the target's full-attention layers.
         self._build_rope()
+        self._vram_stage("init done (rope built)")
+
+    def _vram_stage(self, label):
+        if getattr(self, "_vram_trace", False):
+            a = torch.cuda.memory_allocated(self.device) / 1024 ** 2
+            r = torch.cuda.memory_reserved(self.device) / 1024 ** 2
+            print(f"[mtp-builtin][vram] {label}: alloc {a:.0f} MiB "
+                  f"reserved {r:.0f} MiB", flush=True)
 
     # ------------------------------------------------------------------ load
 

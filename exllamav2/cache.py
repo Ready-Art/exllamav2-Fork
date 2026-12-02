@@ -938,8 +938,28 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
         self.gdn_stage_start = -1
         self.gdn_stage_len = 0
         self.gdn_stage = {}
+        # INT8-primary KV for the full-attention layers (opt-in EXL2_KV_INT8).
+        # Set BEFORE super().__init__: create_state_tensors reads int8_primary to
+        # decide fp16 vs INT8 storage. The hybrid full-attn layers carry qk_norm,
+        # so attn.py dispatches them through forward_tp_old (the INT8-capable
+        # per-layer path), NOT the fused fp16 kernel -- no tp_per_layer_geometry
+        # requirement. GDN layers have no KV (kv_heads 0) and are skipped.
+        self.page_size = 128
+        self.int8_primary = os.environ.get("EXL2_KV_INT8", "0") != "0"
+        if self.int8_primary and getattr(model.config, "attn_logit_softcapping", None):
+            print("[kv-i8] EXL2_KV_INT8 ignored: model uses attn_logit_softcapping", flush=True)
+            self.int8_primary = False
+        self.int8_shadow = self.int8_primary
+        self.kv_i8: dict = {}
         super().__init__(model, batch_size, max_seq_len, copy_from, lazy,
                          num_key_value_heads, fixed_device)
+        # No sliding layers in the hybrid backbone; the INT8 staging loops gate on
+        # is_swa_layer / kv_i8 membership, so GDN layers (absent from kv_i8) skip.
+        self.is_swa_layer = [False] * self.num_hidden_layers
+        self._i8_stage_fill = [0] * self.batch_size
+        self._i8_stage_rows: set = set()
+        self._i8_stage_k: dict = {}
+        self._i8_stage_v: dict = {}
 
     def _gdn_local_dims(self):
         cfg = self.model.config
@@ -1010,9 +1030,29 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
                 self.key_scales.append(None)
                 self.value_scales.append(None)
                 continue
-            if copy_from is None:
+            dev = self.fixed_device if self.fixed_device is not None else self.model.cache_map.get(i, None)
+            kvh = self.layer_num_kv_heads[i]
+            hd = self.layer_head_dims[i]
+            _i8 = self.int8_primary and kvh > 0 and hd in (256, 512)
+            if _i8:
+                # INT8 primary: the INT8 tensors ARE the full-depth storage; fp16
+                # key_states stays None until transient prefill staging.
+                self.key_states.append(None)
+                self.value_states.append(None)
+                self.key_scales.append(None)
+                self.value_scales.append(None)
+                depth = self.layer_shapes_wk[i][1]
+                if copy_from is None:
+                    self.kv_i8[i] = (
+                        torch.zeros((self.batch_size, depth, kvh, hd), dtype=torch.int8, device=dev),
+                        torch.zeros((self.batch_size, depth, kvh, hd), dtype=torch.int8, device=dev),
+                        torch.zeros((self.batch_size, depth, kvh), dtype=torch.half, device=dev),
+                        torch.zeros((self.batch_size, depth, kvh), dtype=torch.half, device=dev),
+                    )
+                else:
+                    self.kv_i8[i] = tuple(t.clone() for t in copy_from.kv_i8[i])
+            elif copy_from is None:
                 p = self.layer_shapes_basic[i]
-                dev = self.fixed_device if self.fixed_device is not None else self.model.cache_map.get(i, None)
                 self.key_states.append(torch.zeros(p, dtype=self.dtype, device=dev))
                 self.value_states.append(torch.zeros(p, dtype=self.dtype, device=dev))
                 self.key_scales.append(None)
@@ -1050,10 +1090,152 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
                     self.gdn_conv_backup[i] = torch.zeros((self.batch_size, conv_dim, K - 1), dtype=torch.half, device=dev)
                     self.gdn_ssm_backup[i] = torch.zeros((self.batch_size, nv, dk, dv), dtype=torch.float32, device=dev)
             else:
-                if self.key_states[i] is None:
+                kvh = self.layer_num_kv_heads[i]
+                hd = self.layer_head_dims[i]
+                if self.int8_primary and kvh > 0 and hd in (256, 512):
+                    if i not in self.kv_i8:
+                        depth = self.layer_shapes_wk[i][1]
+                        self.kv_i8[i] = (
+                            torch.zeros((self.batch_size, depth, kvh, hd), dtype=torch.int8, device=dev),
+                            torch.zeros((self.batch_size, depth, kvh, hd), dtype=torch.int8, device=dev),
+                            torch.zeros((self.batch_size, depth, kvh), dtype=torch.half, device=dev),
+                            torch.zeros((self.batch_size, depth, kvh), dtype=torch.half, device=dev),
+                        )
+                elif self.key_states[i] is None:
                     p = self.layer_shapes_basic[i]
                     self.key_states[i] = torch.zeros(p, dtype=self.dtype, device=dev)
                     self.value_states[i] = torch.zeros(p, dtype=self.dtype, device=dev)
+
+    # ---------------------------------------------------------------- INT8 primary
+    # Same interface as ExLlamaV2Cache_SWA's INT8-primary path (the MP rank/row
+    # views, tp_mp staging hooks and attn.py forward_tp_old read/write through
+    # these methods generically). GDN layers are absent from kv_i8 and skip.
+
+    def get_kv_i8(self, layer_idx: int):
+        return [self.kv_i8.get(layer_idx)]
+
+    def note_i8_fill(self, row: int, end: int):
+        if self.int8_primary and end > self._i8_stage_fill[row]:
+            self._i8_stage_fill[row] = end
+
+    def i8_staging_active(self, row: int | None = None) -> bool:
+        if not self.int8_primary:
+            return False
+        if row is not None:
+            return row in self._i8_stage_rows
+        return bool(self._i8_stage_rows)
+
+    def begin_prefill_staging(self, needed: int, row: int | None = None):
+        if not self.int8_primary:
+            return
+        from exllamav2.ext import exllamav2_ext as ext_c
+        page = self.page_size
+        grid = max(page, 4096)
+        depth = ((max(needed, page) + grid - 1) // grid) * grid
+        depth = min(depth, self.max_seq_len)
+        if row is not None:
+            self._begin_prefill_staging_row(row, depth)
+            return
+        rows = set([0])
+        _devs = set()
+        _grew = False
+        with torch.inference_mode():
+            for i in range(self.num_hidden_layers):
+                if self.is_swa_layer[i] or i not in self.kv_i8:
+                    continue
+                _devs.add(self.kv_i8[i][0].device.index)
+                cur = self.key_states[i]
+                if cur is None or cur.shape[1] < depth:
+                    _grew = True
+                    device = self.model.cache_map.get(i, self.fixed_device)
+                    shape = (self.batch_size, depth) + tuple(self.layer_shapes_wk[i][2:])
+                    self.key_states[i] = torch.zeros(shape, dtype=self.dtype, device=device).contiguous()
+                    self.value_states[i] = torch.zeros(shape, dtype=self.dtype, device=device).contiguous()
+                    self._i8_stage_fill = [0] * self.batch_size
+                    rows |= self._i8_stage_rows
+                ki, vi, ks, vs = self.kv_i8[i]
+                kvh, hd = ki.shape[2], ki.shape[3]
+                for r in rows:
+                    seq = self.seq_lens[r] if (row is not None and hasattr(self, "seq_lens")) \
+                        else self.current_seq_len
+                    seq = min(seq, depth)
+                    fill = self._i8_stage_fill[r]
+                    if seq > fill:
+                        ext_c.kv_dequant(ki[r], vi[r], ks[r], vs[r],
+                                         self.key_states[i][r, fill:seq],
+                                         self.value_states[i][r, fill:seq],
+                                         fill, seq - fill, kvh, hd)
+                    self._i8_stage_fill[r] = max(fill, seq)
+                    self._i8_stage_rows.add(r)
+        for _d in _devs:
+            torch.cuda.synchronize(_d)
+        if _grew:
+            for _d in _devs:
+                with torch.cuda.device(_d):
+                    torch.cuda.empty_cache()
+
+    def _begin_prefill_staging_row(self, row: int, depth: int):
+        from exllamav2.ext import exllamav2_ext as ext_c
+        sk = self._i8_stage_k.setdefault(row, {})
+        sv = self._i8_stage_v.setdefault(row, {})
+        _devs = set()
+        _grew = False
+        with torch.inference_mode():
+            for i in range(self.num_hidden_layers):
+                if self.is_swa_layer[i] or i not in self.kv_i8:
+                    continue
+                _devs.add(self.kv_i8[i][0].device.index)
+                cur = sk.get(i)
+                if cur is None or cur.shape[1] < depth:
+                    _grew = True
+                    device = self.model.cache_map.get(i, self.fixed_device)
+                    shape = (1, depth) + tuple(self.layer_shapes_wk[i][2:])
+                    sk[i] = torch.zeros(shape, dtype=self.dtype, device=device).contiguous()
+                    sv[i] = torch.zeros(shape, dtype=self.dtype, device=device).contiguous()
+                    self._i8_stage_fill[row] = 0
+                ki, vi, ks, vs = self.kv_i8[i]
+                kvh, hd = ki.shape[2], ki.shape[3]
+                seq = min(self.seq_lens[row], depth)
+                fill = self._i8_stage_fill[row]
+                if seq > fill:
+                    ext_c.kv_dequant(ki[row], vi[row], ks[row], vs[row],
+                                     sk[i][0, fill:seq], sv[i][0, fill:seq],
+                                     fill, seq - fill, kvh, hd)
+                self._i8_stage_fill[row] = max(fill, seq)
+                self._i8_stage_rows.add(row)
+        for _d in _devs:
+            torch.cuda.synchronize(_d)
+        if _grew:
+            for _d in _devs:
+                with torch.cuda.device(_d):
+                    torch.cuda.empty_cache()
+
+    def end_prefill_staging(self, row: int | None = None):
+        if not self.int8_primary:
+            return
+        if row is not None:
+            self._i8_stage_rows.discard(row)
+            self._i8_stage_k.pop(row, None)
+            self._i8_stage_v.pop(row, None)
+            self._i8_stage_fill[row] = 0
+            for _d in {t[0].device.index for t in self.kv_i8.values()}:
+                with torch.cuda.device(_d):
+                    torch.cuda.empty_cache()
+            return
+        self._i8_stage_rows.clear()
+        self._i8_stage_k.clear()
+        self._i8_stage_v.clear()
+        _devs = {t[0].device.index for t in self.kv_i8.values()}
+        with torch.inference_mode():
+            for i in range(self.num_hidden_layers):
+                if self.is_swa_layer[i] or i not in self.kv_i8:
+                    continue
+                self.key_states[i] = None
+                self.value_states[i] = None
+        self._i8_stage_fill = [0] * self.batch_size
+        for _d in _devs:
+            with torch.cuda.device(_d):
+                torch.cuda.empty_cache()
 
     def _gdn_tensors(self):
         out = []
@@ -1069,6 +1251,9 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
                 fp += k.numel() * k.element_size()
             if v is not None:
                 fp += v.numel() * v.element_size()
+        for pair in self.kv_i8.values():
+            for t in pair:
+                fp += t.numel() * t.element_size()
         for t in self._gdn_tensors():
             fp += t.numel() * t.element_size()
         return fp
@@ -1080,6 +1265,8 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
             if v is not None: out.append(v)
             if ks is not None: out.append(ks)
             if vs is not None: out.append(vs)
+        for pair in self.kv_i8.values():
+            out += list(pair)
         out += self._gdn_tensors()
         return out
 
@@ -1113,6 +1300,14 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
             target_view = tv[to_row:to_row + to_rows, to_column:to_column + to_columns]
             target_view.copy_(source_view)
         if isinstance(target, ExLlamaV2Cache_Hybrid):
+            # INT8-primary full layers keep no fp16 buffer (skipped above); copy
+            # the INT8 storage + scales full-width (hybrid clones are full-width).
+            for i, pair in self.kv_i8.items():
+                tp = target.kv_i8.get(i)
+                if tp is None:
+                    continue
+                for src, dst in zip(pair, tp):
+                    dst.copy_(src)
             for i in range(self.num_hidden_layers):
                 if self.gdn_conv_states[i] is None:
                     continue
@@ -1124,6 +1319,7 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
 
     def reset(self):
         super().reset()
+        self.end_prefill_staging()
         self.gdn_backup_pos = {}
         self.gdn_staging = False
         self.gdn_stage_start = -1
@@ -1142,6 +1338,10 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
             dev = self.model.cache_map.get(i, None)
             self.key_states[i] = self.key_states[i].to(dev)
             self.value_states[i] = self.value_states[i].to(dev)
+        for i, pair in list(self.kv_i8.items()):
+            dev = self.model.cache_map.get(i, self.fixed_device)
+            if str(pair[0].device) != str(dev):
+                self.kv_i8[i] = tuple(t.to(dev) for t in pair)
         for lst in (self.gdn_conv_states, self.gdn_ssm_states,
                     self.gdn_conv_backup, self.gdn_ssm_backup):
             for i, t in enumerate(lst):

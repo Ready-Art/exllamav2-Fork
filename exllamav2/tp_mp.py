@@ -1472,6 +1472,8 @@ class TPProcessGroup:
         assembled from the vocab shards for the draft logits GEMM."""
         self.mtp_drafter = drafter
         self.num_speculative_tokens = int(num_draft_tokens)
+        if os.environ.get("EXL2_VRAM_TRACE", "1") != "0":
+            self._vram_breakdown()
         if getattr(drafter, "is_dflash", False):
             self._enable_dflash(drafter)
             return
@@ -1815,12 +1817,33 @@ class TPProcessGroup:
                          if torch.is_tensor(t)) if self._mtp_kv is not None else 0
             draft = 0
             d = self.mtp_drafter
-            for obj in [d] + list(getattr(d, "layers", [])):
+            d = getattr(d, "d", d)  # unwrap BuiltinMTPMPAdapter
+            seen_ptrs = set()
+
+            def _count(t):
+                nonlocal draft
+                # CUDA only: the drafter also holds a full CPU embedding copy
+                # (DFlash/MTP), which must not inflate the GPU attribution.
+                # data_ptr dedup: sparse.full aliases _full_head, _w8 may share.
+                if torch.is_tensor(t) and t.is_cuda and t.data_ptr() not in seen_ptrs:
+                    seen_ptrs.add(t.data_ptr())
+                    draft += t.numel() * t.element_size()
+
+            for obj in ([d] + list(getattr(d, "layers", []))) if d is not None else []:
                 for v in vars(obj).values():
-                    # CUDA only: the drafter also holds a full CPU embedding copy
-                    # (DFlash/MTP), which must not inflate the GPU attribution.
-                    if torch.is_tensor(v) and v.is_cuda:
-                        draft += v.numel() * v.element_size()
+                    if torch.is_tensor(v):
+                        _count(v)
+                    elif isinstance(v, dict):
+                        for x in v.values():
+                            if isinstance(x, (tuple, list)):
+                                for y in x:
+                                    _count(y)
+                            else:
+                                _count(x)
+            sp = getattr(d, "sparse", None)
+            if sp is not None:
+                for v in vars(sp).values():
+                    _count(v)
             dflash_kv = 0
             if getattr(d, "is_dflash", False) and d.k_cache is not None:
                 dflash_kv = sum(t.numel() * t.element_size()
