@@ -242,7 +242,7 @@ class Qwen35MTPDrafter:
         # no draft gain (12.7ms graphed vs 12.5ms eager). The assistant drafter's
         # constant-kv_len graph is the case where this pays off. Eager batched chain
         # is the default; capture failure also falls back to it.
-        self._draft_graph_enabled = os.environ.get("EXL2_MTP_DRAFT_GRAPH", "0") != "0"
+        self._draft_graph_enabled = os.environ.get("EXL2_MTP_DRAFT_GRAPH", "1") != "0"
         self._draft_graphs = {}
         self._draft_graph_failed = set()
 

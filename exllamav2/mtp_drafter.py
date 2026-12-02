@@ -779,7 +779,7 @@ class Gemma4AssistantDrafter:
                 and not self._tp_head
                 and getattr(self.target, "_mtp_kv", None) is not None
                 and window == self.num_draft_tokens
-                and os.environ.get("EXL2_MTP_DRAFT_GRAPH", "0") == "1"):
+                and os.environ.get("EXL2_MTP_DRAFT_GRAPH", "1") == "1"):
             self._ensure_draft_graph()
             if self._draft_graph is not None:
                 return self._draft_window_graph(last_token, last_state, pos, window), None
@@ -1046,7 +1046,7 @@ class Gemma4AssistantDrafter:
         graph = None
         if (window == self.num_draft_tokens and B not in self._b_graph_failed
                 and not self._tp_head and self._b_st is not None
-                and os.environ.get("EXL2_MTP_DRAFT_GRAPH", "0") == "1"):
+                and os.environ.get("EXL2_MTP_DRAFT_GRAPH", "1") == "1"):
             graph = self._ensure_draft_graph_batch(B)
             if graph is not None and probe:
                 # Miss-rate probe: one EAGER first step, dual argmax on the same hidden

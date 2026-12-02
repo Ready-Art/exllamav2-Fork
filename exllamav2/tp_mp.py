@@ -1762,7 +1762,7 @@ class TPProcessGroup:
                 print("[mtp] batch warmup: pre-compiling multi-batch kernels "
                       f"(B=1..{self.max_batch})...", flush=True)
                 W = self.num_speculative_tokens
-                draft_graph = os.environ.get("EXL2_MTP_DRAFT_GRAPH", "0") == "1"
+                draft_graph = os.environ.get("EXL2_MTP_DRAFT_GRAPH", "1") == "1"
                 for B in range(1, self.max_batch + 1):
                     dummy = torch.zeros((B, 1), dtype = torch.long)
                     self.forward_batch(dummy, [0] * B, list(range(B)), last_id_only = True)

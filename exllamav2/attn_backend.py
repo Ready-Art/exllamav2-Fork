@@ -729,7 +729,7 @@ def hd512_cuda_prefill_ok(device) -> bool:
     _hd512_fa2_sweep(device)
     if _hd512_cuda_ok is not None:
         return _hd512_cuda_ok
-    if os.environ.get("EXL2_PREFILL_HD512_CUDA", "0") == "0":
+    if os.environ.get("EXL2_PREFILL_HD512_CUDA", "1") == "0":
         _hd512_cuda_ok = False
         return False
     try:
