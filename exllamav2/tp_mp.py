@@ -1791,14 +1791,15 @@ class TPProcessGroup:
         # instead of serializing three send/recv round-trips (the rewind is pipe-bound).
         for device, w in sorted(self.workers.items()):
             w.send("set-seqlen", (n,))
-        for device, w in sorted(self.workers.items()):
-            w.recv()
-        # Master rank's own hybrid state mirrors the workers' set-seqlen handler.
+        # Master rank's own hybrid state restores HERE, overlapping the workers'
+        # restore + pipe acks (was after recv -> master restore on the critical path).
         if hasattr(self.cache, "gdn_staging"):
             if n == 0:
                 self.cache.reset()
             elif getattr(self.cache, "gdn_stage", None) or getattr(self.cache, "ple_stage", None):
                 self.model.gdn_rewind_to(self.cache, n)
+        for device, w in sorted(self.workers.items()):
+            w.recv()
         self.cache.current_seq_len = n
         # DFlash: the draft context length tracks the committed target length.
         # Round rewinds land at or above ctx_len (no-op); external trims shrink it.
@@ -2642,12 +2643,13 @@ class TPProcessGroup:
         seq_lens = list(seq_lens)
         for device, w in sorted(self.workers.items()):
             w.send("set-seqlens", (seq_lens,))
-        for device, w in sorted(self.workers.items()):
-            w.recv()
-        # Master rank's own GDN shard must rewind too (workers handle theirs in the
-        # set-seqlens handler).
+        # Master rank's own GDN shard rewinds HERE, overlapping the workers' restore
+        # + pipe acks (it was after recv, putting the master's 48-module restore on
+        # the critical path). Independent of the workers' shards -- safe to overlap.
         if hasattr(self.cache, "gdn_staging") and getattr(self.cache, "gdn_staging", False):
             self.model.gdn_rewind_to_rows(self.cache, seq_lens)
+        for device, w in sorted(self.workers.items()):
+            w.recv()
         self.cache.seq_lens[:] = seq_lens
 
     def mtp_set_seq_len_row(self, row, n):
