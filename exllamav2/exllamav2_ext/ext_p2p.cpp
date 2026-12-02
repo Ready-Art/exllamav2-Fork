@@ -60,6 +60,20 @@ int64_t p2p_ipc_open(const std::string& handle)
 #endif
 }
 
+// Wrap an IPC-opened peer pointer as a CUDA tensor WITHOUT copying (no-op deleter:
+// the memory is owned by the peer process). Lets the master attend peer KV in place
+// via P2P (graph-safe int8_decode / FI read the data_ptr). exemplar supplies dtype+device.
+torch::Tensor p2p_wrap_ptr(int64_t ptr, std::vector<int64_t> shape, torch::Tensor exemplar)
+{
+#ifdef _WIN32
+    TORCH_CHECK(false, "p2p_wrap_ptr: CUDA IPC P2P is Linux-only");
+    return {};
+#else
+    auto opts = torch::TensorOptions().device(exemplar.device()).dtype(exemplar.scalar_type());
+    return torch::from_blob((void*)ptr, shape, [](void*){}, opts);
+#endif
+}
+
 void p2p_allgather
 (
     int64_t arena_ptr,

@@ -11,6 +11,7 @@ bool p2p_enable_peer_access(int64_t rank, int64_t world);
 // which raises on the raw binary cudaIpcMemHandle_t.
 pybind11::bytes p2p_ipc_handle(torch::Tensor arena);
 int64_t p2p_ipc_open(const std::string& handle);
+torch::Tensor p2p_wrap_ptr(int64_t ptr, std::vector<int64_t> shape, torch::Tensor exemplar);
 
 void p2p_allgather
 (

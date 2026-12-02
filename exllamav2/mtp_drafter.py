@@ -585,14 +585,15 @@ class Gemma4AssistantDrafter:
         sin, cos = self._get_rope()[layer.rope_index]
         ext_c.rope_(q, sin, cos, pos, nq, hd, none_tensor, True)
 
-        # No-shadow distributed cross-attention (MP): each rank attends its NATIVE
-        # target-cache KV slice; no gathered shadow on the master.
-        if hasattr(self.target, "draft_cross_attn"):
+        # No-shadow graph-safe cross-attention (MP): master attends each rank's
+        # IPC-mapped KV slice IN PLACE via P2P (int8_decode/FI) -- capturable, no pipe,
+        # no gathered shadow.
+        if hasattr(self.target, "draft_cross_attn_ipc"):
             if layer.is_full:
                 li, kl, wl, tk = self.t_last_full, self.kv_full_len, -1, self.num_global_kv_heads
             else:
                 li, kl, wl, tk = self.t_last_swa, self.kv_swa_len, self.sliding_window - 1, self.num_kv_heads
-            out = self.target.draft_cross_attn(q.view(1, nq, hd), li, [kl], wl, nq, tk)
+            out = self.target.draft_cross_attn_ipc(q.view(1, nq, hd), li, [kl], wl, nq, tk)
             return self._lin(out.view(1, 1, nq * hd), layer.o_proj)
 
         # Select the source K/V and its valid length.
@@ -906,14 +907,14 @@ class Gemma4AssistantDrafter:
         q = _head_rmsnorm(q, layer.q_norm, self.rms_norm_eps)
         sin, cos = self._get_rope()[layer.rope_index]
         ext_c.rope_(q, sin, cos, -1, nq, hd, pos_t, True)
-        # No-shadow distributed cross-attention (MP): native per-rank target KV.
-        if hasattr(self.target, "draft_cross_attn"):
+        # No-shadow graph-safe cross-attention (MP): IPC-mapped peer KV attended in place.
+        if hasattr(self.target, "draft_cross_attn_ipc"):
             if layer.is_full:
                 li, lens, wl, tk = self.t_last_full, self._b_full_lens, -1, self.num_global_kv_heads
             else:
                 li, lens, wl, tk = self.t_last_swa, self._b_swa_lens, self.sliding_window - 1, self.num_kv_heads
-            out = self.target.draft_cross_attn(q.view(B, nq, hd), li, list(lens[:B]), wl, nq, tk,
-                                               self._b_rowmap[:B])
+            out = self.target.draft_cross_attn_ipc(q.view(B, nq, hd), li, list(lens[:B]), wl, nq, tk,
+                                                   self._b_rowmap[:B])
             return self._lin(out.view(B, 1, nq * hd), layer.o_proj)
         st = self._b_st
         page = 128

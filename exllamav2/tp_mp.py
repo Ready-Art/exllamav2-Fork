@@ -226,6 +226,29 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 conn.send(("ok", _worker_head_rows_assist(ctx, args[0])))
             elif cmd == "draft-xattn":
                 conn.send(("ok", _worker_draft_xattn(ctx, *args)))
+            elif cmd == "kv-ipc":
+                # No-shadow graph-safe cross-attn: IPC handles of this rank's source-layer
+                # KV buffers so the master can map them and attend in place via P2P.
+                # args: (layer_indices). Reply: {layer: (k_handle, v_handle, shape, dtype,
+                # i8_handles_or_None)} hex handles.
+                from exllamav2.ext import exllamav2_ext as ext_c
+                cache = ctx["cache"]
+                out = {}
+                for li in args[0]:
+                    ks = cache.key_states[li] if cache.key_states[li] is not None else None
+                    vs = cache.value_states[li] if cache.value_states[li] is not None else None
+                    i8 = cache.kv_i8.get(li) if getattr(cache, "int8_primary", False) else None
+                    ent = {"shape": tuple(ks.shape) if ks is not None else (tuple(i8[0].shape) if i8 else None)}
+                    if ks is not None:
+                        ent["k"] = ext_c.p2p_ipc_handle(ks).hex()
+                        ent["v"] = ext_c.p2p_ipc_handle(vs).hex()
+                    if i8 is not None:
+                        ent["k8"] = ext_c.p2p_ipc_handle(i8[0]).hex()
+                        ent["v8"] = ext_c.p2p_ipc_handle(i8[1]).hex()
+                        ent["ks"] = ext_c.p2p_ipc_handle(i8[2]).hex()
+                        ent["vs"] = ext_c.p2p_ipc_handle(i8[3]).hex()
+                    out[li] = ent
+                conn.send(("ok", out))
             elif cmd == "rope-tables":
                 # MTP drafter on this worker's GPU: lend the parent our RoPE tables
                 # (CUDA IPC, zero-copy). They stay alive in this rank's persistent
@@ -1708,6 +1731,9 @@ class TPProcessGroup:
         # draft device at B=4/102400 (the drafter-init OOM). gather_kv_mtp supplies only
         # the per-row lengths the drafter needs.
         self._mtp_kv = None
+        # Map peer source-layer KV via IPC so the drafter attends in place via P2P
+        # (graph-safe, no gathered shadow, no per-step pipe).
+        self.setup_xattn_ipc(drafter)
         # TP head: load the assistant head shards on every rank (master keeps none).
         if getattr(drafter, "_tp_head", False):
             self.load_draft_head_shards(drafter.draft_dir)
@@ -1994,6 +2020,84 @@ class TPProcessGroup:
                 continue
             out[torch.searchsorted(ids_cpu, gids)] = rows
         return out.to(self.master_ctx["device"])
+
+    def setup_xattn_ipc(self, drafter):
+        """No-shadow graph-safe cross-attn: map every rank's source-layer KV buffers via
+        IPC so the master can attend them IN PLACE via P2P (no gathered copy, no per-step
+        pipe). Stores self._xattn_peer_kv[layer] = per-rank dict of wrapped KV tensors."""
+        from exllamav2.ext import exllamav2_ext as ext_c
+        layers = [drafter.t_last_full, drafter.t_last_swa]
+        for dev, w in sorted(self.workers.items()):
+            w.send("kv-ipc", (layers,))
+        peer = {dev: w.recv() for dev, w in sorted(self.workers.items())}
+        mc = self.cache
+        i8p = getattr(mc, "int8_primary", False)
+
+        def wrap(ent, exemplar):
+            sh = ent["shape"]
+            d = {}
+            for key in ("k", "v", "k8", "v8", "ks", "vs"):
+                if key in ent:
+                    ptr = ext_c.p2p_ipc_open(bytes.fromhex(ent[key]))
+                    d[key] = ext_c.p2p_wrap_ptr(ptr, sh if key in ("k", "v", "k8", "v8")
+                                              else (sh[0], sh[1], sh[2]), exemplar)
+            return d
+
+        self._xattn_peer_kv = {}
+        for li in layers:
+            lk = mc.key_states[li]; lv = mc.value_states[li]
+            li8 = mc.kv_i8.get(li) if i8p else None
+            exemplar = lk if lk is not None else li8[0]
+            local = {}
+            if lk is not None:
+                local["k"], local["v"] = lk, lv
+            if li8 is not None:
+                local["k8"], local["v8"], local["ks"], local["vs"] = li8
+            ranks = [local]
+            for dev, w in sorted(self.workers.items()):
+                ranks.append(wrap(peer[dev][li], exemplar))
+            self._xattn_peer_kv[li] = ranks
+
+    def draft_cross_attn_ipc(self, q, layer_idx, kv_lens, window_left, nq_global, total_kvh, row_map=None):
+        """Graph-safe no-shadow cross-attn: master attends each rank's IPC-mapped KV slice
+        in place (int8_decode over peer INT8 KV, or FI over fp16), head-partitioned by the
+        rank's kv-head shard; partial outputs concatenated. No pipe, no gathered copy."""
+        from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
+        ranks = self._xattn_peer_kv[layer_idx]
+        world = len(ranks)
+        dev = q.device
+        B, _, hd = q.shape
+        kvh_local = ranks[0]["k8"].shape[2] if "k8" in ranks[0] else ranks[0]["k"].shape[2]
+        g = nq_global // total_kvh
+        nq_loc = g * kvh_local
+        outs = []
+        depth = ranks[0]["k8"].shape[1] if "k8" in ranks[0] else ranks[0]["k"].shape[1]
+        splits = max(8, min(256, depth // 512))
+        for r in range(world):
+            q_loc = q[:, r * nq_loc:(r + 1) * nq_loc, :].contiguous()
+            kv = ranks[r]
+            ro = []
+            for b in range(B):
+                rr = int(row_map[b]) if row_map is not None else b
+                kl = max(1, int(kv_lens[b]))
+                if "k8" in kv:
+                    o = torch.empty(1, nq_loc, hd, device=dev, dtype=torch.half)
+                    kvl = torch.tensor([kl], dtype=torch.int32, device=dev)
+                    po = torch.empty(1, splits, nq_loc, hd, device=dev, dtype=torch.float32)
+                    pl = torch.empty(1, splits, nq_loc, 2, device=dev, dtype=torch.float32)
+                    ext_c.int8_decode(q_loc[b:b + 1], kv["k8"][rr:rr + 1], kv["v8"][rr:rr + 1],
+                                      kv["ks"][rr:rr + 1], kv["vs"][rr:rr + 1], o, po, pl, kvl,
+                                      1, nq_loc, kvh_local, splits, 1.0, hd, none_tensor)
+                    ro.append(o[0])
+                else:
+                    import flashinfer
+                    kk = kv["k"][rr, :kl]; vv = kv["v"][rr, :kl]
+                    o = flashinfer.single_decode_with_kv_cache(
+                        q_loc[b], kk, vv, kv_layout="NHD", pos_encoding_mode="NONE",
+                        window_left=window_left, sm_scale=1.0)
+                    ro.append(o)
+            outs.append(torch.stack(ro))
+        return torch.cat(outs, dim=1)
 
     def draft_cross_attn(self, q, layer_idx, kv_lens, window_left, nq_global, total_kvh, row_map=None):
         """No-shadow distributed drafter cross-attention. q (B, nq_global, hd) RoPE'd on
