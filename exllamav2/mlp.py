@@ -815,11 +815,9 @@ class ExLlamaV2MLP(ExLlamaV2Module):
         # q_perm into gate/up's outputs, so the row GEMM needs no permutation (BUG 113
         # does not apply here). forward_tp_old then reduce-scatters the full-hidden
         # partial to the residual shard instead of allgathering the full intermediate
-        # (4x the bytes). OPT-IN (EXL2_TP_DOWN_RS=1): default OFF while the row-shard
-        # path is under suspicion for the long-context repetition salad (debug5.txt /
-        # bugfix.md -- both runs had it ON by default; the confirmed-good f0a27e8 state
-        # used column-parallel + allgather). Default OFF restores that verified layout;
-        # =1 re-enables the reduce-scatter win for A/B once correctness is re-confirmed.
+        # (4x the bytes). EXL2_TP_DOWN_RS default ON (2026-12-02, user-confirmed coherent
+        # + ~+10 gen t/s net win; the earlier long-context repetition salad no longer
+        # reproduces). =0 restores column-parallel + allgather for A/B.
         self._down_rs_row = False
         # Stage 3 (EXL2_TP_ROW_REPL): row-parallel down via an fp16 LOGICAL-order shard
         # (mirrors the o_proj O_RS path). matmul(gate/up shard in NATURAL column order,
@@ -839,7 +837,7 @@ class ExLlamaV2MLP(ExLlamaV2Module):
                 and os.environ.get("EXL2_TP_ROW_REPL_DOWN", "0") != "0":
             down_perm = self.down_proj.tp_load_rank_row(rank, BROADCAST_ID, BROADCAST_RS)
             self._down_row_repl = True
-        elif self.model.tp_context.seqpar and os.environ.get("EXL2_TP_DOWN_RS", "0") != "0":
+        elif self.model.tp_context.seqpar and os.environ.get("EXL2_TP_DOWN_RS", "1") != "0":
             down_perm = self.down_proj.tp_load_rank_row(rank, BROADCAST_ID, BROADCAST_RS)
             self._down_rs_row = True
         else:

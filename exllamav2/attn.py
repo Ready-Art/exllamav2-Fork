@@ -3743,13 +3743,14 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             _o_rs = os.environ.get("EXL2_TP_O_RS", "1")
             if _o_rs == "2" or (_o_rs == "1" and self.head_dim > 256):
                 _shard = self._build_o_fp16_row(rank)
-                if _shard is not None and os.environ.get("EXL2_O_RS_CPU", "1") != "0":
-                    # BUG 119: keep the prefill-only fp16 row shard in PINNED HOST memory, not
-                    # persistent GPU VRAM. All-layer shards (O_RS=2) are ~1.47 GB/rank and OOMed
-                    # the master on a 64k re-prefill (OOM.txt: GPU0 full, 12 MiB norm alloc failed).
-                    # The shard is used ONLY by eager prefill, so stage it to a reusable GPU buffer
-                    # per layer call and release it right after -- ~22 MiB transient instead of a
-                    # persistent 1.47 GB. EXL2_O_RS_CPU=0 restores the old persistent-GPU behavior.
+                if _shard is not None and os.environ.get("EXL2_O_RS_CPU", "0") != "0":
+                    # BUG 119: optionally keep the prefill-only fp16 row shard in PINNED HOST
+                    # memory instead of persistent GPU VRAM (all-layer O_RS=2 shards ~1.47 GB/rank
+                    # OOMed the master on a 64k re-prefill). EXL2_O_RS_CPU default OFF (2026-12-02,
+                    # user-confirmed coherent + net win): persistent-GPU shards are faster (no
+                    # per-layer H2D staging) and fit now that INT8-primary KV + the distributed
+                    # drafter head freed master VRAM. =1 restores the pinned-host staging for
+                    # tight-VRAM configs.
                     self._o_fp16_row_cpu = _shard.to("cpu", non_blocking = False).pin_memory()
                     del _shard
                 else:
