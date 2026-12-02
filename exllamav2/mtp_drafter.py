@@ -776,9 +776,15 @@ class Gemma4AssistantDrafter:
         # must use the eager path, which returns (ids, logits). Otherwise the sampling caller
         # would unpack a single ids tensor and crash.
         _ipc = self._ipc_graph_ok()
+        # Under the distributed TP head (self.head is None on the master) the FULL-head
+        # graph branch can't run, but the SPARSE head keeps a master-local subset weight
+        # (gathered at rebuild) whose GEMM is capturable -- so the graph works with
+        # mtp_tp when the sparse head is active. The fanout is only used at rebuild/probe
+        # (host-side, outside the graph). Full-head-under-TP stays eager.
+        _head_graphable = (not self._tp_head) or (self.sparse is not None and self.sparse.active)
         if ((self._kf_base is not None or self._int8_kv or _ipc)
                 and not self._graph_failed and not return_logits
-                and not self._tp_head
+                and _head_graphable
                 and (getattr(self.target, "_mtp_kv", None) is not None or _ipc)
                 and window == self.num_draft_tokens
                 and os.environ.get("EXL2_MTP_DRAFT_GRAPH", "1") == "1"):
@@ -1049,7 +1055,7 @@ class Gemma4AssistantDrafter:
         probe = use_sparse and self.sparse.should_probe()
         graph = None
         if (window == self.num_draft_tokens and B not in self._b_graph_failed
-                and not self._tp_head
+                and (not self._tp_head or use_sparse)
                 and (self._b_st is not None or self._ipc_graph_ok())
                 and os.environ.get("EXL2_MTP_DRAFT_GRAPH", "1") == "1"):
             graph = self._ensure_draft_graph_batch(B)
