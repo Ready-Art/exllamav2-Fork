@@ -186,15 +186,20 @@ class Qwen35MTPDrafter:
         self.max_seq_len = ((self.max_seq_len + self.page_size - 1) // self.page_size) * self.page_size
         self.npages = self.max_seq_len // self.page_size
         with torch.inference_mode(False):
-            self.k_cache = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.half, device=self.device)
-            self.v_cache = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.half, device=self.device)
-            # INT8 own-KV copy (opt-in): quantized on every write, read by
-            # int8_decode on the T=1 draft steps. Per-(token,head) fp16 scales,
-            # same scheme as the target's INT8-primary KV.
+            # INT8 PRIMARY (opt-in EXL2_MTP_INT8_KV): the INT8 tensors are the ONLY
+            # full-depth own-KV storage -- NO persistent fp16 shadow (the user's
+            # hard rule, same as the target KV). fp16 exists solely as TRANSIENT
+            # prefill staging (self._pf_k/v), allocated around prefill and freed at
+            # its end; commit (T<=W+1) and draft (T=1) read INT8 kernels directly.
+            # fp16 mode (int8_kv off): full-depth fp16 k_cache/v_cache as before.
             self.k8 = self.v8 = self.ks = self.vs = None
             self._i8_kvl = None
             self._i8_po = self._i8_pl = None
+            self._i8_ver_bufs = {}
+            self._pf_k = self._pf_v = None
+            self._pf_depth = 0
             if self._int8_kv:
+                self.k_cache = self.v_cache = None
                 self.k8 = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.int8, device=self.device)
                 self.v8 = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.int8, device=self.device)
                 self.ks = torch.zeros((max_batch, self.max_seq_len, self.nkv), dtype=torch.half, device=self.device)
@@ -204,6 +209,9 @@ class Qwen35MTPDrafter:
                 self._i8_splits = splits
                 self._i8_po = torch.empty((max_batch, splits, self.nq, self.hd), dtype=torch.float32, device=self.device)
                 self._i8_pl = torch.empty((max_batch, splits, self.nq, 2), dtype=torch.float32, device=self.device)
+            else:
+                self.k_cache = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.half, device=self.device)
+                self.v_cache = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.half, device=self.device)
         self._vram_stage("own KV (fp16 write path + int8 copy)")
 
         # FlashInfer wrappers over the own-KV pages: batch-decode for the T=1
@@ -376,6 +384,58 @@ class Qwen35MTPDrafter:
                           self.hd ** -0.5, self.hd, none_tensor)
         return o
 
+    def _i8_attn_verify(self, q: torch.Tensor, kv_len: int, row: int) -> torch.Tensor:
+        """INT8-primary T>1 attention (commit window, q_len<=W+1) over own KV.
+        q (1, T, nq, hd) normed + RoPE'd; reads k8/v8[row] directly (no fp16).
+        Causal frontier kv_len - T + r + 1, same contract as the target verify
+        (int8_attn_fast warp kernel serves hd256 / any q_len)."""
+        T = q.shape[1]
+        hr = self.nq * T
+        b = self._i8_ver_bufs.get(T)
+        if b is None:
+            with torch.inference_mode(False):
+                b = (torch.empty(1, self._i8_splits, hr, self.hd, dtype=torch.float32, device=self.device),
+                     torch.empty(1, self._i8_splits, hr, 2, dtype=torch.float32, device=self.device),
+                     torch.empty(1, T, self.nq, self.hd, dtype=torch.half, device=self.device))
+            self._i8_ver_bufs[T] = b
+        po, pl, o = b
+        kvl = torch.tensor([kv_len], dtype=torch.int32, device=self.device)
+        ext_c.int8_attn_fast(q.contiguous(), self.k8[row:row + 1], self.v8[row:row + 1],
+                             self.ks[row:row + 1], self.vs[row:row + 1], o, po, pl, kvl,
+                             1, T, self.nq, self.nkv, self._i8_splits,
+                             self.hd ** -0.5, self.hd, none_tensor)
+        return o
+
+    # ------------------------------------------- INT8-primary transient prefill staging
+    # fp16 own-KV exists ONLY between _pf_begin and _pf_end (prefill attention reads
+    # fp16 FI paged-prefill; the int8 verify kernel's partials explode at chunk q_len).
+    # Freed at prefill end -> steady-state own-KV is INT8-only, no fp16 shadow.
+
+    def _pf_begin(self, needed: int):
+        if not self._int8_kv:
+            return
+        depth = ((max(needed, self.page_size) + self.page_size - 1) // self.page_size) * self.page_size
+        depth = min(depth, self.max_seq_len)
+        with torch.inference_mode(False):
+            if self.k_cache is None or self.k_cache.shape[1] < depth:
+                self.k_cache = torch.zeros((self.max_batch, depth, self.nkv, self.hd), dtype=torch.half, device=self.device)
+                self.v_cache = torch.zeros((self.max_batch, depth, self.nkv, self.hd), dtype=torch.half, device=self.device)
+                # Fresh staging lost the fp16 prefix; restore the prefilling row's
+                # committed prefix from INT8 (continuation prefill).
+                r = self._row
+                n = min(self.kv_lens[r], depth)
+                if n > 0:
+                    ext_c.kv_dequant(self.k8[r], self.v8[r], self.ks[r], self.vs[r],
+                                     self.k_cache[r, :n], self.v_cache[r, :n],
+                                     0, n, self.nkv, self.hd)
+        torch.cuda.synchronize(self.device)
+
+    def _pf_end(self):
+        if not self._int8_kv:
+            return
+        self.k_cache = self.v_cache = None
+        torch.cuda.empty_cache()
+
     # -------------------------------------------------------------- MTP layer
 
     def _mtp_layer(self, x: torch.Tensor, start_pos: int) -> torch.Tensor:
@@ -407,26 +467,34 @@ class Qwen35MTPDrafter:
         ext_c.rope_(q, self.sin, self.cos, start_pos, self.nq, self.hd, none_tensor, True)
         ext_c.rope_(k, self.sin, self.cos, start_pos, self.nkv, self.hd, none_tensor, True)
 
-        # Write own KV at the contiguous positions (current row).
+        # Write own KV at the contiguous positions (current row). INT8-primary:
+        # quantize straight into k8/v8 (the only full-depth storage); fp16 staging
+        # is written only while a prefill is active (self.k_cache not None).
         r = self._row
-        self.k_cache[r, start_pos:start_pos + T] = k[0]
-        self.v_cache[r, start_pos:start_pos + T] = v[0]
         if self._int8_kv:
             ext_c.kv_quant_chunk(k[0], v[0], self.k8[r:r + 1], self.v8[r:r + 1],
                                  self.ks[r:r + 1], self.vs[r:r + 1],
                                  start_pos, T, self.nkv, self.hd)
+            if self.k_cache is not None:
+                self.k_cache[r, start_pos:start_pos + T] = k[0]
+                self.v_cache[r, start_pos:start_pos + T] = v[0]
+        else:
+            self.k_cache[r, start_pos:start_pos + T] = k[0]
+            self.v_cache[r, start_pos:start_pos + T] = v[0]
         kv_len = start_pos + T
         self.kv_len = max(self.kv_len, kv_len)
 
-        # Causal attention over own KV prefix (lower-right). T=1 draft steps read
-        # the INT8 copy when enabled (int8_decode, half the KV bytes); T>1
-        # prefill/commit passes use FlashInfer over the fp16 paged view. GQA
-        # handled natively (no fp32 upcast / repeat_interleave of the KV prefix).
+        # Causal attention over own KV prefix (lower-right). INT8-primary: T=1 draft
+        # reads int8_decode; T>1 commit reads int8_attn_fast directly (no fp16);
+        # T>1 prefill reads the transient fp16 staging via FlashInfer (the int8
+        # verify partials explode at chunk q_len). fp16 mode: FlashInfer paged view.
         if T == 1 and self._int8_kv:
             ao = self._i8_attn_decode(q.view(B, self.nq, self.hd), [kv_len], row=r)
             ao = ao.view(B, T, self.nq, self.hd)
+        elif self._int8_kv and self.k_cache is None:
+            ao = self._i8_attn_verify(q, kv_len, r)   # (B, T, nq, hd) INT8 primary
         else:
-            ao = self._attn_own_kv(q, kv_len)        # (B, T, nq, hd) fp16
+            ao = self._attn_own_kv(q, kv_len)         # (B, T, nq, hd) fp16 staging
         ao = ao * torch.sigmoid(gate)
         ao = ao.view(B, T, self.nq * self.hd)
         attn_proj = self._lin(ao, w("mtp.layers.0.self_attn.o_proj.weight"))
@@ -459,8 +527,8 @@ class Qwen35MTPDrafter:
         self._fi_wrappers()
         B, T, _, _ = q.shape
         r = self._row
-        kp = self.k_cache[r].view(self.npages, self.page_size, self.nkv, self.hd)
-        vp = self.v_cache[r].view(self.npages, self.page_size, self.nkv, self.hd)
+        kp = self.k_cache[r].view(-1, self.page_size, self.nkv, self.hd)
+        vp = self.v_cache[r].view(-1, self.page_size, self.nkv, self.hd)
         pv = (kv_len + self.page_size - 1) // self.page_size
         indptr = torch.tensor([0, pv], dtype=torch.int32, device=self.device)
         indices = torch.arange(pv, dtype=torch.int32, device=self.device)
@@ -561,8 +629,9 @@ class Qwen35MTPDrafter:
         kv_lens = []
         for bi in range(B):
             p = pos_list[bi]
-            self.k_cache[bi, p] = k[bi, 0]
-            self.v_cache[bi, p] = v[bi, 0]
+            if self.k_cache is not None:
+                self.k_cache[bi, p] = k[bi, 0]
+                self.v_cache[bi, p] = v[bi, 0]
             self.kv_lens[bi] = max(self.kv_lens[bi], p + 1)
             kv_lens.append(p + 1)
         if self._int8_kv:
@@ -645,6 +714,9 @@ class Qwen35MTPDrafter:
         L = ids.shape[1]
         if L == 0:
             return
+        # INT8-primary: open transient fp16 staging for the prefill (FI paged-prefill
+        # reads fp16); freed at the end so steady-state own-KV stays INT8-only.
+        self._pf_begin(start_pos + L)
         chunk = 1024
         for s in range(0, L, chunk):
             e = min(s + chunk, L)
@@ -655,6 +727,7 @@ class Qwen35MTPDrafter:
             hn = _rms_norm(h, self._w("mtp.pre_fc_norm_hidden.weight"), self.eps)
             x = self._lin(torch.cat([en, hn], dim=-1), self._w("mtp.fc.weight"))
             self._mtp_layer(x, start_pos + s)
+        self._pf_end()
 
     def gather_target(self, cache):
         # Built-in MTP keeps its own KV; nothing to gather from the target.
@@ -781,8 +854,10 @@ class Qwen35MTPDrafter:
             W = self.num_draft_tokens
             page = self.page_size
             ws = attn_backend.FlashInferPaged._get_workspace(dev)
-            kp = self.k_cache.view(self.max_batch * self.npages, page, self.nkv, self.hd)
-            vp = self.v_cache.view(self.max_batch * self.npages, page, self.nkv, self.hd)
+            kp = self.k_cache.view(self.max_batch * self.npages, page, self.nkv, self.hd) \
+                if self.k_cache is not None else None
+            vp = self.v_cache.view(self.max_batch * self.npages, page, self.nkv, self.hd) \
+                if self.v_cache is not None else None
 
             def mk_wrap():
                 return flashinfer.BatchDecodeWithPagedKVCacheWrapper(
@@ -838,8 +913,9 @@ class Qwen35MTPDrafter:
                         kk = _rms_norm(kk, w("mtp.layers.0.self_attn.k_norm.weight"), self.eps)
                         ext_c.rope_(q, self.sin, self.cos, -1, self.nq, self.hd, p, True)
                         ext_c.rope_(kk, self.sin, self.cos, -1, self.nkv, self.hd, p, True)
-                        ext_c.kv_write(kk, vv, self.k_cache, self.v_cache, p, B, 1,
-                                       self.nkv, self.hd, none_tensor)
+                        if self.k_cache is not None:
+                            ext_c.kv_write(kk, vv, self.k_cache, self.v_cache, p, B, 1,
+                                           self.nkv, self.hd, none_tensor)
                         if self._int8_kv:
                             ext_c.kv_quant_new(kk, vv, self.k8, self.v8, self.ks, self.vs,
                                                p, B, 1, self.nkv, self.hd, none_tensor)
@@ -960,16 +1036,16 @@ class Qwen35MTPDrafter:
 
     def export_row(self, row: int):
         n = self.kv_lens[row]
-        out = {
-            "kv_len": n,
-            "k": self.k_cache[row, :n].detach().cpu(),
-            "v": self.v_cache[row, :n].detach().cpu(),
-        }
+        out = {"kv_len": n}
         if self._int8_kv:
+            # INT8-primary: the INT8 tensors ARE the storage (no fp16 shadow).
             out.update(k8=self.k8[row, :n].detach().cpu(),
                        v8=self.v8[row, :n].detach().cpu(),
                        ks=self.ks[row, :n].detach().cpu(),
                        vs=self.vs[row, :n].detach().cpu())
+        else:
+            out.update(k=self.k_cache[row, :n].detach().cpu(),
+                       v=self.v_cache[row, :n].detach().cpu())
         return out
 
     def import_row(self, row: int, st: dict, p: int):
@@ -979,21 +1055,25 @@ class Qwen35MTPDrafter:
         n = min(st["kv_len"], p)
         with torch.inference_mode():
             if n > 0:
-                self.k_cache[row, :n].copy_(st["k"][:n], non_blocking=True)
-                self.v_cache[row, :n].copy_(st["v"][:n], non_blocking=True)
-                if self._int8_kv and "k8" in st:
-                    self.k8[row, :n].copy_(st["k8"][:n], non_blocking=True)
-                    self.v8[row, :n].copy_(st["v8"][:n], non_blocking=True)
-                    self.ks[row, :n].copy_(st["ks"][:n], non_blocking=True)
-                    self.vs[row, :n].copy_(st["vs"][:n], non_blocking=True)
+                if self._int8_kv:
+                    if "k8" in st:
+                        self.k8[row, :n].copy_(st["k8"][:n], non_blocking=True)
+                        self.v8[row, :n].copy_(st["v8"][:n], non_blocking=True)
+                        self.ks[row, :n].copy_(st["ks"][:n], non_blocking=True)
+                        self.vs[row, :n].copy_(st["vs"][:n], non_blocking=True)
+                    else:
+                        # fp16-only bundle (INT8 enabled after the offload): H2D + quantize.
+                        chunk = 4096
+                        for s in range(0, n, chunk):
+                            e = min(s + chunk, n)
+                            kc = st["k"][s:e].to(self.device, non_blocking=True)
+                            vc = st["v"][s:e].to(self.device, non_blocking=True)
+                            ext_c.kv_quant_chunk(kc, vc,
+                                                 self.k8[row:row + 1], self.v8[row:row + 1],
+                                                 self.ks[row:row + 1], self.vs[row:row + 1],
+                                                 s, e - s, self.nkv, self.hd)
+                else:
+                    self.k_cache[row, :n].copy_(st["k"][:n], non_blocking=True)
+                    self.v_cache[row, :n].copy_(st["v"][:n], non_blocking=True)
             torch.cuda.current_stream().synchronize()
         self.kv_lens[row] = n
-        if self._int8_kv and "k8" not in st and n > 0:
-            # fp16-only bundle (INT8 enabled after the offload): re-quantize.
-            chunk = 4096
-            for s in range(0, n, chunk):
-                e = min(s + chunk, n)
-                ext_c.kv_quant_chunk(self.k_cache[row, s:e], self.v_cache[row, s:e],
-                                     self.k8[row:row + 1], self.v8[row:row + 1],
-                                     self.ks[row:row + 1], self.vs[row:row + 1],
-                                     s, e - s, self.nkv, self.hd)
