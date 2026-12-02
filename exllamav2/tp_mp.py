@@ -63,7 +63,12 @@ def _init_pg(device: int, world_size: int, rank: int, init_method: str, uuid_hex
         rank = rank,
         timeout = __import__("datetime").timedelta(seconds = 120),
     )
-    return {"device": device, "rank": rank, "world_size": world_size}
+    # Dedicated communicator for the distributed drafter cross-attn (broadcast q / allreduce
+    # partials). Its graph-captured NCCL ops must NOT share the default communicator with the
+    # target verify graph's captured collectives -- that collision corrupts the verify logits
+    # (greedy MTP parity mismatch). A separate group isolates the two captured op streams.
+    draft_group = dist.new_group()
+    return {"device": device, "rank": rank, "world_size": world_size, "draft_group": draft_group}
 
 
 def _parent_watchdog(parent_pid):
@@ -226,6 +231,20 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 conn.send(("ok", _worker_head_rows_assist(ctx, args[0])))
             elif cmd == "draft-xattn":
                 conn.send(("ok", _worker_draft_xattn(ctx, *args)))
+            elif cmd == "draft-xattn-dist":
+                # vLLM-style distributed cross-attn: NCCL broadcast q + local-KV attention
+                # + NCCL allreduce partials (rendezvous with the master). Result reaches the
+                # master via the allreduce; send a completion ack for the master's recv().
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    _worker_draft_xattn_dist(ctx, *args)
+                conn.send(("ok", None))
+            elif cmd == "draft-xattn-graph":
+                # Phase 1b: capture/replay this rank's W-step distributed cross-attn graph.
+                # Its NCCL broadcast/allreduce rendezvous with the master's draft graph.
+                # args: (mode, specs, full_lens, swa_lens, row_map, W, B, nq_global, total_kvh).
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    _worker_draft_xattn_graph(ctx, *args)
+                conn.send(("ok", None))
             elif cmd == "kv-ipc":
                 # No-shadow graph-safe cross-attn: IPC handles of this rank's source-layer
                 # KV buffers so the master can map them and attend in place via P2P.
@@ -803,6 +822,223 @@ def _worker_draft_xattn(ctx, q, layer_idx, kv_lens, window_left, nq_global, tota
                     o = torch.bmm(torch.softmax(sc, dim=-1), vf).reshape(nqv, hdv).to(q_loc.dtype)
                 outs.append(o)
     return torch.stack(outs).detach().cpu()
+
+
+def _worker_draft_xattn_dist(ctx, q, layer_idx, kv_lens, window_left, row_map,
+                             nq_global, total_kvh, B):
+    """vLLM-style distributed drafter cross-attn (graph-safe). NCCL broadcast q from the
+    master; each rank attends its LOCAL target-KV head shard at HBM bandwidth (NO peer KV
+    over P2P), writes its partial into a zero-padded full-head-width buffer, and NCCL
+    allreduce SUM combines the ranks. Only q and the (B, nq_global, hd) partial cross the
+    wire -- the KV never moves. Mirrors forward_batch's master+worker same-function NCCL
+    lockstep so it captures into per-rank graphs. q is (B, nq_global, hd) RoPE'd; workers
+    pass a same-shaped receive buffer. Returns the combined (B, nq_global, hd) on dev."""
+    import torch.distributed as dist
+    from exllamav2 import attn_backend
+    from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
+    cache = ctx["cache"]; rank = ctx["rank"]; dev = ctx["device"]
+    q = q.to(dev)
+    _nccl = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    if _nccl:
+        dist.broadcast(q, src=0, group=ctx["draft_group"])
+    Bq, _, hd = q.shape
+    # This rank's kv-head range from the per-layer geometry split (uneven-safe; the old
+    # rank*kvh_local assumed uniform shards and mis-partitioned the query on 3/5 GPUs).
+    geo = ctx["cfg"].get_layer_attn_geometry(layer_idx)
+    split = ctx["model"].tp_context.geometry_splits[geo]["kv"][0]
+    a = b = 0
+    for d, aa, bb in split:
+        if d == rank:
+            a, b = aa, bb
+            break
+    kvh_local = b - a
+    g = nq_global // total_kvh
+    out = torch.zeros(Bq, nq_global, hd, device=dev, dtype=torch.half)
+    if kvh_local > 0:
+        i8 = getattr(cache, "int8_primary", False) and layer_idx in getattr(cache, "kv_i8", {})
+        if i8:
+            ki, vi, ks, vs = cache.kv_i8[layer_idx]
+            depth = ki.shape[1]
+        else:
+            depth = cache.key_states[layer_idx].shape[1]
+        q_loc = q[:, a * g:b * g, :].contiguous()
+        nq_loc = q_loc.shape[1]
+        splits = max(8, min(256, depth // 512))
+        with torch.inference_mode():
+            for bb2 in range(Bq):
+                r = int(row_map[bb2]) if row_map is not None else bb2
+                kl = max(1, int(kv_lens[bb2]))
+                if i8:
+                    o = torch.empty(1, nq_loc, hd, device=dev, dtype=torch.half)
+                    kvl = torch.tensor([kl], dtype=torch.int32, device=dev)
+                    po = torch.empty(1, splits, nq_loc, hd, device=dev, dtype=torch.float32)
+                    pl = torch.empty(1, splits, nq_loc, 2, device=dev, dtype=torch.float32)
+                    ext_c.int8_decode(q_loc[bb2:bb2 + 1], ki[r:r + 1], vi[r:r + 1],
+                                      ks[r:r + 1], vs[r:r + 1], o, po, pl, kvl,
+                                      1, nq_loc, kvh_local, splits, 1.0, hd, none_tensor)
+                    out[bb2, a * g:b * g] = o[0]
+                else:
+                    k = cache.key_states[layer_idx][r, :kl]
+                    v = cache.value_states[layer_idx][r, :kl]
+                    if attn_backend.has_flashinfer:
+                        import flashinfer
+                        o = flashinfer.single_decode_with_kv_cache(
+                            q_loc[bb2], k, v, kv_layout="NHD", pos_encoding_mode="NONE",
+                            window_left=window_left, sm_scale=1.0)
+                    else:
+                        nqv, hdv = q_loc[bb2].shape
+                        gg = nqv // kvh_local
+                        qg = q_loc[bb2].view(kvh_local, gg, hdv).float()
+                        kf = k.permute(1, 0, 2).float(); vf = v.permute(1, 0, 2).float()
+                        sc = torch.bmm(qg, kf.transpose(-1, -2))
+                        S = k.shape[0]
+                        if 0 <= window_left < S - 1:
+                            sc[:, :, :S - (window_left + 1)] = float("-inf")
+                        o = torch.bmm(torch.softmax(sc, dim=-1), vf).reshape(nqv, hdv).to(q_loc.dtype)
+                    out[bb2, a * g:b * g] = o
+    if _nccl:
+        dist.all_reduce(out, op=dist.ReduceOp.SUM, group=ctx["draft_group"])
+    return out
+
+
+def _worker_draft_xattn_graph(ctx, mode, specs, full_lens, swa_lens, row_map, W, B, nq_global, total_kvh):
+    """Worker side of the graph-safe distributed drafter cross-attn (Phase 1b). Captures
+    (mode='capture') or replays (mode='replay') a W-step graph whose ONLY collectives are
+    the per-layer NCCL broadcast(q)+allreduce(partial) that rendezvous with the master's
+    draft graph. Local q_proj/MLP/head stay master-only (no worker match needed). specs is
+    the drafter layer order: list of (source_li, is_full, hd, nq, window). kv_lens/row_map
+    are per-round host lists copied into stable device buffers before replay (graph reads
+    them at replay time). The q/partial buffers are stable (graph-baked)."""
+    import torch.distributed as dist
+    from exllamav2.tp_graph import TPGraphRunner
+    dev = ctx["device"]; rank = ctx["rank"]
+    cache = ctx["cache"]
+    # Per-(W,B,specs) graph dict: multiple batch sizes coexist (a single slot would be
+    # overwritten by a later B's capture, leaving an earlier B's replay with graph=None).
+    graphs = ctx.setdefault("_draft_xattn_g", {})
+    key = (W, B, tuple(specs))
+    st = graphs.get(key)
+    if st is None:
+        # Build stable buffers + graph for this shape.
+        nl = len(specs)
+        q_buf = [torch.zeros(B, sp[3], sp[2], device=dev, dtype=torch.half) for sp in specs]
+        p_buf = [torch.zeros(B, sp[3], sp[2], device=dev, dtype=torch.half) for sp in specs]
+        kvl_full = torch.zeros(B, dtype=torch.int32, device=dev)
+        kvl_swa = torch.zeros(B, dtype=torch.int32, device=dev)
+        rmap = torch.zeros(B, dtype=torch.int32, device=dev)
+        geo_ranges = []
+        for sp in specs:
+            geo = ctx["cfg"].get_layer_attn_geometry(sp[0])
+            split = ctx["model"].tp_context.geometry_splits[geo]["kv"][0]
+            a = b = 0
+            for d, aa, bb in split:
+                if d == rank:
+                    a, b = aa, bb
+                    break
+            geo_ranges.append((a, b))
+
+        # Graph-safe local attention setup: INT8 FULL layers use the batched int8_decode
+        # (per-row device kv_len + row_map); fp16 SWA layers use a graph-mode FI paged
+        # wrapper over the LOCAL ring (BUG 103 fixed-buffer contract). No .item()/host
+        # indexing inside step_fn -- everything reads stable device buffers at replay.
+        from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
+        import flashinfer
+        from exllamav2 import attn_backend
+        workspace = attn_backend.FlashInferPaged._get_workspace(dev)
+        page = 128
+        attn_setup = []
+        for li_idx, sp in enumerate(specs):
+            source_li, is_full, hd, nq, window, tk = sp
+            a, b = geo_ranges[li_idx]
+            kvh_local = b - a
+            g = nq // tk if tk else 1
+            nq_loc = (b - a) * g
+            i8 = getattr(cache, "int8_primary", False) and source_li in getattr(cache, "kv_i8", {})
+            ent = {"a": a, "b": b, "g": g, "nq_loc": nq_loc, "i8": i8, "hd": hd,
+                   "kvh_local": kvh_local, "window": window}
+            if kvh_local > 0 and i8:
+                ki, vi, ks, vs = cache.kv_i8[source_li]
+                ent["depth"] = ki.shape[1]
+                ent["splits"] = max(8, min(256, ki.shape[1] // 512))
+                ent["kv"] = (ki, vi, ks, vs)
+            elif kvh_local > 0:
+                k = cache.key_states[source_li]; v = cache.value_states[source_li]
+                rows, ring, _, _ = k.shape
+                npages_row = ring // page
+                indptr = torch.zeros(B + 1, dtype=torch.int32, device=dev)
+                indices = torch.empty(B * npages_row, dtype=torch.int32, device=dev)
+                lpl = torch.zeros(B, dtype=torch.int32, device=dev)
+                wrap = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+                    workspace, "NHD", use_cuda_graph=True, backend="fa2",
+                    paged_kv_indptr_buffer=indptr, paged_kv_indices_buffer=indices,
+                    paged_kv_last_page_len_buffer=lpl)
+                ent.update({"wrap": wrap, "indptr": indptr, "indices": indices, "lpl": lpl,
+                            "page_ids": torch.arange(rows * npages_row, dtype=torch.int32, device=dev),
+                            "kpages": k.view(-1, page, kvh_local, hd),
+                            "vpages": v.view(-1, page, kvh_local, hd),
+                            "npages_row": npages_row})
+            attn_setup.append(ent)
+
+        def step_fn():
+            for s in range(W):
+                for li_idx, sp in enumerate(specs):
+                    e = attn_setup[li_idx]
+                    qb = q_buf[li_idx]; pb = p_buf[li_idx]
+                    dist.broadcast(qb, src=0, group=ctx["draft_group"])
+                    pb.zero_()
+                    if e["kvh_local"] > 0:
+                        a, b, g, nq_loc, hd = e["a"], e["b"], e["g"], e["nq_loc"], e["hd"]
+                        q_loc = qb[:, a * g:b * g, :].contiguous()
+                        if e["i8"]:
+                            ki, vi, ks, vs = e["kv"]
+                            splits = e["splits"]
+                            o = torch.empty(B, nq_loc, hd, device=dev, dtype=torch.half)
+                            po = torch.empty(B, splits, nq_loc, hd, device=dev, dtype=torch.float32)
+                            pl = torch.empty(B, splits, nq_loc, 2, device=dev, dtype=torch.float32)
+                            ext_c.int8_decode(q_loc, ki, vi, ks, vs, o, po, pl, kvl_full,
+                                              B, nq_loc, e["kvh_local"], splits, 1.0, hd, rmap)
+                            pb[:, a * g:b * g] = o
+                        else:
+                            out = e["wrap"].run(q_loc.view(B, nq_loc, hd), (e["kpages"], e["vpages"]))
+                            pb[:, a * g:b * g] = out.view(B, nq_loc, hd)
+                    dist.all_reduce(pb, op=dist.ReduceOp.SUM, group=ctx["draft_group"])
+
+        runner = TPGraphRunner(step_fn, dev, key, ctx["model"].tp_context)
+        runner.cache = cache
+        st = {"runner": runner, "q_buf": q_buf, "p_buf": p_buf,
+              "kvl_full": kvl_full, "kvl_swa": kvl_swa, "rmap": rmap,
+              "specs": specs, "attn_setup": attn_setup}
+        graphs[key] = st
+    # Per-round inputs into stable buffers (host -> device, outside the graph) + SWA plan.
+    st["kvl_full"].copy_(torch.tensor(full_lens[:B], dtype=torch.int32))
+    st["kvl_swa"].copy_(torch.tensor(swa_lens[:B], dtype=torch.int32))
+    st["rmap"].copy_(torch.tensor(row_map[:B], dtype=torch.int32))
+    page = 128
+    for e in st["attn_setup"]:
+        if e["kvh_local"] > 0 and not e["i8"]:
+            npr = e["npages_row"]
+            indptr = [0]; indices = []; lpl = []
+            for b2 in range(B):
+                l = max(1, int(swa_lens[b2]))
+                pv = (l + page - 1) // page
+                base = int(row_map[b2]) * npr
+                indices.extend(range(base, base + pv))
+                indptr.append(indptr[-1] + pv)
+                lpl.append(l - (pv - 1) * page)
+            e["indptr"].copy_(torch.tensor(indptr, dtype=torch.int32))
+            e["indices"][:len(indices)].copy_(torch.tensor(indices, dtype=torch.int32))
+            e["lpl"].copy_(torch.tensor(lpl, dtype=torch.int32))
+            e["wrap"].plan(
+                indptr=e["indptr"], indices=e["indices"][:len(indices)], last_page_len=e["lpl"],
+                num_qo_heads=e["nq_loc"], num_kv_heads=e["kvh_local"], head_dim=e["hd"],
+                page_size=page, pos_encoding_mode="NONE", window_left=e["window"],
+                logits_soft_cap=None, sm_scale=1.0,
+                q_data_type=torch.half, kv_data_type=torch.half)
+    if mode == "capture":
+        st["runner"].capture()
+    else:
+        st["runner"].graph.replay()
+    return None
 
 
 def _worker_kv_slice(ctx, layer_idx, start, end):
@@ -2259,6 +2495,121 @@ class TPProcessGroup:
             out = e["wrapper"].run(q_loc.view(B, nq_loc, e["hd"]), (e["kpages"], e["vpages"]))
             outs.append(out.view(B, nq_loc, e["hd"]))
         return torch.cat(outs, dim=1)
+
+    def draft_cross_attn_dist(self, q, layer_idx, kv_lens, window_left, nq_global, total_kvh, row_map=None):
+        """vLLM-style distributed cross-attn (eager fan-out): master broadcasts q, every rank
+        attends its LOCAL KV shard, NCCL allreduce combines tiny partials. No peer KV over
+        P2P. Mirrors forward_batch: fan out the command, run the same function on the master,
+        recv worker completion. The graph path uses the same NCCL ops captured per-rank."""
+        B = q.shape[0]
+        qm = q.to(self.master_ctx["device"]).contiguous()
+        args = (qm, layer_idx, list(kv_lens), window_left,
+                None if row_map is None else list(row_map), nq_global, total_kvh, B)
+        for device, w in sorted(self.workers.items()):
+            w.send("draft-xattn-dist", args)
+        with torch.cuda.stream(_compute_stream(self.master_ctx["device"])):
+            out = _worker_draft_xattn_dist(self.master_ctx, *args)
+        for device, w in sorted(self.workers.items()):
+            w.recv()
+        return out.to(q.device)
+
+    def draft_cross_attn_dist_graph(self, q, layer_idx, q_buf, p_buf, kvl, rmap,
+                                    nq_global, total_kvh, B, window_left):
+        """Graph-safe distributed cross-attn for the master draft graph (Phase 1b). NCCL
+        broadcast q (workers receive), master attends its LOCAL rank-0 KV shard into the
+        zero-padded partial, NCCL allreduce SUM combines with the workers' partials (their
+        matching graph rendezvous here). q_buf/p_buf/kvl/rmap are stable graph-baked buffers.
+        Returns the combined (B, nq_global, hd). No peer KV over P2P."""
+        import torch.distributed as dist
+        from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
+        from exllamav2 import attn_backend
+        dev = q.device
+        cache = self.cache
+        hd = q.shape[-1]
+        q_buf.copy_(q.view(B, nq_global, hd))
+        dist.broadcast(q_buf, src=0, group=self.master_ctx["draft_group"])
+        p_buf.zero_()
+        geo = self.config.get_layer_attn_geometry(layer_idx)
+        split = self.model.tp_context.geometry_splits[geo]["kv"][0]
+        a = b = 0
+        for d, aa, bb in split:
+            if d == 0:
+                a, b = aa, bb
+                break
+        kvh_local = b - a
+        if kvh_local > 0:
+            g = nq_global // total_kvh
+            nq_loc = (b - a) * g
+            q_loc = q_buf[:, a * g:b * g, :].contiguous()
+            i8 = getattr(cache, "int8_primary", False) and layer_idx in getattr(cache, "kv_i8", {})
+            if i8:
+                ki, vi, ks, vs = cache.kv_i8[layer_idx]
+                splits = max(8, min(256, ki.shape[1] // 512))
+                o = torch.empty(B, nq_loc, hd, device=dev, dtype=torch.half)
+                po = torch.empty(B, splits, nq_loc, hd, device=dev, dtype=torch.float32)
+                pl = torch.empty(B, splits, nq_loc, 2, device=dev, dtype=torch.float32)
+                ext_c.int8_decode(q_loc, ki, vi, ks, vs, o, po, pl, kvl,
+                                  B, nq_loc, kvh_local, splits, 1.0, hd, rmap)
+                p_buf[:, a * g:b * g] = o
+            else:
+                # fp16 SWA: graph-mode FI paged wrapper over the LOCAL ring (master rank 0).
+                ent = self._dist_swa_wrap.get((layer_idx, B))
+                out = ent["wrap"].run(q_loc.view(B, nq_loc, hd), (ent["kpages"], ent["vpages"]))
+                p_buf[:, a * g:b * g] = out.view(B, nq_loc, hd)
+        dist.all_reduce(p_buf, op=dist.ReduceOp.SUM, group=self.master_ctx["draft_group"])
+        return p_buf
+
+    def build_dist_swa_wrap(self, layer_idx, nq_global, total_kvh, dev, workspace, B, page=128):
+        """Master rank-0 graph-mode FI paged wrapper over its LOCAL fp16 SWA ring (Phase 1b)."""
+        import flashinfer
+        if not hasattr(self, "_dist_swa_wrap"):
+            self._dist_swa_wrap = {}
+        k = self.cache.key_states[layer_idx]; v = self.cache.value_states[layer_idx]
+        rows, ring, kvh_local, hd = k.shape
+        geo = self.config.get_layer_attn_geometry(layer_idx)
+        split = self.model.tp_context.geometry_splits[geo]["kv"][0]
+        a = b = 0
+        for d, aa, bb in split:
+            if d == 0:
+                a, b = aa, bb
+                break
+        g = nq_global // total_kvh
+        nq_loc = (b - a) * g
+        npages_row = ring // page
+        indptr = torch.zeros(B + 1, dtype=torch.int32, device=dev)
+        indices = torch.empty(B * npages_row, dtype=torch.int32, device=dev)
+        lpl = torch.zeros(B, dtype=torch.int32, device=dev)
+        wrap = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            workspace, "NHD", use_cuda_graph=True, backend="fa2",
+            paged_kv_indptr_buffer=indptr, paged_kv_indices_buffer=indices,
+            paged_kv_last_page_len_buffer=lpl)
+        ent = {"wrap": wrap, "indptr": indptr, "indices": indices, "lpl": lpl,
+               "page_ids": torch.arange(rows * npages_row, dtype=torch.int32, device=dev),
+               "kpages": k.view(-1, page, b - a, hd), "vpages": v.view(-1, page, b - a, hd),
+               "npages_row": npages_row, "nq_loc": nq_loc, "kvh_local": b - a, "hd": hd,
+               "a": a, "b": b, "g": g}
+        self._dist_swa_wrap[(layer_idx, B)] = ent
+        return ent
+
+    def plan_dist_swa_wrap(self, layer_idx, swa_lens, row_map, window_left, page=128):
+        ent = self._dist_swa_wrap[(layer_idx, len(swa_lens))]
+        npr = ent["npages_row"]
+        indptr = [0]; indices = []; lpl = []
+        for b2 in range(len(swa_lens)):
+            l = max(1, int(swa_lens[b2]))
+            pv = (l + page - 1) // page
+            base = int(row_map[b2]) * npr
+            indices.extend(range(base, base + pv))
+            indptr.append(indptr[-1] + pv)
+            lpl.append(l - (pv - 1) * page)
+        ent["indptr"].copy_(torch.tensor(indptr, dtype=torch.int32))
+        ent["indices"][:len(indices)].copy_(torch.tensor(indices, dtype=torch.int32))
+        ent["lpl"].copy_(torch.tensor(lpl, dtype=torch.int32))
+        ent["wrap"].plan(
+            indptr=ent["indptr"], indices=ent["indices"][:len(indices)], last_page_len=ent["lpl"],
+            num_qo_heads=ent["nq_loc"], num_kv_heads=ent["kvh_local"], head_dim=ent["hd"],
+            page_size=page, pos_encoding_mode="NONE", window_left=window_left,
+            logits_soft_cap=None, sm_scale=1.0, q_data_type=torch.half, kv_data_type=torch.half)
 
     def draft_cross_attn(self, q, layer_idx, kv_lens, window_left, nq_global, total_kvh, row_map=None):
         """No-shadow distributed drafter cross-attention. q (B, nq_global, hd) RoPE'd on

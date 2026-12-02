@@ -585,6 +585,18 @@ class Gemma4AssistantDrafter:
         sin, cos = self._get_rope()[layer.rope_index]
         ext_c.rope_(q, sin, cos, pos, nq, hd, none_tensor, True)
 
+        # vLLM-style distributed cross-attn (opt-in EXL2_MTP_DIST_XATTN=1): workers attend
+        # their LOCAL KV shard, NCCL combines tiny partials -- no peer KV over P2P. Eager
+        # fan-out path; the graph path captures the same NCCL ops per-rank (Phase 1b).
+        if (os.environ.get("EXL2_MTP_DIST_XATTN", "0") != "0"
+                and hasattr(self.target, "draft_cross_attn_dist")):
+            if layer.is_full:
+                li, kl, wl, tk = self.t_last_full, self.kv_full_len, -1, self.num_global_kv_heads
+            else:
+                li, kl, wl, tk = self.t_last_swa, self.kv_swa_len, self.sliding_window - 1, self.num_kv_heads
+            out = self.target.draft_cross_attn_dist(q.view(1, nq, hd), li, [kl], wl, nq, tk)
+            return self._lin(out.view(1, 1, nq * hd), layer.o_proj)
+
         # No-shadow graph-safe cross-attention (MP): master attends each rank's
         # IPC-mapped KV slice IN PLACE via P2P (int8_decode/FI) -- capturable, no pipe,
         # no gathered shadow.
@@ -1122,6 +1134,14 @@ class Gemma4AssistantDrafter:
         run()'s addresses stay stable (the target's BUG 103 graph contract)."""
         page = 128
         ent = self._b_graphs[B]
+        if ent.get("dist"):
+            # Distributed graph: per-row kv lengths into stable device buffers + master
+            # rank-0 SWA FI plan (host, outside graph). Workers re-plan on the replay cmd.
+            ent["kvl_full"].copy_(torch.tensor(full_lens, dtype = torch.int32))
+            ent["kvl_swa"].copy_(torch.tensor(swa_lens, dtype = torch.int32))
+            ent["rowmap"].copy_(torch.tensor(self._b_rows, dtype = torch.int32))
+            self.target.plan_dist_swa_wrap(self.t_last_swa, swa_lens, self._b_rows, self.sliding_window - 1)
+            return
         if ent.get("ipc"):
             # No-shadow IPC graph: the FULL layer's int8_decode reads per-row lengths +
             # the logical->physical row map from persistent device buffers; the fp16 SWA
@@ -1181,7 +1201,19 @@ class Gemma4AssistantDrafter:
         q = _head_rmsnorm(q, layer.q_norm, self.rms_norm_eps)
         sin, cos = self._get_rope()[layer.rope_index]
         ext_c.rope_(q, sin, cos, -1, nq, hd, ent["pos"], True)
-        if ent.get("ipc"):
+        if ent.get("dist"):
+            # vLLM-style distributed cross-attn (batch): NCCL broadcast q + master local
+            # rank-0 partial + NCCL allreduce; workers' matching draft-xattn graph rendezvous
+            # here on the dedicated draft communicator. KV stays local (no P2P KV read).
+            source_li = self.t_last_full if layer.is_full else self.t_last_swa
+            tk = self.num_global_kv_heads if layer.is_full else self.num_kv_heads
+            kvl = ent["kvl_full"] if layer.is_full else ent["kvl_swa"]
+            wl = -1 if layer.is_full else self.sliding_window - 1
+            out = self.target.draft_cross_attn_dist_graph(
+                q.view(B, nq, hd), source_li, ent["dist_q"][layer.layer_idx],
+                ent["dist_p"][layer.layer_idx], kvl, ent["rowmap"], nq, tk, B, wl)
+            a = self._lin(out.view(B, 1, nq * hd), layer.o_proj)
+        elif ent.get("ipc"):
             # No-shadow graph-safe: FULL source layer INT8 (int8_decode over peer k8,
             # per-row lengths + row map from device buffers); SWA source layer fp16
             # (FI paged decode over peer ring pages). Both capturable, no shadow.
@@ -1235,6 +1267,8 @@ class Gemma4AssistantDrafter:
         if ent is not None:
             return ent
         _ipc = self._ipc_graph_ok()
+        _dist = (os.environ.get("EXL2_MTP_DIST_XATTN", "0") != "0"
+                 and hasattr(self.target, "draft_cross_attn_dist_graph"))
         if B in self._b_graph_failed or (not _ipc and self._b_st is None):
             return None
         try:
@@ -1290,7 +1324,8 @@ class Gemma4AssistantDrafter:
             with torch.inference_mode(False):
                 ent = {
                     "graph": None,
-                    "ipc": _ipc,
+                    "ipc": _ipc and not _dist,
+                    "dist": _dist,
                     "full": None if (i8p or _ipc) else mk_entry(kf.shape[1] // page),
                     "swa": None if _ipc else mk_entry(ks.shape[1] // page),
                     "state": torch.empty((B, 1, H), dtype = torch.half, device = dev),
@@ -1298,7 +1333,19 @@ class Gemma4AssistantDrafter:
                     "ids": torch.empty((B, W), dtype = torch.long, device = dev),
                     "pos": torch.zeros((B,), dtype = torch.int32, device = dev),
                 }
-                if _ipc:
+                if _dist:
+                    ent["dist_q"] = [torch.zeros(B, L.num_q_heads, L.head_dim, dtype = torch.half, device = dev) for L in self.layers]
+                    ent["dist_p"] = [torch.zeros(B, L.num_q_heads, L.head_dim, dtype = torch.half, device = dev) for L in self.layers]
+                    ent["kvl_full"] = torch.zeros(B, dtype = torch.int32, device = dev)
+                    ent["kvl_swa"] = torch.zeros(B, dtype = torch.int32, device = dev)
+                    ent["rowmap"] = torch.zeros(B, dtype = torch.int32, device = dev)
+                    self.target.build_dist_swa_wrap(
+                        self.t_last_swa, self.num_q_heads, self.num_kv_heads, dev, workspace, B)
+                    ent["dist_specs"] = [(self.t_last_full if L.is_full else self.t_last_swa,
+                                          L.is_full, L.head_dim, L.num_q_heads,
+                                          -1 if L.is_full else self.sliding_window - 1,
+                                          self.num_global_kv_heads if L.is_full else self.num_kv_heads) for L in self.layers]
+                elif _ipc:
                     ent["kvl_full"] = torch.zeros(B, dtype = torch.int32, device = dev)
                     ent["rowmap"] = torch.zeros(B, dtype = torch.int32, device = dev)
                     ent["swa_ipc"] = self.target.build_xattn_swa_graph(
@@ -1332,6 +1379,16 @@ class Gemma4AssistantDrafter:
                             tok = self._lin(x, self.head).argmax(dim = -1)
                         ent["ids"][:, k:k + 1].copy_(tok)
 
+                if _dist:
+                    _fl = [max(1, x) for x in self._b_full_lens]
+                    _sl = [max(1, x) for x in self._b_swa_lens]
+                    ent["kvl_full"].copy_(torch.tensor(_fl, dtype = torch.int32))
+                    ent["kvl_swa"].copy_(torch.tensor(_sl, dtype = torch.int32))
+                    ent["rowmap"].copy_(torch.tensor(self._b_rows, dtype = torch.int32))
+                    self.target.plan_dist_swa_wrap(self.t_last_swa, _sl, self._b_rows, self.sliding_window - 1)
+                    for d, w in sorted(self.target.workers.items()):
+                        w.send("draft-xattn-graph", ("capture", ent["dist_specs"], _fl, _sl,
+                                                     list(self._b_rows), W, B, self.num_q_heads, self.num_kv_heads))
                 with torch.cuda.device(dev):
                     s = torch.cuda.Stream(dev)
                     s.wait_stream(torch.cuda.current_stream(dev))
@@ -1343,8 +1400,11 @@ class Gemma4AssistantDrafter:
                     with torch.cuda.graph(g, pool = torch.cuda.graph_pool_handle()):
                         window_fn()
                 ent["graph"] = g
+                if _dist:
+                    for d, w in sorted(self.target.workers.items()):
+                        w.recv()
             print(f"[mtp-drafter] captured {W}-step batch draft window graph (B={B}, "
-                  f"FI paged decode, GPU embed)", flush = True)
+                  f"{'dist NCCL' if _dist else 'FI paged decode'}, GPU embed)", flush = True)
             return ent
         except Exception as e:
             self._b_graph_failed.add(B)
@@ -1368,7 +1428,17 @@ class Gemma4AssistantDrafter:
         if w.device != self.dev:
             w = w.to(self.dev, non_blocking = True)
         ent["state"].copy_(_rmsnorm(state, w, self.t_final_norm.variance_epsilon))
+        if ent.get("dist"):
+            _fl = [max(1, x) for x in self._b_full_lens]
+            _sl = [max(1, x) for x in self._b_swa_lens]
+            for d, w in sorted(self.target.workers.items()):
+                w.send("draft-xattn-graph", ("replay", ent["dist_specs"], _fl, _sl,
+                                             list(self._b_rows), self.num_draft_tokens, B,
+                                             self.num_q_heads, self.num_kv_heads))
         ent["graph"].replay()
+        if ent.get("dist"):
+            for d, w in sorted(self.target.workers.items()):
+                w.recv()
         return ent["ids"].cpu()                          # (B, window)
 
     # ------------------------------------------------------------------ draft graph (FI)
@@ -1402,6 +1472,14 @@ class Gemma4AssistantDrafter:
         the captured run()'s addresses stable (the target's BUG 103 graph contract).
         """
         page = 128
+        if getattr(self, "_g_dist", False):
+            # Distributed graph: per-round kv lengths into stable device buffers + master
+            # rank-0 SWA FI plan (host, outside the graph). Workers re-plan on replay cmd.
+            self._g_kvl_full.fill_(full_len)
+            self._g_kvl_swa.fill_(swa_len)
+            self._g_rmap.fill_(0)
+            self.target.plan_dist_swa_wrap(self.t_last_swa, [swa_len], [0], self.sliding_window - 1)
+            return
         if getattr(self, "_g_ipc", False):
             # No-shadow IPC graph: the FULL layer's int8_decode reads its kv length from
             # a persistent device buffer; the fp16 SWA layer's per-rank FI paged wrappers
@@ -1451,7 +1529,19 @@ class Gemma4AssistantDrafter:
         q = _head_rmsnorm(q, layer.q_norm, self.rms_norm_eps)
         sin, cos = self._get_rope()[layer.rope_index]
         ext_c.rope_(q, sin, cos, -1, nq, hd, self._g_pos, True)
-        if getattr(self, "_g_ipc", False):
+        if getattr(self, "_g_dist", False):
+            # vLLM-style distributed cross-attn (Phase 1b): NCCL broadcast q + master local
+            # rank-0 partial + NCCL allreduce; workers' matching draft-xattn graph rendezvous
+            # here. KV stays local on every rank (no P2P KV read).
+            source_li = self.t_last_full if layer.is_full else self.t_last_swa
+            tk = self.num_global_kv_heads if layer.is_full else self.num_kv_heads
+            kvl = self._g_kvl_full if layer.is_full else self._g_kvl_swa
+            wl = -1 if layer.is_full else self.sliding_window - 1
+            out = self.target.draft_cross_attn_dist_graph(
+                q.view(1, nq, hd), source_li, self._g_dist_q[layer.layer_idx],
+                self._g_dist_p[layer.layer_idx], kvl, self._g_rmap, nq, tk, 1, wl)
+            a = self._lin(out.view(1, 1, nq * hd), layer.o_proj)
+        elif getattr(self, "_g_ipc", False):
             # No-shadow graph-safe: FULL source layer is INT8 (int8_decode over peer k8,
             # kv length from a persistent device buffer); SWA source layer is fp16 (FI
             # paged decode over peer ring pages). Both capturable, no host work, no shadow.
@@ -1523,7 +1613,15 @@ class Gemma4AssistantDrafter:
             W = self.num_draft_tokens
             page = 128
             self._ensure_gpu_embed()
-            self._g_ipc = _ipc
+            _dist = (os.environ.get("EXL2_MTP_DIST_XATTN", "0") != "0"
+                     and hasattr(self.target, "draft_cross_attn_dist_graph"))
+            self._g_dist = _dist
+            self._g_ipc = _ipc and not _dist
+            _dist_specs = [(self.t_last_full if L.is_full else self.t_last_swa,
+                            L.is_full, L.head_dim, L.num_q_heads,
+                            -1 if L.is_full else self.sliding_window - 1,
+                            self.num_global_kv_heads if L.is_full else self.num_kv_heads) for L in self.layers]
+            self._dist_specs = _dist_specs
             if _ipc:
                 kf = vf = ks = vs = None
             else:
@@ -1562,6 +1660,14 @@ class Gemma4AssistantDrafter:
                 self._g_id_in = torch.empty((1, 1), dtype = torch.long, device = dev)
                 self._g_ids = torch.empty((1, W), dtype = torch.long, device = dev)
                 self._g_pos = torch.zeros((1,), dtype = torch.int32, device = dev)
+                if _dist:
+                    self._g_dist_q = [torch.zeros(1, L.num_q_heads, L.head_dim, dtype = torch.half, device = dev) for L in self.layers]
+                    self._g_dist_p = [torch.zeros(1, L.num_q_heads, L.head_dim, dtype = torch.half, device = dev) for L in self.layers]
+                    self._g_kvl_full = torch.zeros(1, dtype = torch.int32, device = dev)
+                    self._g_kvl_swa = torch.zeros(1, dtype = torch.int32, device = dev)
+                    self._g_rmap = torch.zeros(1, dtype = torch.int32, device = dev)
+                    self.target.build_dist_swa_wrap(
+                        self.t_last_swa, self.num_q_heads, self.num_kv_heads, dev, workspace, 1)
                 if _ipc:
                     self._g_kvl_full = torch.zeros(1, dtype = torch.int32, device = dev)
                     self._g_swa_ipc = self.target.build_xattn_swa_graph(
@@ -1596,6 +1702,16 @@ class Gemma4AssistantDrafter:
                         tok = self._lin(x, self.head).argmax(dim = -1)
                     self._g_ids[:, k:k + 1].copy_(tok)
 
+            if _dist:
+                # Trigger workers to capture their matching W-step cross-attn graph; its
+                # NCCL broadcast/allreduce rendezvous with this master graph's cross-attn
+                # ops during the 3 warmup + capture passes below (same op count/order).
+                _fl = [max(1, self.kv_full_len)]; _sl = [max(1, self.kv_swa_len)]; _rm = [0]
+                self._g_kvl_full.fill_(_fl[0]); self._g_kvl_swa.fill_(_sl[0]); self._g_rmap.fill_(0)
+                self.target.plan_dist_swa_wrap(self.t_last_swa, _sl, _rm, self.sliding_window - 1)
+                for d, w in sorted(self.target.workers.items()):
+                    w.send("draft-xattn-graph", ("capture", _dist_specs, _fl, _sl, _rm,
+                                                 W, 1, self.num_q_heads, self.num_kv_heads))
             with torch.cuda.device(dev):
                 s = torch.cuda.Stream(dev)
                 s.wait_stream(torch.cuda.current_stream(dev))
@@ -1607,8 +1723,11 @@ class Gemma4AssistantDrafter:
                 with torch.cuda.graph(g, pool = torch.cuda.graph_pool_handle()):
                     window_fn()
             self._draft_graph = g
+            if _dist:
+                for d, w in sorted(self.target.workers.items()):
+                    w.recv()
             print(f"[mtp-drafter] captured {W}-step draft window graph "
-                  f"(FI paged decode, GPU embed)", flush = True)
+                  f"({'dist NCCL' if _dist else 'FI paged decode'}, GPU embed)", flush = True)
         except Exception as e:
             self._graph_failed = True
             self._draft_graph = None
@@ -1634,7 +1753,17 @@ class Gemma4AssistantDrafter:
         # First step consumes the target's FINAL-NORMED state; later steps consume the
         # post-projected state the graph itself chains on-device.
         self._g_state.copy_(self._target_final_norm(state))
+        if getattr(self, "_g_dist", False):
+            # Workers replay their matching cross-attn graph; NCCL rendezvous with this
+            # master graph replay. Per-round lens/row_map sent host-side (outside graph).
+            _fl = [max(1, self.kv_full_len)]; _sl = [max(1, self.kv_swa_len)]; _rm = [0]
+            for d, w in sorted(self.target.workers.items()):
+                w.send("draft-xattn-graph", ("replay", self._dist_specs, _fl, _sl, _rm,
+                                             self.num_draft_tokens, 1, self.num_q_heads, self.num_kv_heads))
         self._draft_graph.replay()
+        if getattr(self, "_g_dist", False):
+            for d, w in sorted(self.target.workers.items()):
+                w.recv()
         return self._g_ids.cpu()                         # (1, window)
 
     def _probe_hidden(self, last_token, last_state, pos):
