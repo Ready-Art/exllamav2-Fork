@@ -732,7 +732,7 @@ def _worker_draft_xattn(ctx, q, layer_idx, kv_lens, window_left, nq_global, tota
     its kv-head shard, returns the partial output (B, nq_local, hd) on CPU. The master
     concatenates rank partials along the head axis. q is (B, nq_global, hd), RoPE'd."""
     from exllamav2 import attn_backend
-    from exllamav2.ext import exllamav2_ext as ext_c
+    from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
     cache = ctx["cache"]; rank = ctx["rank"]; dev = ctx["device"]
     q = q.to(dev)
     B, _, hd = q.shape
