@@ -548,6 +548,23 @@ class ExLlamaV2MLP(ExLlamaV2Module):
             return out_full.view(batch_size, q_len, out_full.shape[-1])
 
         if ctx.seqpar and ctx.decode_repl and q_len <= 32:
+            if getattr(self, "_down_rs_row", False) or getattr(self, "_down_row_repl", False):
+                # Row-parallel down (DOWN_RS / ROW_REPL) in decode_repl: the row GEMM runs
+                # on this rank's activation shard and yields a FULL-hidden partial, so it
+                # is ALLREDUCED to full width (not allgathered as an RS shard -- that was
+                # the [1,1504] vs [5888] shape crash when DOWN_RS defaulted ON). Post-norm
+                # full-width + full residual, mirroring the o_proj O_RS decode_repl path.
+                if loras:
+                    raise NotImplementedError(
+                        "LoRA is not supported with EXL2_TP_DOWN_RS / EXL2_TP_ROW_REPL_DOWN "
+                        "row-parallel down_proj; use the default column-parallel down layout")
+                partial = self.down_proj.forward(outputs[0], loras = loras)
+                out_full = ctx.all_reduce_hidden(partial, "__down_rs__")
+                if self.post_layernorm is not None:
+                    out_full = self.post_layernorm.forward(out_full)
+                if self.has_residual:
+                    out_full = out_full + residual
+                return out_full.view(batch_size, q_len, out_full.shape[-1])
             # decode_repl: gather the down RS output shard to FULL width, post-norm
             # full-width (no stat all_reduce), add the full residual. Mirrors attn.py.
             outputs = ctx.allgather(1, outputs, BROADCAST_ID, BROADCAST_ID)
