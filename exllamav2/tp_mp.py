@@ -432,7 +432,14 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 # or None when host allocation fails (parent skips the offload).
                 row, pos, wb, entry_id = args
                 try:
-                    flat, meta = _pack_row_offload(ctx, row, pos, wb)
+                    # MTP bandwidth priority: background offload D2H runs on a
+                    # LOW-priority CUDA stream so it yields to MTP draft/verify
+                    # compute + gather/P2P/NCCL collectives when they overlap (the
+                    # eviction is background; the decode round is latency-critical).
+                    _os = _offload_stream(ctx["device"])
+                    with torch.cuda.stream(_os):
+                        flat, meta = _pack_row_offload(ctx, row, pos, wb)
+                    _os.synchronize()
                     # PAGEABLE storage. A pinned .clone() stays page-locked:
                     # unswappable, and torch's caching host allocator retains freed
                     # pinned blocks, so cap eviction never returns RAM to the OS.
@@ -618,6 +625,24 @@ def _worker_head_rows(ctx, ids):
     with torch.inference_mode():
         rows = w[(gids - a).to(w.device)].detach().cpu()
     return (gids, rows)
+
+
+_OFFLOAD_STREAMS = {}
+
+
+def _offload_stream(dev):
+    """Low-priority CUDA stream for background prompt-cache offload D2H, so MTP
+    draft/verify compute + collectives (default/higher priority) win PCIe/copy
+    scheduling when they overlap. Cached per device."""
+    s = _OFFLOAD_STREAMS.get(dev)
+    if s is None:
+        try:
+            lo, _hi = torch.cuda.get_stream_priority_range()
+        except Exception:
+            lo = 0
+        s = torch.cuda.Stream(device=dev, priority=lo)
+        _OFFLOAD_STREAMS[dev] = s
+    return s
 
 
 def _draft_head_shard_from_ckpt(draft_dir, a, b):
