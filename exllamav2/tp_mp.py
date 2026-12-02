@@ -164,13 +164,15 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
             if cmd == "forward":
                 # args: (input_ids, past_len, seq_len, batch_size, last_id_only,
                 #        graph_verify, return_row_states[, return_row_aux])
-                result = _worker_forward(ctx, *args)
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    result = _worker_forward(ctx, *args)
                 conn.send(("ok", result))
             elif cmd == "forward-state":
                 # MTP: args: (input_ids, last_id_only, cpu_logits[, return_row_aux]).
                 # Fan-out collective: every rank runs its slice; only rank 0 returns
                 # (logits, last_state[, aux]). DFlash aux shards come from every rank.
-                result = _worker_forward_state(ctx, *args)
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    result = _worker_forward_state(ctx, *args)
                 conn.send(("ok", result))
             elif cmd == "set-aux-taps":
                 # DFlash: the module indices whose input residual is captured on
@@ -295,7 +297,8 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 # last_id_only, graph_verify, return_row_states). The per-row lists are
                 # the master's authoritative bookkeeping; the ring prep inside
                 # forward_tp_batch mutates window_begs identically on every rank.
-                result = _worker_forward_batch(ctx, *args)
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    result = _worker_forward_batch(ctx, *args)
                 conn.send(("ok", result))
             elif cmd == "forward-row":
                 # Eager prefill chunk into ONE cache row (row view): (row, input_ids,
@@ -625,6 +628,26 @@ def _worker_head_rows(ctx, ids):
     with torch.inference_mode():
         rows = w[(gids - a).to(w.device)].detach().cpu()
     return (gids, rows)
+
+
+_COMPUTE_STREAMS = {}
+
+
+def _compute_stream(dev):
+    """High-priority CUDA stream for MTP/decode forward compute (verify, draft,
+    base decode), so it wins GPU/copy scheduling over background offload (low
+    priority) and other best-effort work. Cached per device. The whole forward
+    runs on this one stream (graph replay + P2P collectives included) so epochs
+    stay consistent."""
+    s = _COMPUTE_STREAMS.get(dev)
+    if s is None:
+        try:
+            _lo, hi = torch.cuda.get_stream_priority_range()
+        except Exception:
+            hi = -1
+        s = torch.cuda.Stream(device=dev, priority=hi)
+        _COMPUTE_STREAMS[dev] = s
+    return s
 
 
 _OFFLOAD_STREAMS = {}
@@ -1835,8 +1858,9 @@ class TPProcessGroup:
         """
         for device, w in sorted(self.workers.items()):
             w.send("forward-state", (input_ids, last_id_only, cpu_logits, return_row_aux))
-        out = _worker_forward_state(self.master_ctx, input_ids, last_id_only, cpu_logits,
-                                    return_row_aux)
+        with torch.cuda.stream(_compute_stream(self.master_ctx["device"])):
+            out = _worker_forward_state(self.master_ctx, input_ids, last_id_only, cpu_logits,
+                                        return_row_aux)
         worker_aux = [w.recv() for _, w in sorted(self.workers.items())]
         if return_row_aux and out is not None:
             logits, state, aux0 = out
@@ -2608,9 +2632,10 @@ class TPProcessGroup:
                                graph_verify, return_row_states, return_row_aux))
 
         # Master's own share, overlapped with the workers.
-        logits = _worker_forward(self.master_ctx, input_ids, past_len, seq_len,
-                                 batch_size, last_id_only, graph_verify, return_row_states,
-                                 return_row_aux)
+        with torch.cuda.stream(_compute_stream(self.master_ctx["device"])):
+            logits = _worker_forward(self.master_ctx, input_ids, past_len, seq_len,
+                                     batch_size, last_id_only, graph_verify, return_row_states,
+                                     return_row_aux)
 
         # Collect the workers' replies so their errors surface here rather than as a hang.
         worker_out = [w.recv() for _, w in sorted(self.workers.items())]
@@ -2650,9 +2675,10 @@ class TPProcessGroup:
         for device, w in sorted(self.workers.items()):
             w.send("forward-batch", (input_ids, seq_lens, list(wb_rows), row_map,
                                      last_id_only, graph_verify, return_row_states))
-        out = _worker_forward_batch(self.master_ctx, input_ids, seq_lens,
-                                    wb_rows, row_map,
-                                    last_id_only, graph_verify, return_row_states)
+        with torch.cuda.stream(_compute_stream(self.master_ctx["device"])):
+            out = _worker_forward_batch(self.master_ctx, input_ids, seq_lens,
+                                        wb_rows, row_map,
+                                        last_id_only, graph_verify, return_row_states)
         for device, w in sorted(self.workers.items()):
             w.recv()
         return out
