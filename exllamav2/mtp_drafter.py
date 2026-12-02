@@ -1021,6 +1021,7 @@ class Gemma4AssistantDrafter:
         probe = use_sparse and self.sparse.should_probe()
         graph = None
         if (window == self.num_draft_tokens and B not in self._b_graph_failed
+                and not self._tp_head
                 and os.environ.get("EXL2_MTP_DRAFT_GRAPH", "0") == "1"):
             graph = self._ensure_draft_graph_batch(B)
             if graph is not None and probe:
