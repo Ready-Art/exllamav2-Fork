@@ -3,7 +3,9 @@ trigger sparse-head activation (>=4096 observed tokens). Measures gen t/s."""
 import json, os, sys, time, urllib.request
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 5000
-MODEL = "Behemoth-123B-v3-EXL25-4U-HAD-AWQ-HB16"
+# Must match the served model name (the quant directory name). Override with
+# EAGLE_MODEL when the checkpoint dir is named differently.
+MODEL = os.environ.get("EAGLE_MODEL", "Behemoth-123B-v3-EXL25-4U-HAD-AWQ-HB16")
 GEN = int(sys.argv[2]) if len(sys.argv) > 2 else 400
 LONG = (len(sys.argv) > 3 and sys.argv[3] == "long")
 KEY = os.environ.get("API_KEY", "")

@@ -34,10 +34,10 @@ Licensed under the same MIT license as upstream; all original credit to
   weights, sparse draft head, prompt-cache RAM offload, and the priority scheduler with
   mid-prefill preemption — all verified on a real EXL2.5 quantized checkpoint (greedy parity
   vs plain decode at B=1; see [Qwen3.8-27B](#qwen38-27b--qwen35-hybrid-backbone)).
-  **Behemoth-123B-v3** (Mistral Medium 3.5 architecture — dense 128B, 96 query / 8 KV heads,
+  **Behemoth-128B-v3** (Mistral Medium 3.5 architecture — dense 128B, 96 query / 8 KV heads,
   head_dim 128, YaRN rope) is **supported on EXL2.5**: conversion (`-x25u` uniform fast lane),
   MP tensor parallel, and INT8 KV cache are verified on a real
-  `Behemoth-123B-v3-EXL25-4U-HAD-AWQ-HB16` checkpoint on 4× RTX 3090 — YaRN bit-exact against
+  `Behemoth-128B-v3-EXL25-4U-HAD-AWQ-HB16` checkpoint on 4× RTX 3090 — YaRN bit-exact against
   transformers, single-GPU parity vs HF fp32, and MP 2/4-rank greedy parity. The
   **EAGLE drafter** (`draft_mode: eagle`, Mistral-native fp8 checkpoint) loads and runs on the
   MP path, but its speculative acceptance on this finetune is **still being debugged** — expect
@@ -164,7 +164,7 @@ MTP drafter (939 MB): [google/gemma-4-31B-it-assistant](https://huggingface.co/g
 | **Qwen3.8-27B support** | Text-only hybrid backbone: gated delta net (linear attention) + output-gated full attention, TP/MP. **Fully supported**: fused GDN delta-scan CUDA kernel, hybrid MP CUDA graphs, built-in MTP with batch 1–4, INT8 KV (target + drafter), INT8 drafter weights, sparse draft head, prompt-cache RAM offload with hybrid GDN state, priority scheduler + mid-prefill preemption. Verified on a real EXL2.5 checkpoint (B=1 greedy parity vs plain decode). See [Qwen3.8-27B](#qwen38-27b--qwen35-hybrid-backbone). |
 | **Qwen3.8-Flash-Next support (not yet implemented)** | Planned: text-only `qwen4_exp` — 4-stream hyper-connections, gated delta net + QSA indexed sparse attention, 512-expert MoE + sigmoid shared expert, PLE hashed n-gram embeddings, built-in MTP. **Not yet implemented in this release.** |
 | **Gemma-4-26B-A4B support (not yet implemented)** | Planned: Gemma-4 attention (SWA hd256 / full hd512 `k_eq_v`) plus a parallel per-layer MoE block (128 experts top-8, dense MLP branch). **Not yet implemented in this release.** |
-| **Behemoth-123B-v3 support (Mistral Medium 3.5)** | Text-only dense 128B `MistralForCausalLM`: 96 query / 8 KV heads, head_dim 128, YaRN rope (`rope_parameters`, factor 64, beta_fast 4). **Supported on EXL2.5** — conversion (`-x25u` uniform fast lane), MP tensor parallel, INT8 KV cache at head_dim 128. Verified on a real `Behemoth-123B-v3-EXL25-4U-HAD-AWQ-HB16` checkpoint (4× RTX 3090): YaRN bit-exact vs transformers, single-GPU parity vs HF fp32, MP 2/4-rank greedy parity. EAGLE drafter (`draft_mode: eagle`) loads and runs; speculative acceptance on this finetune is still being debugged. |
+| **Behemoth-128B-v3 support (Mistral Medium 3.5)** | Text-only dense 128B `MistralForCausalLM`: 96 query / 8 KV heads, head_dim 128, YaRN rope (`rope_parameters`, factor 64, beta_fast 4). **Supported on EXL2.5** — conversion (`-x25u` uniform fast lane), MP tensor parallel, INT8 KV cache at head_dim 128. Verified on a real `Behemoth-128B-v3-EXL25-4U-HAD-AWQ-HB16` checkpoint (4× RTX 3090): YaRN bit-exact vs transformers, single-GPU parity vs HF fp32, MP 2/4-rank greedy parity. EAGLE drafter (`draft_mode: eagle`) loads and runs; speculative acceptance on this finetune is still being debugged. |
 | **Built-in MTP on MP** | The built-in drafters (Qwen3.5/3.8 and Flash-Next) run on the MP path through `BuiltinMTPMPAdapter`: own draft KV on the master rank, target GDN/PLE verify state staged and restored by the distributed rewind. Greedy chain; sampled acceptance resamples from verified target logits. Qwen3.8-27B: **batch 1–4** (per-row draft KV + per-row GDN staging/rewind, batched FlashInfer drafter decode), with `sparse_draft_head`, `mtp_int8_weights` and `mtp_int8_kv` all supported. Flash-Next stays single-sequence. |
 | **Sliding-window + TP KV cache** | Ring buffers for sliding layers make long context fit (≈22.5 GB instead of ≈236 GB at 256k for Gemma-4-31B). |
 | **TP CUDA graphs** | Whole-step decode/verify graphs remove per-op launch latency on the tensor-parallel path. |
