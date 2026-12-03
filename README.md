@@ -611,6 +611,24 @@ Kill switch `EXL2_PROMPT_OFFLOAD=0`; decision logging `EXL2_OFFLOAD_DEBUG=1`. `c
 the per-row VRAM depth — RAM extends the *number* of cached lineages, not a single
 conversation's attendable depth.
 
+### Prompt-cache DISK tier (MP + MTP)
+
+An NVMe/SSD tier under the RAM cold store, in a **user-configured directory**
+(`model.prompt_cache_disk_path` + `model.prompt_cache_disk_limit_mb`, hard byte cap,
+default 100 GB). Works as **VRAM+DISK** (`prompt_cache_offload: false`) or
+**VRAM+RAM+DISK** (both; RAM-cap evictions tier the coldest lineage to disk instead of
+dropping it). Same LRU semantics as the RAM tier at both levels; the disk never overfills
+past the cap.
+
+Each rank writes/reads its **own shard files in parallel** (`disk-save-cold-bundle` /
+`disk-load-cold-bundle` worker commands; `disk_save_bundle` / `disk_load_bundle` /
+`disk_delete_files` on `TPProcessGroup`) — the KV never crosses the process pipes.
+Prompts are identified from a tiny in-RAM index (token ids + metadata), **never by reading
+the multi-GB payloads**. The disk cache is **ephemeral**: wiped on server restart and model
+change. Failure-soft like the RAM tier. Env: `EXL2_PROMPT_DISK_PATH`,
+`EXL2_PROMPT_DISK_LIMIT_MB`, `EXL2_PROMPT_RAM_LIMIT_MB` (0 ⇒ VRAM+DISK); kill switch
+`EXL2_PROMPT_DISK=0`. DFlash excluded; hybrid GDN + built-in MTP supported.
+
 ### INT8 KV cache — PRIMARY storage (opt-in, default fp16)
 
 Ampere has no FP8, so K/V are quantized to symmetric per-(token, head) **INT8 with fp16
@@ -777,6 +795,13 @@ crash chain is fixed (a slot is free only when it holds no job) and verified und
 including the hybrid Qwen3.8-27B backbone with built-in MTP (per-row GDN staging keeps every
 row's recurrent state exact across nested admissions).
 
+**Hard full-prefill cap** (`model.max_reprocess_tokens`, default 0 = off; env
+`EXL2_MAX_REPROCESS_TOKENS`): ANY prompt over the cap that would prefill from scratch —
+brand-new or a full re-process of cached context — is rejected with HTTP 400
+(`full_reprocess_disabled`) before prefill. Partial re-processing is never gated:
+conversations grow past the cap naturally through continuations, and edits to recent
+history keep working. Rejected requests preserve the cached lineage (no retry bypass).
+
 ### Engram (n-gram) table storage modes
 
 For models with hashed n-gram embedding tables (e.g. Qwen3.8-Flash-Next): `EXL2_NGRAM_MODE` =
@@ -798,6 +823,120 @@ Through TabbyAPI: `draft_model.draft_mode: dflash` (auto-detected for DFlash che
 `mtp` mode). The drafter needs ~6.6 GB extra on its device at 32k cache (~9.2 GB at 160k) — on
 2-GPU splits set `draft_device` to a worker GPU. exllamav2 side: `DFlashDrafter`
 (`exllamav2/dflash_drafter.py`); greedy parity harness `mtp/dflash_test.py`.
+
+---
+
+## Environment variables reference (complete)
+
+All `EXL2_*` knobs across both forks, with code defaults. TabbyAPI config keys
+that set an env var are noted; **env wins over config** where both exist.
+Feature flags default to the shipped behavior — change only for A/B or debugging.
+The same reference lives in
+[tabbyAPI's fork docs](https://github.com/Ready-Art/tabbyAPI-Fork/blob/ReadyArt/docs/11.-ReadyArt-ExLlamaV2-Fork.md).
+
+**TP collectives / parallelism:**
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `EXL2_TP_P2P` | 1 | In-graph PCIe P2P kernels for small MP decode collectives; 0 = pure NCCL |
+| `EXL2_TP_SEQPAR` | 1 | Sequence-parallel prefill; 0 = replicated prefill (A/B) |
+| `EXL2_TP_DECODE_REPLICATED` | 1 | Full-width residual decode (q_len ≤ 32); skips tiny post-norm stat allreduces |
+| `EXL2_TP_VOCAB_HEAD` | 1 | Vocab-parallel lm_head + logits allgather |
+| `EXL2_TP_VOCAB_EMBED` | 1 | Vocab-parallel embedding + SUM-reduce |
+| `EXL2_TP_O_RS` | 1 | o_proj reduce-scatter variant (2 = all-layer host-resident shards, opt-in) |
+| `EXL2_O_RS_CPU` | 1 | Pinned-host o-RS shards staged per layer into a shared GPU pool (VRAM fix) |
+| `EXL2_TP_DOWN_RS` | 0 | down_proj reduce-scatter — **WIP, stalls at B=4 decode-graph replay**; opt-in only |
+| `EXL2_TP_ROW_REPL` | 0 | ROW_REPL collective fusion (o_proj block only in practice) |
+| `EXL2_TP_ROW_REPL_O` | 1 | Restrict ROW_REPL fusion to the o_proj block |
+| `EXL2_TP_ROW_REPL_DOWN` | 0 | ROW_REPL down row-path (disabled — parity bug history) |
+| `EXL2_TP_FUSE_AGNR` | auto | Allgather+norm-stat fusion threshold mode |
+| `EXL2_TP_FUSE_AGNR_KV` | 8192 | Row threshold for the KV allgather+norm fusion |
+| `EXL2_TP_GRAPH_KV_ENVELOPE` | 2048 | Graph-replay KV envelope; steps outside it trigger recapture |
+| `EXL2_TP_GRAPHS` | via tabby `tp_graphs` | TP whole-step CUDA graphs |
+| `EXL2_X25_SHARE` | 1 | EXL2.5: shared AWQ+Hadamard input transform applied once per block instead of per GEMM |
+
+**MTP drafting:**
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `EXL2_MTP_DIST_XATTN` | 1 | Distributed drafter cross-attn (local KV shard + NCCL partials); 0 = IPC peer-read |
+| `EXL2_MTP_TP` | 0 (tabby `mtp_tp: true` sets 1) | TP-sharded drafter vocab head |
+| `EXL2_MTP_DRAFT_GRAPH` | 1 (tabby `mtp_draft_graph`) | Whole-window drafter CUDA graph |
+| `EXL2_MTP_BONUS_ELIM` | 1 | Eliminate the separate 1-token bonus forward; 0 = old protocol |
+| `EXL2_MTP_TARGET_NORM` | 1 | Built-in drafter: apply the target's final norm to piped states |
+| `EXL2_MTP_WARMUP` | 1 | Pre-compile FlashInfer kernels at load (dummy prefill + draft step) |
+| `EXL2_MTP_INT8_W` | 0 (tabby `mtp_int8_weights`) | INT8 drafter GEMV weights |
+| `EXL2_MTP_INT8_KV` | 0 (tabby `mtp_int8_kv`) | INT8-primary gathered shadow / built-in own-KV |
+| `EXL2_VERIFY_PREFILL` | 1 | hd512 verify via single-pass paged prefill; 0 = per-row split-KV decode (slower at long ctx) |
+| `EXL2_VERIFY_HD512_SPLIT` | 0 | Custom hd512 split-KV verify kernel (A/B; measured slower than FI) |
+| `EXL2_BATCH_DRAFT_PERROW` | 0 | A/B: per-row batch draft FI wrappers |
+| `EXL2_BATCH_DRAFT_XCHECK` | 0 | Debug: batch vs scalar/target draft cross-check every 25 rounds |
+| `EXL2_BATCH_THINK_DBG` | 0 | Debug: batch think-channel state dumps |
+
+**Sparse draft head:**
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `EXL2_SPARSE_DRAFT_HEAD` | 0 (tabby `sparse_draft_head` sets it) | Sparse vocab-subset size for the draft head |
+| `EXL2_SPARSE_REENABLE_TOKENS` | 8192 | New-token cooldown before a miss-gate-disabled head re-enables |
+| `EXL2_SPARSE_REBUILD_MIN_CHANGE` | 0.02 | Min frequency-subset change to trigger a rebuild |
+
+**Attention / FlashInfer / KV:**
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `EXL2_KV_INT8` | 0 (tabby `kv_cache_int8`) | INT8-primary target KV cache |
+| `EXL2_INT8_FA2` | 1 | FA2-style INT8 verify kernel dispatch gate (shape-gated); 0 disables the stage |
+| `EXL2_INT8_HMMA` | 1 | HMMA INT8 verify kernel dispatch gate; 0 disables the stage |
+| `EXL2_FI_GUARD` | 0 | FlashInfer buffer-integrity guard (only active at kv > 20000 when enabled) |
+| `EXL2_FI_SPLITKV` | 1 | Split-KV in FI verify; 0 restores the `disable_split_kv` stopgap |
+| `EXL2_FI_DECODE_SPLITKV` | 0 | 1 restores dynamic split-KV in FI decode (A/B) |
+| `EXL2_PREFILL_CUDNN` | 1 | cuDNN FI prefill backend; 0 disables |
+| `EXL2_PREFILL_HD512_CUDA` | 1 | Experimental hd512 wmma prefill kernel; 0 = fa2 |
+| `EXL2_GDN_CUDA` | 1 | Fused GDN delta-scan CUDA kernel (hybrid backbones) |
+| `EXL2_GDN_KERNEL_MAX_T` | 64 | Max tokens per GDN kernel launch |
+| `EXL2_MOE_TP_SHARD` | 0 | MoE expert TP sharding (parity bug open — opt-in) |
+| `EXL2_MOE_OFFLOAD` | 0 (tabby `moe_offload_experts`) | Last-N-experts pinned-host offload |
+
+**Prefill / prompt cache / scheduler (tabbyAPI side unless noted):**
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `EXL2_PREFILL_TRACE` | 1 | Per-chunk `[prefill]` coll/attn/gemm trace (exllamav2) |
+| `EXL2_PREFILL_DECODE_INTERLEAVE` | 512 | Batch prefill step cap so decode rounds interleave; 0 = full chunks |
+| `EXL2_ADMIT_VRAM_HEADROOM_MB` | 1500 | Batch-admission VRAM headroom gate; 0 disables |
+| `EXL2_OFFLOAD_RAM_MARGIN_MB` | 8192 | MemAvailable margin required before an offload |
+| `EXL2_BATCH_CLONE_MIN` | 512 | Min shared prefix for clone / partial / cold match |
+| `EXL2_BATCH_KV_CLONE` | 1 | Cross-slot KV cloning |
+| `EXL2_PROMPT_REUSE` | 1 | 0 forces a full reset + re-prefill every turn (A/B isolation) |
+| `EXL2_PROMPT_OFFLOAD` | 1 | 0 kills BOTH cold tiers (RAM + disk) |
+| `EXL2_PROMPT_DISK` | 1 | 0 kills the disk tier only |
+| `EXL2_PROMPT_DISK_PATH` | config `prompt_cache_disk_path` | Disk-tier directory override |
+| `EXL2_PROMPT_DISK_LIMIT_MB` | config `prompt_cache_disk_limit_mb` | Disk-tier hard cap override |
+| `EXL2_PROMPT_RAM_LIMIT_MB` | config `prompt_cache_ram_limit_mb` | RAM-tier cap override (0 ⇒ VRAM+DISK) |
+| `EXL2_MAX_REPROCESS_TOKENS` | config `max_reprocess_tokens` | Hard full-prefill cap override |
+| `EXL2_SCHED_DEBUG` | 0 | Effective scheduler state, priority reorders, preemption admissions |
+| `EXL2_PROMPT_CACHE_DEBUG` | 0 | Every prompt-cache decision (`[pcache]` branch + bookkeeping) |
+| `EXL2_OFFLOAD_DEBUG` | 0 | Cold-match decision detail (match/boundary/ring origins) |
+
+**VRAM accounting / debug dumps (diagnostics only):**
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `EXL2_VRAM_TRACE` | 1 | Load-time `[vram]` component accounting |
+| `EXL2_VRAM_WATCH` | 0 | Periodic per-device VRAM + graph/wrapper/cold-store accounting |
+| `EXL2_VRAM_CENSUS` | 0 | Live-tensor census with deltas (with VRAM_WATCH) |
+| `EXL2_VRAM_REFS` | 0 | Reference chains for census deltas |
+| `EXL2_MTP_COST_TRACE` | 0 | MTP round-cost decomposition |
+| `EXL2_TP_DEBUG`, `EXL2_TP_DUMP`, `EXL2_TRACE_X`, `EXL2_ATTN_DBG`, `EXL2_MLP_DUMP`, `EXL2_L0_POST`, `EXL2_MOE_DBG`, `EXL2_P2P_DEBUG`, `EXL2_TP_GRAPH_DEBUG` | unset | Dev tensor/plan dumps + assertions (set to a path or `sd`) |
+
+**Test / quantization harness:**
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `EXL2_CAL_DATASET` | "" | Calibration dataset override for quantization |
+| `EXL2_RUN_M3_PROBES` | unset | 1 enables the m3 probe tests |
+| `EXL2_GDN_HF_DIR` | unset | Flash-Next HF checkpoint path for conversion tests |
 
 ---
 
