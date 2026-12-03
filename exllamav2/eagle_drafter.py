@@ -96,6 +96,13 @@ class EagleMistralDrafter:
         self._vram_trace = os.environ.get("EXL2_VRAM_TRACE", "1") != "0"
         self._vram_stage("init start (target loaded, drafter empty)")
 
+        # INT8 weight mode loads + quantizes on CPU and moves only the INT8 result
+        # to the GPU. Holding the fp16 originals (6.1 GB) + embed (3.2 GB) on GPU0
+        # alongside the 128B target shard (~16.6 GB) OOMs before quantization can
+        # drop them; the INT8 steady state is only ~5 GB.
+        self._int8_w = os.environ.get("EXL2_MTP_INT8_W", "0") != "0"
+        self._load_device = torch.device("cpu") if self._int8_w else self.device
+
         # ---- checkpoint geometry (params.json) + cross-check vs the target
         with open(os.path.join(draft_dir, "params.json"), encoding="utf8") as f:
             self.params = json.load(f)
@@ -117,8 +124,19 @@ class EagleMistralDrafter:
         # Target final norm: the driver pipes PRE-final-norm states; EAGLE consumes
         # POST-norm (vLLM feeds the lm_head input). Plain Mistral RMSNorm (no +1).
         self.target_norm_w = None
+
+        def _key(nk):
+            # norm_key/embed_key may be ABSOLUTE ("model.norm", the arch default)
+            # or RELATIVE to lm_prefix ("norm", Qwen3.5); lm_head is top-level.
+            # Try lm_prefix+nk then nk alone and pick the one in the checkpoint
+            # map -- prepending lm_prefix to an absolute key yields the bogus
+            # "model.model.norm.weight" (target_norm_w=None -> pre-norm hidden fed
+            # to the head -> garbage drafts).
+            cands = [self.cfg.arch.lm_prefix + nk + ".weight", nk + ".weight"]
+            return next((k for k in cands if k in self.cfg.tensor_file_map), cands[0])
+
         nk = getattr(self.cfg.arch.lm, "norm_key", "model.norm")
-        tn_key = self.cfg.arch.lm_prefix + nk + ".weight"
+        tn_key = _key(nk)
         fn = self.cfg.tensor_file_map.get(tn_key)
         if fn is not None:
             st = STFile.open(fn, keymap=self.cfg.arch.keymap)
@@ -131,18 +149,18 @@ class EagleMistralDrafter:
         self._full_head = None
         emb_mod = self.model.modules[0]
         if getattr(emb_mod, "_tp_vocab_shard", None) is not None:
-            key = self.cfg.arch.lm_prefix + getattr(self.cfg.arch.lm, "embed_key", "embed_tokens") + ".weight"
+            key = _key(getattr(self.cfg.arch.lm, "embed_key", "embed_tokens"))
             fn = self.cfg.tensor_file_map.get(key)
             if fn is not None:
                 st = STFile.open(fn, keymap=self.cfg.arch.keymap)
-                self._full_embed = st.get_tensor(key, device=self.device).half()
+                self._full_embed = st.get_tensor(key, device=self._load_device).half()
         head = self.model.modules[self.model.head_layer_idx]
         if getattr(head, "_tp_vocab_parallel", False) and not self._tp_head:
-            key = self.cfg.arch.lm_prefix + "lm_head.weight"
+            key = _key("lm_head")
             fn = self.cfg.tensor_file_map.get(key)
             if fn is not None:
                 st = STFile.open(fn, keymap=self.cfg.arch.keymap)
-                self._full_head = st.get_tensor(key, device=self.device).half()
+                self._full_head = st.get_tensor(key, device=self._load_device).half()
         self._vram_stage("full embed/head copies")
 
         # ---- INT8 opt-ins (same env flags as the other drafters)
@@ -169,7 +187,7 @@ class EagleMistralDrafter:
                     full_logits_fn=self._tp_full_logits, full_rows_fn=self._tp_full_rows)
             else:
                 if self._full_head is None:
-                    key = self.cfg.arch.lm_prefix + "lm_head.weight"
+                    key = _key("lm_head")
                     fn = self.cfg.tensor_file_map.get(key)
                     if fn is not None:
                         st = STFile.open(fn, keymap=self.cfg.arch.keymap)
@@ -255,16 +273,16 @@ class EagleMistralDrafter:
         st = STFile.open(os.path.join(self.draft_dir, "consolidated.safetensors"))
 
         def deq(key: str) -> torch.Tensor:
-            w = st.get_tensor(key + ".weight", device=self.device)
+            w = st.get_tensor(key + ".weight", device=self._load_device)
             if w.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-                s = st.get_tensor(key + ".qscale_weight", device=self.device).float()
+                s = st.get_tensor(key + ".qscale_weight", device=self._load_device).float()
                 w = (w.to(torch.float32) * s).half()
             else:
                 w = w.half()
             return w.contiguous()
 
         self.fc_w = deq("eagle_linear")
-        self.norm_w = st.get_tensor("norm.weight", device=self.device).half()
+        self.norm_w = st.get_tensor("norm.weight", device=self._load_device).half()
         for i in range(self.num_layers):
             pre = f"layers.{i}"
             self.layers.append({
@@ -275,8 +293,8 @@ class EagleMistralDrafter:
                 "w1": deq(f"{pre}.feed_forward.w1"),
                 "w2": deq(f"{pre}.feed_forward.w2"),
                 "w3": deq(f"{pre}.feed_forward.w3"),
-                "attention_norm": st.get_tensor(f"{pre}.attention_norm.weight", device=self.device).half(),
-                "ffn_norm": st.get_tensor(f"{pre}.ffn_norm.weight", device=self.device).half(),
+                "attention_norm": st.get_tensor(f"{pre}.attention_norm.weight", device=self._load_device).half(),
+                "ffn_norm": st.get_tensor(f"{pre}.ffn_norm.weight", device=self._load_device).half(),
             })
 
     def _build_rope(self):
@@ -350,27 +368,43 @@ class EagleMistralDrafter:
         id() nor a .cpu() rebind can serve as the lookup key."""
         from exllamav2.mtp_drafter import Gemma4AssistantDrafter
         self._w8k = {}
+
+        def q(w):
+            # Quantize on the weight's device (CPU in INT8 load mode) and move
+            # only the INT8 result + scales to the drafter GPU.
+            q8, qs = Gemma4AssistantDrafter._quant_rows(w)
+            return q8.to(self.device), qs.to(self.device)
+
+        # CPU quantization of ~3B (weights) + 1.6B (head) params is elementwise /
+        # reduction-bound; use 8-12 cores instead of torch's default single thread
+        # (EXL2_EAGLE_QUANT_THREADS overrides). Restored after the quant block.
+        _prev_threads = torch.get_num_threads()
+        _qthreads = int(os.environ.get("EXL2_EAGLE_QUANT_THREADS", "0")) or min(12, os.cpu_count() or 8)
+        torch.set_num_threads(_qthreads)
         with torch.inference_mode(False):
-            self._w8k["fc"] = Gemma4AssistantDrafter._quant_rows(self.fc_w)
+            self._w8k["fc"] = q(self.fc_w)
             for l in range(self.num_layers):
                 for dst in ("q", "k", "v", "o", "w1", "w2", "w3"):
-                    self._w8k[f"{l}.{dst}"] = \
-                        Gemma4AssistantDrafter._quant_rows(self.layers[l][dst])
+                    self._w8k[f"{l}.{dst}"] = q(self.layers[l][dst])
             if getattr(self, "_full_head", None) is not None:
-                self._w8k["head"] = Gemma4AssistantDrafter._quant_rows(self._full_head)
-            # INT8 embed copy (whichever full table this mode holds); quantize on
-            # the source device, keep only the INT8 result on the drafter device.
+                self._w8k["head"] = q(self._full_head)
+            # INT8 embed copy: quantize on CPU (the full fp16 table never sits on
+            # the GPU alongside the target), keep only INT8 on the drafter device.
             emb = self._full_embed
             if emb is None:
                 emb_mod = self.model.modules[0]
                 w = emb_mod.get_weight() if hasattr(emb_mod, "get_weight") else emb_mod.weight
                 if isinstance(w, tuple):
                     w = w[0]
-                emb = w.half()
+                emb = w.half().cpu()
             if emb is not None:
-                q8, qs = Gemma4AssistantDrafter._quant_rows(emb)
-                self._embed8 = q8.to(self.device)
-                self._embeds = qs.to(self.device)
+                self._embed8, self._embeds = q(emb)
+            # fp16 norms were loaded on CPU in INT8 mode -> move to the GPU.
+            self.norm_w = self.norm_w.to(self.device)
+            for L in self.layers:
+                L["attention_norm"] = L["attention_norm"].to(self.device)
+                L["ffn_norm"] = L["ffn_norm"].to(self.device)
+        torch.set_num_threads(_prev_threads)
         # Drop the fp16 originals (_lin resolves them through _w8k).
         self.fc_w = None
         for L in self.layers:
@@ -378,6 +412,10 @@ class EagleMistralDrafter:
                 L[k] = None
         if getattr(self, "_full_embed", None) is not None:
             self._full_embed = None
+        # The local fp16 full head is only needed for the non-TP sparse rebuild;
+        # without a sparse head, drop it (INT8 head lives in _w8k["head"]).
+        if self.sparse is None and getattr(self, "_full_head", None) is not None:
+            self._full_head = None
         torch.cuda.empty_cache()
         print(f"[eagle] INT8 weight-only GEMVs + W8A8 prefill enabled "
               f"({len(self._w8k)} matrices, fp16 originals dropped)", flush=True)
@@ -816,6 +854,22 @@ class EagleMistralDrafter:
         kv_save = self.kv_len
         tok = base_tok.to(self.device)
         h = self._target_hidden(base_state.to(self.device))
+        if os.environ.get("EXL2_EAGLE_HEAD_CHECK", "0") != "0" and not getattr(self, "_head_checked", False):
+            self._head_checked = True
+            lg = self._head_logits(h)
+            am = int(lg.argmax(-1).item())
+            tk = lg.topk(5, dim=-1).indices.flatten().tolist()
+            nm = self.model.modules[self.model.head_layer_idx - 1]
+            nw = getattr(nm, "weight", None)
+            tn = self.target_norm_w
+            cmp = "None"
+            if nw is not None and tn is not None:
+                cmp = f"{F.cosine_similarity(tn.float().flatten(), nw.float().flatten(), dim=0).item():.5f}"
+            print(f"[head-check] norm_mod={type(nm).__name__} tnw_vs_mod={cmp} "
+                  f"tnw_none={tn is None} h_rms={h.float().pow(2).mean().sqrt().item():.4f} "
+                  f"bs_rms={base_state.float().pow(2).mean().sqrt().item():.4f} "
+                  f"argmax={am} bonus={int(base_tok[0, 0])} match={am == int(base_tok[0, 0])}",
+                  flush=True)
         drafts = []
         sp = self.sparse
         probe = sp is not None and sp.should_probe()
@@ -890,9 +944,24 @@ class EagleMistralDrafter:
         for bi in range(B):
             self._heal_refill(bi, pos[bi])
         kv_save = list(self.kv_lens[:B])
+        # DEBUG isolation: route through the verified scalar draft path per row
+        # (EXL2_EAGLE_SCALAR_DRAFT=1) to separate batch-compute bugs from states/head.
+        if os.environ.get("EXL2_EAGLE_SCALAR_DRAFT", "0") != "0":
+            out = []
+            for bi in range(B):
+                self._row = bi
+                d, _ = self.draft_window(base_tok[bi:bi + 1], base_state[bi:bi + 1],
+                                         pos[bi], num_tokens)
+                out.append(d)
+            self.kv_lens[:B] = kv_save
+            return torch.cat(out, dim=0).cpu()
         sp = self.sparse
         probe = sp is not None and sp.should_probe()
-        if self._draft_graph_enabled and not probe and num_tokens == self.num_draft_tokens:
+        # The TP-head fanout (draft_head_logits) does a .cpu() copy + pipe send per
+        # step, which is not CUDA-graph-capturable; under mtp_tp run eager (same
+        # gate as the built-in Qwen3.5 drafter) instead of failing capture each call.
+        if self._draft_graph_enabled and not self._tp_head and not probe \
+                and num_tokens == self.num_draft_tokens:
             g = self._draft_window_graph(base_tok, base_state, pos, B)
             if g is not None:
                 self.kv_lens[:B] = kv_save
