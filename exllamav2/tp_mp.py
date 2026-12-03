@@ -220,8 +220,15 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                     else head.linear.weight
                 conn.send(("ok", hw.detach().cpu()))
             elif cmd == "draft-head":
-                # Multi-GPU drafter: raw vocab-shard head GEMV + VC allgather.
-                conn.send(("ok", _worker_draft_head(ctx, args[0])))
+                # Multi-GPU drafter: vocab-shard head + VC allgather. Run on the
+                # compute stream (same as the target forward): the gather returns a
+                # SHARED cached buffer, so on the default stream it races the target's
+                # compute-stream gather (BUG 114 same-stream class) -> garbage draft
+                # logits -> acc/round 0. Sync before the pipe send materializes it.
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    _dh = _worker_draft_head(ctx, args[0])
+                    torch.cuda.current_stream().synchronize()
+                conn.send(("ok", _dh))
             elif cmd == "head-rows":
                 # Multi-GPU drafter sparse rebuild: this rank's rows for global ids.
                 conn.send(("ok", _worker_head_rows(ctx, args[0])))
@@ -229,7 +236,10 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 # Assistant drafter TP head: load this rank's assistant head shard.
                 conn.send(("ok", _worker_load_draft_head(ctx, *args)))
             elif cmd == "draft-head-assist":
-                conn.send(("ok", _worker_draft_head_assist(ctx, args[0])))
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    _dh = _worker_draft_head_assist(ctx, args[0])
+                    torch.cuda.current_stream().synchronize()
+                conn.send(("ok", _dh))
             elif cmd == "head-rows-assist":
                 conn.send(("ok", _worker_head_rows_assist(ctx, args[0])))
             elif cmd == "draft-xattn":
@@ -2253,7 +2263,9 @@ class TPProcessGroup:
         hc = hidden.detach().cpu()
         for device, w in sorted(self.workers.items()):
             w.send("draft-head", (hc,))
-        out = _worker_draft_head(self.master_ctx, hidden)
+        with torch.cuda.stream(_compute_stream(self.master_ctx["device"])):
+            out = _worker_draft_head(self.master_ctx, hidden)
+            torch.cuda.current_stream().synchronize()
         for _, w in sorted(self.workers.items()):
             w.recv()
         return out
@@ -2292,7 +2304,9 @@ class TPProcessGroup:
         hc = hidden.detach().cpu()
         for device, w in sorted(self.workers.items()):
             w.send("draft-head-assist", (hc,))
-        out = _worker_draft_head_assist(self.master_ctx, hidden)
+        with torch.cuda.stream(_compute_stream(self.master_ctx["device"])):
+            out = _worker_draft_head_assist(self.master_ctx, hidden)
+            torch.cuda.current_stream().synchronize()
         for _, w in sorted(self.workers.items()):
             w.recv()
         return out
