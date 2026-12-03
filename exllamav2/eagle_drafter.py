@@ -316,6 +316,8 @@ class EagleMistralDrafter:
     # ------------------------------------------------------------- embeddings
 
     def _embed(self, ids: torch.Tensor) -> torch.Tensor:
+        if getattr(self, "_embed_fp16", None) is not None:
+            return F.embedding(ids.to("cpu"), self._embed_fp16).to(self.device, non_blocking=True)
         if self._embed8 is not None:
             e = F.embedding(ids.to(self._embed8.device), self._embed8)
             s = self._embeds[ids.to(self._embeds.device)]
@@ -399,6 +401,11 @@ class EagleMistralDrafter:
                 emb = w.half().cpu()
             if emb is not None:
                 self._embed8, self._embeds = q(emb)
+                # Keep the fp16 embed source in pinned HOST RAM and look it up directly
+                # (no INT8 embed round-trip). The per-vocab-row INT8 embed dequant was
+                # the suspect for the collapsed drafter hidden (drafts stuck at a common
+                # token); the fp16 source is exact and costs only a tiny per-step H2D.
+                self._embed_fp16 = emb.half().cpu().pin_memory()
             # fp16 norms were loaded on CPU in INT8 mode -> move to the GPU.
             self.norm_w = self.norm_w.to(self.device)
             for L in self.layers:
@@ -506,8 +513,31 @@ class EagleMistralDrafter:
 
     # -------------------------------------------------------------- attention
 
+    def _i8_attn_decode_torch(self, l: int, q: torch.Tensor, kv_lens: list, row: int = None) -> torch.Tensor:
+        """Dequantized-fp16 torch GQA decode attention (the verified reference).
+        The group-12 (nq96/nkv8) INT8 decode kernel collapses the drafter output at
+        serving KV depth -- drafts stuck at a constant common token (1032), acc~0 --
+        while the seed/head/KV magnitudes are correct and offline low-position compute
+        is exact. This bypasses that kernel for the draft decode."""
+        B = q.shape[0]
+        g = self.nq // self.nkv
+        outs = []
+        for bi in range(B):
+            r = bi if row is None else row
+            n = int(kv_lens[bi])
+            k = self.k8[l][r, :n].float() * self.ks[l][r, :n].float().unsqueeze(-1)
+            v = self.v8[l][r, :n].float() * self.vs[l][r, :n].float().unsqueeze(-1)
+            kk = k.repeat_interleave(g, dim=1)
+            vv = v.repeat_interleave(g, dim=1)
+            sc = torch.einsum("qd,sqd->qs", q[bi].float(), kk) * (self.hd ** -0.5)
+            ao = torch.einsum("qs,sqd->qd", torch.softmax(sc, dim=-1), vv)
+            outs.append(ao.half())
+        return torch.stack(outs, dim=0)
+
     def _i8_attn_decode(self, l: int, q: torch.Tensor, kv_lens: list, row: int = None) -> torch.Tensor:
         B = q.shape[0]
+        if os.environ.get("EXL2_EAGLE_TORCH_ATTN", "0") != "0":
+            return self._i8_attn_decode_torch(l, q, kv_lens, row)
         if row is not None:
             k8, v8 = self.k8[l][row:row + 1], self.v8[l][row:row + 1]
             ks, vs = self.ks[l][row:row + 1], self.vs[l][row:row + 1]
@@ -974,15 +1004,44 @@ class EagleMistralDrafter:
                 return g
         tok = base_tok.to(self.device)
         h = self._target_hidden(base_state.to(self.device))
+        # Real-round seed probe (the scalar head-check fires once on warmup only).
+        # head(hidden_{pos-1}) must predict the bonus at pos; match=False on a live
+        # round means the base_state arriving from the TP target is wrong.
+        if os.environ.get("EXL2_EAGLE_HEAD_CHECK", "0") != "0":
+            self._hc_n = getattr(self, "_hc_n", 0) + 1
+            if self._hc_n == 2 or self._hc_n % 50 == 0:
+                lg = self._head_logits(h[0:1])
+                am = int(lg.argmax(-1).item())
+                bt = int(base_tok[0, 0])
+                print(f"[head-check-batch] n={self._hc_n} pos={pos[0]} kv_len={self.kv_lens[0]} "
+                      f"h_rms={h[0].float().pow(2).mean().sqrt().item():.4f} "
+                      f"bs_rms={base_state[0].float().pow(2).mean().sqrt().item():.4f} "
+                      f"argmax={am} bonus={bt} match={am == bt}", flush=True)
         slots = [p - 1 for p in pos]
         drafts = []
+        _dbg_lg0 = None
         for i in range(num_tokens):
             logits, h = self._step_batch(tok, h, slots)
+            if i == 0:
+                _dbg_lg0 = logits
             if i == 0 and probe:
                 sp.probe(h)
             tok = self._argmax_draft(logits)
             drafts.append(tok)
             slots = [s + 1 for s in slots]
+        if os.environ.get("EXL2_EAGLE_HEAD_CHECK", "0") != "0":
+            _n = getattr(self, "_hc_n", 0)
+            if _n == 2 or _n % 50 == 0:
+                d0 = torch.cat(drafts, dim=-1)[0].tolist()
+                tk = _dbg_lg0[0].float().topk(5, dim=-1).indices.tolist()
+                kvr = "na"
+                if self._int8_kv:
+                    _kn = min(self.kv_lens[0], self.max_seq_len)
+                    _kk = (self.k8[0][0, :_kn].float()
+                           * self.ks[0][0, :_kn].unsqueeze(-1))
+                    kvr = f"{_kk.pow(2).mean().sqrt().item():.4f}"
+                print(f"[draft-dump] n={_n} drafts={d0} top5={tk} kv0_rms={kvr}",
+                      flush=True)
         self.kv_lens[:B] = kv_save
         return torch.cat(drafts, dim=-1).cpu()
 
