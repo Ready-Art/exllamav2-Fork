@@ -669,6 +669,19 @@ the pipe bytes). Batch-safe (per-row kv_lens + row_map); clone/offload/restore m
 Full layers with head_dim 256/512; logit-softcap models stay fp16.
 Through TabbyAPI: `model.kv_cache_int8: true` (sets `EXL2_KV_INT8`). Default off.
 
+### INT8 weight-only lm_head (opt-in, default fp16)
+
+`EXL2_HEAD_INT8=1` (TabbyAPI `model.head_int8: true`) quantizes the **fp16 (HB16)
+lm_head** at load to per-vocab-row symmetric INT8 + fp16 scales (the drafter INT8
+scheme) and **drops the fp16 copy** — INT8 is primary, no shadow. Halves head VRAM
+(vocab-parallel Gemma-4-31B: 672 → 336 MB/rank) and halves the logits GEMV weight
+traffic: decode, MTP verify (B×(W+1) rows, kernel m≤16) and prefill last-token
+logits run the weight-only INT8 kernel (`mtp_int8_gemm`, fp32 accumulate,
+graph-capturable). Built-in MTP draft-head logits read the same INT8 shard; the
+sparse-head rebuild and DFlash head assembly dequantize only on those cold paths.
+LoRA replacement heads stay fp16. HB8/HB6 quantized heads are untouched (still
+unsupported on MP — use `-hb 16`). Harness: `mtp/head_int8_test.py`. Default off.
+
 ### INT8 MTP drafter (opt-in, default fp16)
 
 Two independent gates for the MTP drafter — the assistant drafter **and the built-in
@@ -743,6 +756,7 @@ when disabled. Each is independent — enable any combination.
 | Feature | TabbyAPI option | Env var | Effect | VRAM |
 |---|---|---|---|---|
 | Target KV INT8 **primary** | `model.kv_cache_int8: true` | `EXL2_KV_INT8=1` | decode + verify read INT8 (full layers) | **−~50% KV** (no fp16 shadow) |
+| INT8 weight-only **lm_head** (HB16) | `model.head_int8: true` | `EXL2_HEAD_INT8=1` | ~2× logits GEMV (decode + verify) | **−~50% head** (fp16 dropped) |
 | MTP drafter INT8 **weights** | `draft_model.mtp_int8_weights: true` | `EXL2_MTP_INT8_W=1` | +12% gen @25k | ~neutral |
 | MTP KV INT8 **primary** | `draft_model.mtp_int8_kv: true` | `EXL2_MTP_INT8_KV=1` | halved long-ctx draft KV read | **−~40% MTP shadow** |
 | MoE expert offload | `model.moe_offload_experts: N` | `EXL2_MOE_OFFLOAD=N` | fit big MoE on small cards | experts → host RAM |
@@ -886,6 +900,7 @@ The same reference lives in
 | Variable | Default | Purpose |
 |---|---|---|
 | `EXL2_KV_INT8` | 0 (tabby `kv_cache_int8`) | INT8-primary target KV cache |
+| `EXL2_HEAD_INT8` | 0 (tabby `head_int8`) | INT8 weight-only lm_head (HB16; load-time quantize, fp16 dropped) |
 | `EXL2_INT8_FA2` | 1 | FA2-style INT8 verify kernel dispatch gate (shape-gated); 0 disables the stage |
 | `EXL2_INT8_HMMA` | 1 | HMMA INT8 verify kernel dispatch gate; 0 disables the stage |
 | `EXL2_FI_GUARD` | 0 | FlashInfer buffer-integrity guard (only active at kv > 20000 when enabled) |

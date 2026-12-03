@@ -90,6 +90,14 @@ void mtp_int8_gemm_cuda
         case 6: mtp_int8_gemm_kernel<6><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K); break;
         case 7: mtp_int8_gemm_kernel<7><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K); break;
         case 8: mtp_int8_gemm_kernel<8><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K); break;
+        case 9: mtp_int8_gemm_kernel<9><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K); break;
+        case 10: mtp_int8_gemm_kernel<10><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K); break;
+        case 11: mtp_int8_gemm_kernel<11><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K); break;
+        case 12: mtp_int8_gemm_kernel<12><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K); break;
+        case 13: mtp_int8_gemm_kernel<13><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K); break;
+        case 14: mtp_int8_gemm_kernel<14><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K); break;
+        case 15: mtp_int8_gemm_kernel<15><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K); break;
+        case 16: mtp_int8_gemm_kernel<16><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K); break;
         default: break;
     }
 }

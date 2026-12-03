@@ -332,6 +332,9 @@ class Qwen35MTPDrafter:
             # Quantized head: run through the module on its device.
             hh = safe_move_tensor(h, head.device())
             return head.forward(hh).to(self.device)
+        if getattr(head, "_head_int8", False):
+            hh = safe_move_tensor(h, head.device()).reshape(-1, h.shape[-1])
+            return head.head_int8_matmul(hh).view(*h.shape[:-1], -1).to(self.device)
         w = head.linear.weight if head.linear is not None else head.get_weight()
         return F.linear(h.to(w.device), w).to(self.device)
 

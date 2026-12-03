@@ -213,9 +213,12 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
             elif cmd == "head-shard":
                 # DFlash: this rank's vocab-parallel lm_head shard (CPU fp16), so the
                 # parent can assemble the full head for the drafter's logits GEMM.
+                # INT8 head: dequantize the shard for the assembly (cold path).
                 m = ctx["model"]
                 head = m.modules[m.head_layer_idx]
-                conn.send(("ok", head.linear.weight.detach().cpu()))
+                hw = head.head_int8_dequant() if getattr(head, "_head_int8", False) \
+                    else head.linear.weight
+                conn.send(("ok", hw.detach().cpu()))
             elif cmd == "draft-head":
                 # Multi-GPU drafter: raw vocab-shard head GEMV + VC allgather.
                 conn.send(("ok", _worker_draft_head(ctx, args[0])))
@@ -691,7 +694,10 @@ def _worker_draft_head(ctx, hidden):
     # loader/forward InferenceMode); the command handler runs outside it, so wrap.
     with torch.inference_mode():
         h = hidden.to(ctx["device"])
-        shard = h @ head.linear.weight.t()
+        if getattr(head, "_head_int8", False):
+            shard = head.head_int8_matmul(h)
+        else:
+            shard = h @ head.linear.weight.t()
         full = model.tp_context._gather_nccl(shard.view(-1, shard.shape[-1]), BROADCAST_VC, 1, tag = 3)
         full = full.view(shard.shape[0], -1)
         return full[:, :model.config.vocab_size].contiguous()
@@ -712,7 +718,12 @@ def _worker_head_rows(ctx, ids):
     ids = ids.to("cpu").long()
     gids = ids[(ids >= a) & (ids < b)]
     with torch.inference_mode():
-        rows = w[(gids - a).to(w.device)].detach().cpu()
+        idx = (gids - a).to(w.device)
+        if getattr(head, "_head_int8", False):
+            # Sparse rebuild reads fp16 rows: dequantize ONLY the selected rows.
+            rows = (w[idx].half() * head._w8_scale[idx].unsqueeze(1)).detach().cpu()
+        else:
+            rows = w[idx].detach().cpu()
     return (gids, rows)
 
 

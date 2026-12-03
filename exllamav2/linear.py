@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -120,6 +121,8 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         self.q4_weight = None
         self.q4_scales = None
         self.fp16_bias = None
+        self._head_int8 = False
+        self._w8_scale = None
         self.offload = False
         self.q_tensors_cpu = None
         self._offload_shared = None
@@ -252,6 +255,10 @@ class ExLlamaV2Linear(ExLlamaV2Module):
                 ext_c.matrix_fp16_to_q4(ww.contiguous(), self.q4_weight, self.q4_scales)
                 self.fp16_bias = wb
 
+        # Opt-in INT8 weight-only lm_head (EXL2_HEAD_INT8): no-op for every other
+        # module and for quantized (HB8/HB6) heads.
+        self._maybe_quant_head_int8()
+
 
     # CPU/RAM expert offload (MoE): the big quantized data tensors live in pinned host
     # RAM; a GPU staging slot (optionally SHARED across same-shape experts of one MoE
@@ -319,6 +326,8 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         if self.linear is not None:
             del self.linear
             self.linear = None
+        self._head_int8 = False
+        self._w8_scale = None
 
         if self.q_handle is not None:
             for h in (self.q_handle if isinstance(self.q_handle, list) else [self.q_handle]):
@@ -461,8 +470,16 @@ class ExLlamaV2Linear(ExLlamaV2Module):
 
         else:
 
-            matrix = self.get_weight_tensor_dq()
-            hidden_states_out = torch.matmul(hidden_states, matrix)
+            if self._head_int8:
+                # INT8 weight-only head (EXL2_HEAD_INT8): same raw logits contract
+                # as the fp16 matmul -- bias/prescale/LoRA-head select/vocab AG below
+                # are unchanged.
+                _x = hidden_states.view(-1, hidden_states.shape[-1])
+                hidden_states_out = self.head_int8_matmul(_x).view(
+                    hidden_states.shape[:-1] + (self.linear.weight.shape[0],))
+            else:
+                matrix = self.get_weight_tensor_dq()
+                hidden_states_out = torch.matmul(hidden_states, matrix)
             if self.has_bias:
                 bias = self.get_bias_tensor()
                 hidden_states_out += bias
@@ -766,9 +783,62 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         return outputs
 
 
+    # ---------------------------------------------------------- INT8 lm_head
+
+    def _maybe_quant_head_int8(self):
+        """Opt-in EXL2_HEAD_INT8 (tabby model.head_int8): store the unquantized
+        (HB16) lm_head as INT8 weight-only + per-output-row fp16 scales -- the same
+        scheme as the drafter INT8 weights / INT8 KV. INT8 is PRIMARY: the fp16
+        weight is dropped (~50% head VRAM; the vocab-parallel shard halves on every
+        rank). Quantized (HB8/HB6) heads and non-head modules are untouched; LoRA
+        replacement heads stay fp16 (they bypass the base weight in forward)."""
+        if self._head_int8 or self.q_handle is not None or self.linear is None:
+            return
+        if not self.key.endswith("lm_head"):
+            return
+        if os.environ.get("EXL2_HEAD_INT8", "0") == "0":
+            return
+        from exllamav2.mtp_drafter import Gemma4AssistantDrafter
+        with torch.inference_mode(False):
+            q, s = Gemma4AssistantDrafter._quant_rows(self.linear.weight.data)
+            self.linear.weight = nn.Parameter(q, requires_grad = False)
+            self._w8_scale = s
+        self._head_int8 = True
+
+
+    def head_int8_matmul(self, x: torch.Tensor) -> torch.Tensor:
+        """INT8 head GEMM: x (m, K) fp16 -> (m, N) fp16, fp32 accumulate inside the
+        kernel. m <= 16 per launch (verify B*(W+1) at B=4/W=3); larger m is chunked.
+        Graph-capturable: output allocation lands in the capture pool, same contract
+        as the torch matmul it replaces."""
+        x = x.contiguous()
+        w8 = self.linear.weight
+        s = self._w8_scale
+        m = x.shape[0]
+        if m <= 16:
+            return ext_c.mtp_int8_gemm(x, w8, s)
+        return torch.cat(
+            [ext_c.mtp_int8_gemm(x[a:a + 16], w8, s) for a in range(0, m, 16)],
+            dim = 0)
+
+
+    def head_int8_dequant(self) -> torch.Tensor:
+        """Transient fp16 reconstruction of the INT8 head. COLD paths only (DFlash
+        full-head assembly, legacy weight consumers) -- never the decode/verify
+        hot path, which runs the INT8 kernel directly."""
+        w8 = self.linear.weight
+        s = self._w8_scale
+        out = torch.empty(w8.shape, dtype = torch.half, device = w8.device)
+        for i in range(0, w8.shape[0], 32768):
+            out[i:i + 32768] = w8[i:i + 32768].half() * s[i:i + 32768].unsqueeze(1)
+        return out
+
+
     def get_weight_tensor_dq(self) -> torch.Tensor:
 
         if self.linear is not None:
+            if self._head_int8:
+                return self.head_int8_dequant().T
             return self.linear.weight.data.T
 
         elif self.q_handle is not None:
@@ -1468,6 +1538,7 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         self.in_features_tp = []
         self.is_tp = False
         self._tp_replicated_dev = rank
+        self._maybe_quant_head_int8()
 
     def tp_load_rank_replicated(self, rank: int):
         """

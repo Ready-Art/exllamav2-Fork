@@ -505,9 +505,11 @@ void int8_attn_hmma
     );
 }
 
-// Weight-only INT8 GEMV for the MTP drafter: out(m,N) = x(m,K) fp16 @ w8(N,K)^T *
-// scale(N) fp16. m <= 8. Output allocated here (inside a graph capture it lands in
-// the capture pool, stable across replays -- same contract as torch matmul).
+// Weight-only INT8 GEMV for the MTP drafter and the INT8 lm_head: out(m,N) =
+// x(m,K) fp16 @ w8(N,K)^T * scale(N) fp16. m <= 16 (head verify B*(W+1) at B=4,
+// W=3; larger m is chunked by the Python caller). Output allocated here (inside
+// a graph capture it lands in the capture pool, stable across replays -- same
+// contract as torch matmul).
 torch::Tensor mtp_int8_gemm
 (
     torch::Tensor x,
@@ -520,7 +522,7 @@ torch::Tensor mtp_int8_gemm
     TORCH_CHECK_DTYPE(scale, kHalf);
     TORCH_CHECK(x.dim() == 2 && w8.dim() == 2, "mtp_int8_gemm: x (m,K), w8 (N,K)");
     TORCH_CHECK(x.size(1) == w8.size(1), "mtp_int8_gemm: K mismatch");
-    TORCH_CHECK(x.size(0) >= 1 && x.size(0) <= 8, "mtp_int8_gemm: m must be 1..8");
+    TORCH_CHECK(x.size(0) >= 1 && x.size(0) <= 16, "mtp_int8_gemm: m must be 1..16");
     TORCH_CHECK(scale.numel() == w8.size(0), "mtp_int8_gemm: scale rows mismatch");
     TORCH_CHECK(x.is_contiguous() && w8.is_contiguous() && scale.is_contiguous(),
                 "mtp_int8_gemm: contiguous inputs required");
