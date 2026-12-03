@@ -845,10 +845,10 @@ The same reference lives in
 | `EXL2_TP_VOCAB_EMBED` | 1 | Vocab-parallel embedding + SUM-reduce |
 | `EXL2_TP_O_RS` | 1 | o_proj reduce-scatter variant (2 = all-layer host-resident shards, opt-in) |
 | `EXL2_O_RS_CPU` | 1 | Pinned-host o-RS shards staged per layer into a shared GPU pool (VRAM fix) |
-| `EXL2_TP_DOWN_RS` | 0 | down_proj reduce-scatter — **WIP, stalls at B=4 decode-graph replay**; opt-in only |
-| `EXL2_TP_ROW_REPL` | 1 | ROW_REPL master switch (both sub-fusions below default off) |
-| `EXL2_TP_ROW_REPL_O` | 0 | o_proj fp16 row-parallel fusion (off — measured 0.913× slower) |
-| `EXL2_TP_ROW_REPL_DOWN` | 0 | down row-path (off — parity bug + shares the DOWN_RS capture stall) |
+| `EXL2_TP_DOWN_RS` | 1 | down_proj row-parallel + reduce-scatter (default ON; capture stall fixed 2026-12-03) |
+| `EXL2_TP_ROW_REPL` | 1 | ROW_REPL master switch |
+| `EXL2_TP_ROW_REPL_O` | 1 | o_proj fp16 row-parallel fusion (default ON, user-confirmed) |
+| `EXL2_TP_ROW_REPL_DOWN` | 0 | fp16 down row-path (off — VRAM-prohibitive ~3.4 GB/rank; DOWN_RS covers down) |
 | `EXL2_TP_FUSE_AGNR` | auto | Allgather+norm-stat fusion threshold mode |
 | `EXL2_TP_FUSE_AGNR_KV` | 8192 | Row threshold for the KV allgather+norm fusion |
 | `EXL2_TP_GRAPH_KV_ENVELOPE` | 2048 | Graph-replay KV envelope; steps outside it trigger recapture |

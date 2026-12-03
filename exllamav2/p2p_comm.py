@@ -58,6 +58,11 @@ class P2PComm:
         self._next_slot = 0
         # Slot epoch: 0 = eager; each graph capture bumps to a fresh permanent region.
         self._epoch = 0
+        # Persistent epoch allocator: end_graph() resets the LIVE epoch to 0 (eager),
+        # so a fresh shape must draw a NEW unique epoch from this monotonic counter --
+        # otherwise every graph would reuse epoch 1 and share one protocol block /
+        # slot region (defeating the per-graph isolation the rendezvous relies on).
+        self._epoch_next = 0
 
         if os.environ.get("EXL2_TP_P2P", "1") == "0":
             return
@@ -102,11 +107,22 @@ class P2PComm:
             # same region across capture warmup vs capture (the ROW_REPL parity bug).
             self.ar_region_bytes = world * self.AR_SLOT_BYTES
             self._ar_nkeys = 32
-            self.flags_off = self.ar_off + self._ar_nkeys * 2 * self.ar_region_bytes
-            self.acks_off = self.flags_off + world * 8
-            self.counter_off = self.acks_off + world * 8
-            self.ptrs_off = self.counter_off + 8
+            # Per-epoch protocol blocks: each graph epoch (and eager epoch 0) owns its
+            # OWN counter + flags + acks. A capture retry or op-count divergence in one
+            # graph can then never poison another graph's rendezvous -- the global-counter
+            # deadlock behind the DOWN_RS / ROW_REPL_O / ROW_REPL_DOWN sub-fusion stalls
+            # (a failed capture re-runs warmup on one rank, advancing the shared counter
+            # past its peers; the next graph-start barrier spins forever). Block layout:
+            #   counter (8B) | flags (world*8B) | acks (world*8B).
+            self.MAX_EPOCHS = 256
+            self._proto_block = 8 + world * 16
+            self._proto_off = self.ar_off + self._ar_nkeys * 2 * self.ar_region_bytes
+            self.ptrs_off = self._proto_off + self.MAX_EPOCHS * self._proto_block
             total = self.ptrs_off + world * 8
+            # Eager (epoch 0) block offsets; _proto() selects the live epoch per call.
+            self.counter_off = self._proto_off
+            self.flags_off = self._proto_off + 8
+            self.acks_off = self._proto_off + 8 + world * 8
             self._ar_slots = {}
             self._ar_alt = {}
             self._ar_next = 0
@@ -151,6 +167,17 @@ class P2PComm:
         print(f"[p2p] rank {rank}: PCIe P2P collectives ENABLED "
               f"({self.NSLOTS} x 1 MB slots, world {world})", flush = True)
 
+    def _proto(self):
+        """(counter_off, flags_off, acks_off) for the LIVE epoch. Each graph epoch
+        owns a private protocol block, so a counter divergence in one graph can never
+        deadlock another graph's barrier (the global-counter stall behind the
+        DOWN_RS / ROW_REPL sub-fusions)."""
+        e = self._epoch
+        if e >= self.MAX_EPOCHS:
+            e = self.MAX_EPOCHS - 1
+        base = self._proto_off + e * self._proto_block
+        return base, base + 8, base + 8 + self.world * 8
+
     def begin_graph(self, epoch: int | None = None) -> int:
         """Start a permanent slot region for a graph capture (warmup + capture
         share it). Slots are NEVER reused across epochs, so persistent graphs can't
@@ -161,11 +188,23 @@ class P2PComm:
         collective keys map to the same slots, so the region is safely reused.
         Without this every recapture leaks a fresh region and a multi-batch server
         (envelope recaptures at job boundaries) exhausts the arena -- _slot returns
-        None and collectives silently drop to NCCL mid-capture."""
+        None and collectives silently drop to NCCL mid-capture.
+
+        Also RESETS this epoch's protocol block (counter/flags/acks) so every capture
+        attempt starts aligned at 0. Called in lockstep by all ranks (the forward
+        fan-out) and paired with the group-agreed capture retry in model.py, this keeps
+        the per-epoch counters identical across ranks even when a capture fails and
+        retries -- the fix for the sub-fusion capture-rendezvous deadlock."""
         if epoch is None:
-            self._epoch += 1
+            self._epoch_next += 1
+            self._epoch = self._epoch_next
         else:
             self._epoch = int(epoch)
+        if self.arena is not None:
+            e = min(self._epoch, self.MAX_EPOCHS - 1)
+            base = self._proto_off + e * self._proto_block
+            self.arena[base : base + self._proto_block].zero_()
+            torch.cuda.synchronize(self.rank)
         return self._epoch
 
     def end_graph(self):
@@ -225,8 +264,9 @@ class P2PComm:
         if not self.enabled:
             return
         from exllamav2.ext import exllamav2_ext as ext_c
+        c_off, f_off, a_off = self._proto()
         ext_c.p2p_barrier(self.arena.data_ptr(), self.peer_ptrs_dev.data_ptr(),
-                          self.acks_off, self.counter_off, self.world, self.rank)
+                          a_off, c_off, self.world, self.rank)
 
     def allgather(self, shard: torch.Tensor, key, full_shape):
         """
@@ -265,10 +305,11 @@ class P2PComm:
         # Eager ops (epoch 0) keep the full per-op ack rendezvous; graphed ops skip
         # the ack spin -- the graph-start barrier() covers the cross-replay hazard
         # (see the deferred-ack comment in p2p.cu).
+        c_off, f_off, a_off = self._proto()
         ext_c.p2p_allgather(
             self.arena.data_ptr(), self.peer_ptrs_dev.data_ptr(), shard.data_ptr(),
             slot * self.SLOT_BYTES, shard_bytes, row_bytes, self.world, self.rank,
-            self.flags_off, self.acks_off, self.counter_off,
+            f_off, a_off, c_off,
             1 if self._epoch == 0 else 0)
         off = slot * self.SLOT_BYTES
         nbytes = full_numel * shard.element_size()
@@ -308,10 +349,11 @@ class P2PComm:
             weight = weight.contiguous()
         if not residual.is_contiguous():
             residual = residual.contiguous()
+        c_off, f_off, a_off = self._proto()
         ext_c.p2p_ag_norm_res(
             self.arena.data_ptr(), self.peer_ptrs_dev.data_ptr(), shard.data_ptr(),
             slot * self.SLOT_BYTES, shard_bytes, row_bytes, self.world, self.rank,
-            self.flags_off, self.acks_off, self.counter_off,
+            f_off, a_off, c_off,
             1 if self._epoch == 0 else 0,
             weight, residual, out, rows, hidden, eps)
         return out
@@ -369,9 +411,10 @@ class P2PComm:
             self._ar_alt[k] = 0
         self._ar_alt[k] ^= 1
         scratch_off = self.ar_off + (s * 2 + self._ar_alt[k]) * self.ar_region_bytes
+        c_off, f_off, a_off = self._proto()
         ext_c.p2p_allreduce(
             self.arena.data_ptr(), self.peer_ptrs_dev.data_ptr(), t.data_ptr(),
             scratch_off, self.AR_SLOT_BYTES // t.element_size(), elems,
-            self.world, self.rank, self.flags_off, self.acks_off, self.counter_off, dtype,
+            self.world, self.rank, f_off, a_off, c_off, dtype,
             1 if self._epoch == 0 else 0)
         return True

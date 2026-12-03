@@ -832,14 +832,15 @@ class ExLlamaV2MLP(ExLlamaV2Module):
         # q_perm into gate/up's outputs, so the row GEMM needs no permutation (BUG 113
         # does not apply here). forward_tp_old then reduce-scatters the full-hidden
         # partial to the residual shard instead of allgathering the full intermediate
-        # (4x the bytes). EXL2_TP_DOWN_RS default OFF -- WIP: =1 STILL STALLS at the B>1
-        # decode-graph capture/first-replay (all GPUs 100%, P2P spin deadlock). The AR-region
-        # budget bump (2fc56a6, _ar_nkeys 8->32 + 256KB AR slot) was INSUFFICIENT: no AR
-        # fallback fires, so the deadlock is a deeper cross-rank P2P capture-rendezvous race
-        # (deferred-ack double-buffer reuse-distance violated when ranks drift; DOWN_RS doubles
-        # the per-round P2P op count). Unresolved -- keep =0 (column-parallel) until fixed.
+        # (4x the bytes). EXL2_TP_DOWN_RS default ON (user-confirmed 2026-12-03: 54->66 T/S
+        # on a short prompt with DOWN_RS=1 + ROW_REPL_O=1). The former B>1 decode-graph
+        # first-replay stall (all GPUs 100%, P2P spin deadlock) is FIXED: root cause was a
+        # capture retry re-running warmup on ONE rank while the GLOBAL P2P arena counter was
+        # never reset -> permanent cross-rank counter divergence -> graph-start barrier
+        # deadlock. Fix = per-epoch counter/flags/acks blocks + a group-agreed symmetric
+        # capture retry (p2p_comm.py / model.py). =0 restores column-parallel.
         # The quantized row GEMM applies down's q_perm in-kernel, so gate/up must load NATURAL
-        # (no output_map remap) -- see _gup_map below. =0 restores column-parallel.
+        # (no output_map remap) -- see _gup_map below.
         self._down_rs_row = False
         # Stage 3 (EXL2_TP_ROW_REPL): row-parallel down via an fp16 LOGICAL-order shard
         # (mirrors the o_proj O_RS path). matmul(gate/up shard in NATURAL column order,
@@ -850,18 +851,18 @@ class ExLlamaV2MLP(ExLlamaV2Module):
         # shard is built below. 2 collectives -> 1 per block, same as the o_proj row path.
         self._down_row_repl = False
         self._down_fp16_row_repl = None
-        # ROW_REPL master switch defaults ON; both sub-fusions default OFF
-        # (EXL2_TP_ROW_REPL_O=0, EXL2_TP_ROW_REPL_DOWN=0). The down row path breaks greedy
-        # parity via the quantized row-handle + output_map remap (the o_proj fp16 row path
-        # is verified EXACT, down is not), and an fp16 logical down shard is VRAM-prohibitive
-        # (~3.4 GB/rank). EXL2_TP_ROW_REPL_DOWN=1 re-enables the experimental down row path
-        # for debugging -- it shares the DOWN_RS=1 capture-rendezvous stall (row-parallel
-        # down + AR; see the EXL2_TP_DOWN_RS note above).
+        # ROW_REPL master switch defaults ON; EXL2_TP_ROW_REPL_O defaults ON (o_proj fp16
+        # row fusion, user-confirmed). EXL2_TP_ROW_REPL_DOWN defaults OFF: the fp16 logical
+        # down shard is VRAM-prohibitive (~3.4 GB/rank) and that down variant's greedy parity
+        # is unverified (the o_proj fp16 row path is EXACT). DOWN_RS=1 (default ON) covers the
+        # down row path via the quantized handle instead. ROW_REPL_DOWN=1 re-enables the fp16
+        # down variant for debugging; it shared the DOWN_RS capture-rendezvous stall, now
+        # fixed (see the EXL2_TP_DOWN_RS note above).
         if self.model.tp_context.seqpar and os.environ.get("EXL2_TP_ROW_REPL", "1") == "1" \
                 and os.environ.get("EXL2_TP_ROW_REPL_DOWN", "0") != "0":
             down_perm = self.down_proj.tp_load_rank_row(rank, BROADCAST_ID, BROADCAST_RS)
             self._down_row_repl = True
-        elif self.model.tp_context.seqpar and os.environ.get("EXL2_TP_DOWN_RS", "0") != "0":
+        elif self.model.tp_context.seqpar and os.environ.get("EXL2_TP_DOWN_RS", "1") != "0":
             down_perm = self.down_proj.tp_load_rank_row(rank, BROADCAST_ID, BROADCAST_RS)
             self._down_rs_row = True
         else:

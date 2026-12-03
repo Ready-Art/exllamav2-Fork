@@ -2012,7 +2012,6 @@ class ExLlamaV2:
                         _p2p)
                 try:
                     runner.capture()
-                    break
                 except Exception as e:
                     _capture_err = e
                     if os.environ.get("EXL2_TP_GRAPH_DEBUG", "0") != "0":
@@ -2023,6 +2022,23 @@ class ExLlamaV2:
                 finally:
                     if _p2p is not None:
                         _p2p.end_graph()
+                # Symmetric retry: the P2P rendezvous is lockstep across ranks, so a
+                # capture retry must happen on ALL ranks or NONE. A lone retry re-runs
+                # the warmup on one rank and diverges its epoch counter past its peers
+                # -> the next graph-start barrier spins forever (the DOWN_RS / ROW_REPL
+                # sub-fusion stall). Agree via MIN all-reduce: if ANY rank failed, every
+                # rank discards its runner and retries together; begin_graph re-zeroes
+                # the epoch protocol per attempt so the counters stay aligned.
+                _ok = runner is not None
+                import torch.distributed as _dist
+                if _dist.is_available() and _dist.is_initialized():
+                    _t = torch.tensor([1 if _ok else 0], dtype = torch.int32,
+                                      device = ctx.device)
+                    _dist.all_reduce(_t, op = _dist.ReduceOp.MIN)
+                    _ok = _t.item() == 1
+                if _ok:
+                    break
+                runner = None
             if runner is None:
                 if seq_len > 1:
                     # BUG 107: a verify-window capture failure must NOT disable the proven
