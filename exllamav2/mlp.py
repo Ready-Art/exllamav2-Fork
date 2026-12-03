@@ -850,12 +850,14 @@ class ExLlamaV2MLP(ExLlamaV2Module):
         # shard is built below. 2 collectives -> 1 per block, same as the o_proj row path.
         self._down_row_repl = False
         self._down_fp16_row_repl = None
-        # ROW_REPL down row-parallel defaults OFF: the quantized row-handle + output_map
-        # remap path breaks greedy parity (the o_proj fp16 row path is verified EXACT, down
-        # is not), and an fp16 logical down shard is VRAM-prohibitive (~3.4 GB/rank). So
-        # ROW_REPL fuses the o_proj block only (down stays column-parallel). EXL2_TP_ROW_REPL_DOWN=1
-        # re-enables the experimental down row path for debugging.
-        if self.model.tp_context.seqpar and os.environ.get("EXL2_TP_ROW_REPL", "0") == "1" \
+        # ROW_REPL master switch defaults ON; both sub-fusions default OFF
+        # (EXL2_TP_ROW_REPL_O=0, EXL2_TP_ROW_REPL_DOWN=0). The down row path breaks greedy
+        # parity via the quantized row-handle + output_map remap (the o_proj fp16 row path
+        # is verified EXACT, down is not), and an fp16 logical down shard is VRAM-prohibitive
+        # (~3.4 GB/rank). EXL2_TP_ROW_REPL_DOWN=1 re-enables the experimental down row path
+        # for debugging -- it shares the DOWN_RS=1 capture-rendezvous stall (row-parallel
+        # down + AR; see the EXL2_TP_DOWN_RS note above).
+        if self.model.tp_context.seqpar and os.environ.get("EXL2_TP_ROW_REPL", "1") == "1" \
                 and os.environ.get("EXL2_TP_ROW_REPL_DOWN", "0") != "0":
             down_perm = self.down_proj.tp_load_rank_row(rank, BROADCAST_ID, BROADCAST_RS)
             self._down_row_repl = True

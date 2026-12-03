@@ -3760,8 +3760,8 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             # the O_RS prefill shard). The earlier "never thinks" parity bug was the DOWN
             # output_map remap, fixed in mlp.py (down now uses the same fp16 logical matmul).
             self._o_fp16_row_repl = None
-            if os.environ.get("EXL2_TP_ROW_REPL", "0") == "1" \
-                    and os.environ.get("EXL2_TP_ROW_REPL_O", "1") != "0":
+            if os.environ.get("EXL2_TP_ROW_REPL", "1") == "1" \
+                    and os.environ.get("EXL2_TP_ROW_REPL_O", "0") != "0":
                 _rshard = self._build_o_fp16_row(rank)
                 if _rshard is not None:
                     self._o_fp16_row_repl = _rshard
