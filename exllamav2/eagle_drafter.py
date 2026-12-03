@@ -433,24 +433,30 @@ class EagleMistralDrafter:
                 x2 = x.reshape(-1, shp[-1])
                 if m <= 16:
                     return ext_c.mtp_int8_gemm(x2.contiguous(), e[0], e[1]).view(*shp[:-1], e[0].shape[0])
-                return self._w8a8_mm(x2, e[0], e[1]).view(*shp[:-1], e[0].shape[0])
+                return self._w8a16_mm(x2, e[0], e[1]).view(*shp[:-1], e[0].shape[0])
         return F.linear(x, w)
 
     @staticmethod
-    def _w8a8_mm(x: torch.Tensor, w8: torch.Tensor, ws: torch.Tensor) -> torch.Tensor:
-        """W8A8 GEMM for prefill-sized m: dynamic per-token symmetric INT8
-        activations + cuBLASLt int8 GEMM + fp16 dequant. Pads m to a multiple of
-        16 (torch._int_mm shape constraint); K/N of every drafter weight are
-        multiples of 8. Draft-path only -- acceptance, never output correctness."""
+    def _w8a16_mm(x: torch.Tensor, w8: torch.Tensor, ws: torch.Tensor) -> torch.Tensor:
+        """Weight-only INT8 GEMM with FP16 ACTIVATIONS for prefill-sized m.
+
+        W8A8 (per-token symmetric INT8 activations) is catastrophically lossy for
+        EAGLE's outlier activations: prefill KV cos fell to ~0.68 and compounded
+        across layers -> garbage drafts (acc/round~0). The m<=16 GEMV keeps fp16
+        activations and is exact; this extends that accuracy to prefill by
+        block-dequantizing the INT8 weight to fp16 and running a cuBLAS fp16 GEMM.
+        The transient is bounded to one row-block (no resident fp16 copy -- the
+        128B target leaves no GPU room for it). int8->fp16 is exact for -127..127,
+        so the only error vs fp16 originals is the weight quantization (~0.4%)."""
         m, k = x.shape
         n = w8.shape[0]
-        xs = x.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
-        x8 = torch.round(x / xs).clamp_(-127, 127).to(torch.int8)
-        pad = (-m) % 16
-        if pad:
-            x8 = torch.cat([x8, torch.zeros((pad, k), dtype=torch.int8, device=x.device)], dim=0)
-        acc = torch._int_mm(x8, w8.t())
-        out = (acc[:m].float() * xs.float() * ws.float().unsqueeze(0)).half()
+        out = torch.empty((m, n), dtype=torch.half, device=x.device)
+        blk = 2048
+        for i in range(0, n, blk):
+            j = min(i + blk, n)
+            wb = w8[i:j].half() * ws[i:j].unsqueeze(-1)
+            out[:, i:j] = x @ wb.t()
+            del wb
         return out
 
     def _draft_logits(self, h: torch.Tensor) -> torch.Tensor:

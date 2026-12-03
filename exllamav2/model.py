@@ -1335,6 +1335,7 @@ class ExLlamaV2:
         last_state = None
         row_states = None
         row_aux = None
+        _state_stag = None     # pinned-host staging for multi-chunk state export
         _prefill_trace = os.environ.get("EXL2_PREFILL_TRACE", "1") != "0"
 
         chunk_begin = 0
@@ -1448,7 +1449,12 @@ class ExLlamaV2:
             # print(f"Forward chunk length: {chunk_end - chunk_begin}")
 
             _last_id_only = last_id_only
-            _preprocess_only = preprocess_only or (chunk_end < q_len and last_id_only)
+            # State export (MTP/EAGLE prefill seeding) needs every chunk's pre-final-norm
+            # rows, so don't narrow non-last chunks to preprocess_only when states are
+            # requested -- last_id_only still keeps the head to one row per chunk.
+            _preprocess_only = preprocess_only or (
+                chunk_end < q_len and last_id_only
+                and not (return_last_state or return_row_states))
 
             # Long-prefill progress visibility (EXL2_PREFILL_TRACE=0 disables): an 80k
             # prompt is dozens of chunks over PCIe TP -- without this it looks hung.
@@ -1464,8 +1470,8 @@ class ExLlamaV2:
                 preprocess_only = _preprocess_only,
                 last_id_only = _last_id_only,
                 loras = loras,
-                return_last_state = return_last_state and remaining_q_len <= chunk_size,
-                return_row_states = return_row_states and remaining_q_len <= chunk_size,
+                return_last_state = return_last_state,
+                return_row_states = return_row_states,
                 return_row_aux = return_row_aux,
                 position_offsets = position_offsets,
                 abort_event = abort_event,
@@ -1519,14 +1525,44 @@ class ExLlamaV2:
                 stag[:, chunk_begin:chunk_end].copy_(ca, non_blocking = True)
                 row_aux = stag
 
+            # State export: a single-chunk forward hands back the GPU tensor unchanged
+            # (the graphed bonus/verify static-buffer contract). A multi-chunk prefill
+            # must cover EVERY row -- the drafter seeds from the whole prompt -- so
+            # stage each chunk to pinned host RAM (GPU accumulation OOMs long prompts;
+            # the DFlash aux pattern). Grow-only model-level buffer; callers consume it
+            # (copy to the drafter device / .float().cpu()) before the next prefill.
+            _st = r.get("row_states")
+            if _st is None:
+                _st = r.get("last_state")
+            if _st is not None:
+                if chunk_end < q_len or _state_stag is not None:
+                    if _state_stag is None:
+                        _state_stag = getattr(self, "_mtp_state_staging", None)
+                        if _state_stag is None or _state_stag.shape[0] != bsz \
+                                or _state_stag.shape[1] < q_len \
+                                or _state_stag.shape[-1] != _st.shape[-1]:
+                            _state_stag = torch.empty((bsz, q_len, _st.shape[-1]),
+                                                      dtype=_st.dtype, pin_memory=True)
+                            self._mtp_state_staging = _state_stag
+                    _state_stag[:, chunk_begin:chunk_end].copy_(_st, non_blocking=True)
+                else:
+                    last_state = _st
+                    if return_row_states:
+                        row_states = _st
+
             chunk_begin = chunk_end
             remaining_q_len -= chunk_size
-            last_state = r.get("last_state")
-            if r.get("row_states") is not None:
-                row_states = r["row_states"]
 
         if _i8_own_staging:
             cache.end_prefill_staging()
+
+        if _state_stag is not None:
+            # Every chunk's non_blocking D2H must land before the staging view leaves
+            # for the pipe / drafter.
+            torch.cuda.current_stream().synchronize()
+            last_state = _state_stag
+            if return_row_states:
+                row_states = _state_stag
 
         # BUG 117: checkpoint the FI plan buffers right after a long prefill so the
         # guard evidence distinguishes "corrupted during prefill" from "corrupted by

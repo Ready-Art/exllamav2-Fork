@@ -1071,8 +1071,15 @@ class MTPMPBatchDriver:
             ids_list, states_list, pos_list = [], [], []
             for bi, r in enumerate(rows):
                 pend = self.rows[r]["pending"]
-                ids_list.append(torch.tensor([pend], dtype=torch.long))
-                states_list.append(vstates[bi:bi + 1, :len(pend)].float().cpu())
+                # Commit the VERIFIED rows (seed bonus + accepted drafts) aligned with
+                # their hiddens -- exactly the scalar driver's commit_accepted(
+                # verify_ids[:m_acc+1], vstates[:m_acc+1], pos). `pend` is the EMISSION
+                # set (accepted drafts + the NEW bonus); committing it against vstates
+                # shifted every (token, hidden) pair by one slot (ids[0]=draft[0] paired
+                # with the seed bonus's hidden) -> misaligned EAGLE KV -> garbage drafts.
+                n_acc = len(pend)   # mode B: m_acc accepted drafts + the seed-bonus row
+                ids_list.append(vids[bi:bi + 1, :n_acc].cpu())
+                states_list.append(vstates[bi:bi + 1, :n_acc].float().cpu())
                 pos_list.append(pos[bi])
             self.drafter.commit_batch(rows, ids_list, states_list, pos_list)
         # One distributed rewind for every row (full layers: bookkeeping only; SWA: the
