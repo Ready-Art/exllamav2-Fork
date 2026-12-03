@@ -500,7 +500,7 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                 continue
             kvh = self.layer_num_kv_heads[i]
             hd = self.layer_head_dims[i]
-            if hd not in (256, 512):
+            if hd not in (64, 128, 256, 512):
                 continue
             device = self.model.cache_map.get(i, self.fixed_device)
             depth = self.layer_shapes_wk[i][1]
@@ -741,7 +741,7 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                     dtype = self.dtype, device = v
                 ).contiguous()
             elif getattr(self, "int8_primary", False) \
-                    and self.layer_head_dims[k] in (256, 512):
+                    and self.layer_head_dims[k] in (64, 128, 256, 512):
                 # INT8 primary: no full-depth fp16 buffer; the INT8 tensors are
                 # the storage. Keep existing ones (graph-baked addresses) unless
                 # the layer moved device.
@@ -1040,7 +1040,7 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
             dev = self.fixed_device if self.fixed_device is not None else self.model.cache_map.get(i, None)
             kvh = self.layer_num_kv_heads[i]
             hd = self.layer_head_dims[i]
-            _i8 = self.int8_primary and kvh > 0 and hd in (256, 512)
+            _i8 = self.int8_primary and kvh > 0 and hd in (64, 128, 256, 512)
             if _i8:
                 # INT8 primary: the INT8 tensors ARE the full-depth storage; fp16
                 # key_states stays None until transient prefill staging.
@@ -1099,7 +1099,7 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
             else:
                 kvh = self.layer_num_kv_heads[i]
                 hd = self.layer_head_dims[i]
-                if self.int8_primary and kvh > 0 and hd in (256, 512):
+                if self.int8_primary and kvh > 0 and hd in (64, 128, 256, 512):
                     if i not in self.kv_i8:
                         depth = self.layer_shapes_wk[i][1]
                         self.kv_i8[i] = (
