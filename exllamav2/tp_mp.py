@@ -687,28 +687,21 @@ def _worker_draft_head(ctx, hidden):
     Every rank participates (symmetric NCCL, same contract as the target head
     forward); the assembled logits slice off head padding. RAW GEMV (no headnorm)
     -- the drafter feeds already-normed hidden, matching its old full-head GEMV."""
-    from exllamav2.tensor_p import BROADCAST_VC
     model = ctx["model"]
     head = model.modules[model.head_layer_idx]
     # The gather's cached padded buffer is an inference tensor (created under the
     # loader/forward InferenceMode); the command handler runs outside it, so wrap.
     with torch.inference_mode():
         h = hidden.to(ctx["device"])
-        if getattr(head, "_head_int8", False):
-            shard = head.head_int8_matmul(h)
-        else:
-            # Match the target head forward EXACTLY (linear.py): dequantized weight
-            # orientation + bias + prescale. The raw linear.weight.t() matmul skipped
-            # bias/prescale, which diverges from the target's own logits on models
-            # whose head carries them (Mistral finetune) -> wrong draft argmax.
-            shard = torch.matmul(h, head.get_weight_tensor_dq())
-            if getattr(head, "has_bias", False):
-                shard = shard + head.get_bias_tensor()
-            _ps = getattr(head, "prescale", 1)
-            if _ps != 1:
-                shard = shard * _ps
-        full = model.tp_context._gather_nccl(shard.view(-1, shard.shape[-1]), BROADCAST_VC, 1, tag = 3)
-        full = full.view(shard.shape[0], -1)
+        # Use the target head's OWN forward -- the exact path that produces the
+        # serving output logits (fp16/INT8 matmul + bias + prescale + LoRA-head
+        # select + vocab-parallel allgather). The previous manual reimplementation
+        # (matmul(get_weight_tensor_dq) + bias + prescale + _gather_nccl) diverged
+        # from the target's logits under mtp_tp -> every draft argmax wrong ->
+        # acc/round 0.000. head.forward is symmetric on every rank (same collective
+        # contract) and is the ground truth, so draft logits == target logits.
+        full = head.forward(h)
+        full = full.reshape(-1, full.shape[-1])
         return full[:, :model.config.vocab_size].contiguous()
 
 
