@@ -34,7 +34,13 @@ _STATS_DIR = os.path.join(os.path.expanduser("~"), ".cache", "exllamav2-fork", "
 _MIN_OBSERVED = 4096      # tokens observed before the subset is trusted
 _SAVE_EVERY = 8192        # observations between persistence writes
 _PROBE_EVERY = 64         # draft windows between miss-rate probes
-_PROBE_MIN = 16           # probes before the gate may disable
+# At 16 probes a SINGLE noise miss (1/16 = 6.25%) trips the 5% gate; even a true 2%
+# miss rate has a ~28% chance of >=1 miss in 16 probes, so the head disabled itself
+# constantly by luck (server.log: 1/16, 1/17, 2/16 trips) and the 8192-token re-enable
+# cooldown never completed within a reply. 64 probes require >=4 misses to trip:
+# noise (1-3 misses) never disables, genuine degradation (e.g. 18.75%) still trips
+# fast (~21 probes). Threshold and cadence unchanged.
+_PROBE_MIN = 64           # probes before the gate may disable
 _MISS_RATE_MAX = 0.05     # disable above this probe miss rate
 # Minimum fraction of columns that must turn over before a rebuild swaps the subset
 # (and invalidates captured draft graphs). Debounces per-reply tie-boundary churn.
