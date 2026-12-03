@@ -539,6 +539,48 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 ctx.get("ring_backup_cold", {}).pop(entry_id, None)
                 ctx.get("gdn_backup_cold", {}).pop(entry_id, None)
                 conn.send(("ok", None))
+            elif cmd == "disk-save-cold-bundle":
+                # Prompt-cache DISK tier: serialize this rank's cold storage (flat
+                # K/V + detached ring/GDN snapshots) to its OWN shard file. All
+                # ranks write in parallel (batched large writes); the KV never
+                # crosses the pipe. Storage stays in RAM until the parent drops it
+                # after a successful save. args: (entry_id, path).
+                # Reply: ("ok", file_bytes) or ("ok", None) on failure.
+                entry_id, path = args
+                try:
+                    store, meta = ctx["cold_bundles"][entry_id]
+                    payload = {
+                        "store": store, "meta": meta,
+                        "ring": ctx.get("ring_backup_cold", {}).get(entry_id),
+                        "gdn": ctx.get("gdn_backup_cold", {}).get(entry_id),
+                    }
+                    tmp = path + ".tmp"
+                    torch.save(payload, tmp)
+                    os.replace(tmp, path)
+                    conn.send(("ok", os.path.getsize(path)))
+                except Exception:
+                    try:
+                        os.remove(path + ".tmp")
+                    except Exception:
+                        pass
+                    conn.send(("ok", None))
+            elif cmd == "disk-load-cold-bundle":
+                # Read this rank's shard file back into cold storage (one big
+                # sequential read per tensor; ranks read in parallel). The normal
+                # restore-row command then H2Ds it like a RAM-tier bundle.
+                # args: (entry_id, path). Reply: ("ok", True) / ("ok", None).
+                entry_id, path = args
+                try:
+                    payload = torch.load(path, map_location = "cpu", weights_only = True)
+                    ctx.setdefault("cold_bundles", {})[entry_id] = \
+                        (payload["store"], payload["meta"])
+                    if payload.get("ring") is not None:
+                        ctx.setdefault("ring_backup_cold", {})[entry_id] = payload["ring"]
+                    if payload.get("gdn") is not None:
+                        ctx.setdefault("gdn_backup_cold", {})[entry_id] = payload["gdn"]
+                    conn.send(("ok", True))
+                except Exception:
+                    conn.send(("ok", None))
             elif cmd == "sync":
                 torch.cuda.synchronize()
                 conn.send(("ok", None))
@@ -3918,6 +3960,89 @@ class TPProcessGroup:
         bundle["local_gdn"] = None
         bundle["shadow"] = None
         bundle["builtin"] = None
+
+    # ------------------------------------------------------------------ disk tier
+
+    def disk_save_bundle(self, bundle, directory):
+        """Persist an offloaded lineage to the DISK prompt-cache tier: every rank
+        writes its OWN shard file in parallel (the KV never crosses the pipe), the
+        master writes its slice + snapshots + MTP shadow. The caller frees the host
+        copies (drop_offload_bundle) after a successful save. Returns True on
+        success; on ANY failure partial files are removed and False returned (the
+        caller drops the bundle -- failure-soft, never a failed job)."""
+        eid = bundle["entry_id"]
+        mpath = os.path.join(directory, f"{eid}.m.pt")
+        for dev, w in sorted(self.workers.items()):
+            w.send("disk-save-cold-bundle",
+                   (eid, os.path.join(directory, f"{eid}.r{dev}.pt")))
+        ok = True
+        try:
+            payload = {
+                "master_flat": bundle["master_flat"],
+                "master_meta": bundle["master_meta"],
+                "local_snap": bundle.get("local_snap"),
+                "local_gdn": bundle.get("local_gdn"),
+                "shadow": bundle.get("shadow"),
+                "builtin": bundle.get("builtin"),
+                "pos": bundle["pos"], "wb": bundle["wb"],
+                "lora_id": bundle.get("lora_id", 0),
+            }
+            tmp = mpath + ".tmp"
+            torch.save(payload, tmp)
+            os.replace(tmp, mpath)
+        except Exception:
+            ok = False
+            try:
+                os.remove(mpath + ".tmp")
+            except Exception:
+                pass
+        for dev, w in sorted(self.workers.items()):
+            if w.recv() is None:
+                ok = False
+        if not ok:
+            self.disk_delete_files(eid, directory)
+        return ok
+
+    def disk_load_bundle(self, eid, directory, rec):
+        """Materialize a DISK-tier lineage back into host RAM: every rank reads its
+        shard file in parallel, the master reads its own; returns a bundle dict
+        ready for restore_row, or None on any failure (the caller drops the entry
+        and degrades to a full re-prefill). rec carries the index metadata."""
+        mpath = os.path.join(directory, f"{eid}.m.pt")
+        for dev, w in sorted(self.workers.items()):
+            w.send("disk-load-cold-bundle",
+                   (eid, os.path.join(directory, f"{eid}.r{dev}.pt")))
+        bundle = None
+        try:
+            p = torch.load(mpath, map_location = "cpu", weights_only = True)
+            bundle = {
+                "entry_id": eid, "ranks": {},
+                "master_flat": p["master_flat"], "master_meta": p["master_meta"],
+                "pos": p["pos"], "wb": p["wb"], "lora_id": p.get("lora_id", 0),
+                "local_snap": p.get("local_snap"), "local_gdn": p.get("local_gdn"),
+                "shadow": p.get("shadow"), "builtin": p.get("builtin"),
+                "bytes": rec["bytes"],
+            }
+        except Exception:
+            bundle = None
+        ok = bundle is not None
+        for dev, w in sorted(self.workers.items()):
+            if w.recv() is None:
+                ok = False
+        if not ok:
+            if bundle is not None:
+                self.drop_offload_bundle(bundle)
+            return None
+        return bundle
+
+    def disk_delete_files(self, eid, directory):
+        """Remove every file of one disk-tier lineage (idempotent, best-effort)."""
+        import glob as _glob
+        for p in _glob.glob(os.path.join(directory, f"{eid}.*")):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
 
     def _save_shadow_row(self, row):
         """D2H the MTP drafter's joined shadow prefix for one row (the gathered
