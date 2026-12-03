@@ -368,6 +368,10 @@ class ExLlamaV2ArchParams:
             self.lm.expect_keys += \
                 expect_keys_llama
             self.lm.supports_tp = True
+            # MP rides the generic forward_tp_old path (hd128, no fused kernel).
+            # The seqpar hidden-sharded residual is validated only on the Gemma-4
+            # per-layer-geometry path; Mistral keeps the replicated residual.
+            self.lm.tp_no_seqpar = True
 
         # Mixtral
 

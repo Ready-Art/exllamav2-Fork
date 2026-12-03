@@ -125,6 +125,11 @@ class ExLlamaV2Config:
     l3_rope_original_max_position_embeddings: int | None
     yarn_rope_factor: float | None
     yarn_rope_original_max_position_embeddings: int | None
+    yarn_rope_beta_fast: float | None
+    yarn_rope_beta_slow: float | None
+    yarn_rope_attention_factor: float | None
+    yarn_rope_mscale: float | None
+    yarn_rope_mscale_all_dim: float | None
     checkpoint_fused_mlp: bool
     checkpoint_offset_qzeros: bool
     mrope_section: list | None
@@ -198,6 +203,13 @@ class ExLlamaV2Config:
         self.scale_long_factor = None
         self.scale_short_factor = None
         self.alt_rope_method = None
+        self.yarn_rope_factor = None
+        self.yarn_rope_original_max_position_embeddings = None
+        self.yarn_rope_beta_fast = None
+        self.yarn_rope_beta_slow = None
+        self.yarn_rope_attention_factor = None
+        self.yarn_rope_mscale = None
+        self.yarn_rope_mscale_all_dim = None
 
         self.no_flash_attn = 'EXLLAMA_NO_FLASH_ATTN' in os.environ
         self.no_xformers = 'EXLLAMA_NO_XFORMERS' in os.environ
@@ -683,11 +695,18 @@ class ExLlamaV2Config:
             opt_subkey = "text_config",
         )
 
-        rs = read(read_config, dict, ["rope_scaling", "text_config->rope_scaling"], None)
+        # transformers 5.x moved rope scaling into `rope_parameters` (same schema as
+        # `rope_scaling`; Mistral Medium 3.5 ships yarn there). Gemma-4's nested
+        # per-layer-type rope_parameters has no top-level type/rope_type, so it falls
+        # through every branch unchanged.
+        rs = read(read_config, dict,
+                  ["rope_scaling", "text_config->rope_scaling",
+                   "rope_parameters", "text_config->rope_parameters"], None)
         if rs:
             scaling_type = rs.get("type", None)
             rope_type = rs.get("rope_type", None)
-            assert not (scaling_type and rope_type), "rope_scaling key has both `type` and `rope_type` subkeys"
+            assert not (scaling_type and rope_type) or scaling_type == rope_type, \
+                "rope_scaling key has conflicting `type` and `rope_type` subkeys"
             if not scaling_type: scaling_type = rope_type
             if scaling_type == "linear":
                 assert "factor" in rs, "'factor' missing from 'rope_scaling' config"
@@ -704,7 +723,16 @@ class ExLlamaV2Config:
             if scaling_type == "yarn":
                 self.alt_rope_method = "yarn"
                 self.yarn_rope_factor = rs["factor"]
-                self.yarn_rope_original_max_position_embeddings = rs["original_max_position_embeddings"]
+                self.yarn_rope_original_max_position_embeddings = \
+                    rs.get("original_max_position_embeddings",
+                           read_config.get("max_position_embeddings", self.max_seq_len))
+                # Optional HF yarn knobs (Mistral Medium 3.5: beta_fast 4, beta_slow 1,
+                # mscale 1.0, mscale_all_dim 0.0). Defaults match transformers.
+                self.yarn_rope_beta_fast = rs.get("beta_fast", None)
+                self.yarn_rope_beta_slow = rs.get("beta_slow", None)
+                self.yarn_rope_attention_factor = rs.get("attention_factor", None)
+                self.yarn_rope_mscale = rs.get("mscale", None)
+                self.yarn_rope_mscale_all_dim = rs.get("mscale_all_dim", None)
             if scaling_type == "llama3":
                 self.alt_rope_method = "llama3"
                 self.l3_rope_factor = rs["factor"]

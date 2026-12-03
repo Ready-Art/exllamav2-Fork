@@ -454,19 +454,26 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
             # The INT8 attention kernels do not apply logit softcapping.
             print("[kv-i8] EXL2_KV_INT8 ignored: model uses attn_logit_softcapping", flush=True)
             self.int8_primary = False
-        if self.int8_primary and not bool(getattr(cfg.arch.lm, "tp_per_layer_geometry", False)):
+        if self.int8_primary:
             # The fused (non-per-layer-geometry) TP attention kernel reads fp16 KV
-            # directly; INT8-primary dispatch lives in the per-layer geometry path.
-            print("[kv-i8] EXL2_KV_INT8 ignored: model lacks tp_per_layer_geometry", flush=True)
-            self.int8_primary = False
+            # directly; INT8-primary dispatch lives in forward_tp_old. Models that
+            # take the fused path (uniform hd 256/512, no qk_norm, no per-layer
+            # geometry) cannot use INT8-primary; everything else (Gemma-4 per-layer,
+            # Mistral/Llama/Qwen3 hd128 on forward_tp_old) can.
+            _per_layer_geo = bool(getattr(cfg.arch.lm, "tp_per_layer_geometry", False))
+            _fused_fp16 = (not _per_layer_geo and cfg.head_dim in (256, 512)
+                           and not cfg.use_qk_norm)
+            if _fused_fp16:
+                print("[kv-i8] EXL2_KV_INT8 ignored: fused fp16 TP attention path", flush=True)
+                self.int8_primary = False
         if self.int8_primary:
             _bad_hd = {self.layer_head_dims[i] for i in range(self.num_hidden_layers)
                        if not self.is_swa_layer[i] and self.layer_num_kv_heads[i] > 0}
-            _bad_hd -= {256, 512}
+            _bad_hd -= {64, 128, 256, 512}
             if _bad_hd:
                 # Per-layer gate: unsupported head dims keep fp16 (kv_i8 skips them).
                 print(f"[kv-i8] full layers with head_dim {sorted(_bad_hd)} stay fp16 "
-                      f"(INT8 kernels serve hd 256/512)", flush=True)
+                      f"(INT8 kernels serve hd 64/128/256/512)", flush=True)
         self.int8_shadow = self.int8_primary
         self.kv_i8: dict = {}
         # Per-row count of valid fp16 staging rows (prefill bookkeeping).
@@ -2099,7 +2106,14 @@ def tp_rank_cache(
         elif getattr(cfg, "hybrid_linear_attn", False):
             base = ExLlamaV2Cache_Hybrid
         else:
-            base = ExLlamaV2Cache_SWA if getattr(cfg, "sliding_window", 0) else ExLlamaV2Cache
+            base = ExLlamaV2Cache_SWA
+    elif base is ExLlamaV2Cache:
+        # The MP rank cache must be the SWA base even for non-sliding models
+        # (Mistral/Llama/Qwen3): it derives per-layer geometry, allocates on
+        # demand (lazy=True leaves the plain cache's k_cache None -> FA2 crash),
+        # and hosts the INT8-primary buffers. With sliding_window 0 every layer
+        # is a full-attention layer, so it subsumes the plain cache.
+        base = ExLlamaV2Cache_SWA
 
     per_layer_geo = bool(getattr(cfg.arch.lm, "tp_per_layer_geometry", False))
 

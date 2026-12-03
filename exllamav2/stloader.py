@@ -19,6 +19,10 @@ def convert_dtype(dt: str):
     elif dt == "F16": return torch.float16, 2
     elif dt == "BF16": return torch.bfloat16, 2
     elif dt == "F32": return torch.float, 4
+    # fp8 (Mistral-native EAGLE checkpoints store fp8_e4m3 weights + bf16 scales).
+    # stloader_read is a raw byte copy, so the 1-byte element size is all that matters.
+    elif dt == "F8_E4M3": return torch.float8_e4m3fn, 1
+    elif dt == "F8_E5M2": return torch.float8_e5m2, 1
     else:
         raise ValueError(f"Unknown dtype {dt}")
 

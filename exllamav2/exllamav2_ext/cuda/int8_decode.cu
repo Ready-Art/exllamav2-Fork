@@ -70,12 +70,8 @@ int8_decode_kernel
     {
         const int8_t* kp = kbase + (long)key * num_kv_heads * HD;
         const int8_t* vp = vbase + (long)key * num_kv_heads * HD;
-        #pragma unroll
-        for (int i = 0; i < DPL; i += 4)
-        {
-            *(int*)(kr + i) = *(const int*)(kp + i);
-            *(int*)(vr + i) = *(const int*)(vp + i);
-        }
+        int8_load_dims<DPL>(kr, kp);
+        int8_load_dims<DPL>(vr, vp);
         sk = __half2float(skbase[(long)key * num_kv_heads]);
         sv = __half2float(svbase[(long)key * num_kv_heads]);
     };
@@ -90,12 +86,8 @@ int8_decode_kernel
         {
             const int8_t* kp = kbase + (long)(key + 1) * num_kv_heads * HD;
             const int8_t* vp = vbase + (long)(key + 1) * num_kv_heads * HD;
-            #pragma unroll
-            for (int i = 0; i < DPL; i += 4)
-            {
-                *(int*)(kr2 + i) = *(const int*)(kp + i);
-                *(int*)(vr2 + i) = *(const int*)(vp + i);
-            }
+            int8_load_dims<DPL>(kr2, kp);
+            int8_load_dims<DPL>(vr2, vp);
             sk2 = __half2float(skbase[(long)(key + 1) * num_kv_heads]);
             sv2 = __half2float(svbase[(long)(key + 1) * num_kv_heads]);
         }
@@ -200,12 +192,8 @@ int8_verify_kernel
     {
         const int8_t* kp = kbase + (long)kv_begin * num_kv_heads * HD;
         const int8_t* vp = vbase + (long)kv_begin * num_kv_heads * HD;
-        #pragma unroll
-        for (int i = 0; i < DPL; i += 4)
-        {
-            *(int*)(kr + i) = *(const int*)(kp + i);
-            *(int*)(vr + i) = *(const int*)(vp + i);
-        }
+        int8_load_dims<DPL>(kr, kp);
+        int8_load_dims<DPL>(vr, vp);
         sk = __half2float(skbase[(long)kv_begin * num_kv_heads]);
         sv = __half2float(svbase[(long)kv_begin * num_kv_heads]);
     }
@@ -217,12 +205,8 @@ int8_verify_kernel
         {
             const int8_t* kp = kbase + (long)(key + 1) * num_kv_heads * HD;
             const int8_t* vp = vbase + (long)(key + 1) * num_kv_heads * HD;
-            #pragma unroll
-            for (int i = 0; i < DPL; i += 4)
-            {
-                *(int*)(kr2 + i) = *(const int*)(kp + i);
-                *(int*)(vr2 + i) = *(const int*)(vp + i);
-            }
+            int8_load_dims<DPL>(kr2, kp);
+            int8_load_dims<DPL>(vr2, vp);
             sk2 = __half2float(skbase[(long)(key + 1) * num_kv_heads]);
             sv2 = __half2float(svbase[(long)(key + 1) * num_kv_heads]);
         }
@@ -323,6 +307,10 @@ void int8_merge_cuda
         int8_decode_merge_kernel<512><<<mgrid, 512, 0, stream>>>(po, pl, o, num_head_rows, num_splits);
     else if (head_dim == 256)
         int8_decode_merge_kernel<256><<<mgrid, 256, 0, stream>>>(po, pl, o, num_head_rows, num_splits);
+    else if (head_dim == 128)
+        int8_decode_merge_kernel<128><<<mgrid, 128, 0, stream>>>(po, pl, o, num_head_rows, num_splits);
+    else if (head_dim == 64)
+        int8_decode_merge_kernel<64><<<mgrid, 64, 0, stream>>>(po, pl, o, num_head_rows, num_splits);
 }
 
 void int8_decode_cuda
@@ -362,13 +350,29 @@ void int8_decode_cuda
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
              depth, num_qo_heads, num_kv_heads, num_splits, scale_log2e);
     }
+    else if (head_dim == 128)
+    {
+        int8_decode_kernel<128><<<grid, 32, 0, stream>>>
+            (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             depth, num_qo_heads, num_kv_heads, num_splits, scale_log2e);
+    }
+    else if (head_dim == 64)
+    {
+        int8_decode_kernel<64><<<grid, 32, 0, stream>>>
+            (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             depth, num_qo_heads, num_kv_heads, num_splits, scale_log2e);
+    }
     else return;
 
     dim3 mgrid(num_qo_heads, batch_size);
     if (head_dim == 512)
         int8_decode_merge_kernel<512><<<mgrid, 512, 0, stream>>>(po, pl, o, num_qo_heads, num_splits);
-    else
+    else if (head_dim == 256)
         int8_decode_merge_kernel<256><<<mgrid, 256, 0, stream>>>(po, pl, o, num_qo_heads, num_splits);
+    else if (head_dim == 128)
+        int8_decode_merge_kernel<128><<<mgrid, 128, 0, stream>>>(po, pl, o, num_qo_heads, num_splits);
+    else
+        int8_decode_merge_kernel<64><<<mgrid, 64, 0, stream>>>(po, pl, o, num_qo_heads, num_splits);
 }
 
 void int8_verify_cuda
@@ -413,5 +417,21 @@ void int8_verify_cuda
              depth, q_len, num_qo_heads, num_kv_heads, num_splits, scale_log2e);
         dim3 mgrid(hr, batch_size);
         int8_decode_merge_kernel<256><<<mgrid, 256, 0, stream>>>(po, pl, o, hr, num_splits);
+    }
+    else if (head_dim == 128)
+    {
+        int8_verify_kernel<128><<<grid, 32, 0, stream>>>
+            (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             depth, q_len, num_qo_heads, num_kv_heads, num_splits, scale_log2e);
+        dim3 mgrid(hr, batch_size);
+        int8_decode_merge_kernel<128><<<mgrid, 128, 0, stream>>>(po, pl, o, hr, num_splits);
+    }
+    else if (head_dim == 64)
+    {
+        int8_verify_kernel<64><<<grid, 32, 0, stream>>>
+            (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             depth, q_len, num_qo_heads, num_kv_heads, num_splits, scale_log2e);
+        dim3 mgrid(hr, batch_size);
+        int8_decode_merge_kernel<64><<<mgrid, 64, 0, stream>>>(po, pl, o, hr, num_splits);
     }
 }

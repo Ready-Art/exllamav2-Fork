@@ -75,7 +75,16 @@ def get_rope_params_llama3(
     return inv_freq, 1.0
 
 # YaRN
-# Adapted from transformers: https://github.com/huggingface/transformers/blob/2e24ee4dfa39cc0bc264b89edbccc373c8337086/src/transformers/modeling_rope_utils.py#L163
+# Bit-matched to transformers 5.x modeling_rope_utils._compute_yarn_parameters
+# (verified against the installed reference on the dev rig). Key semantics:
+#   * the correction range uses ORIGINAL_max_position_embeddings (the pretraining
+#     context), NOT the runtime max_seq_len;
+#   * beta_fast/beta_slow come from the config (Mistral Medium 3.5: 4/1, not the
+#     paper-default 32/1);
+#   * the attention factor is attention_factor, else the mscale/mscale_all_dim
+#     ratio when BOTH are nonzero, else 0.1*ln(factor)+1;
+#   * yarn applies unconditionally -- a model trained with yarn uses it at every
+#     sequence length (the old max_seq_len>original gate silently disabled it).
 
 def get_rope_params_yarn(
     device: torch.Device,
@@ -87,59 +96,61 @@ def get_rope_params_yarn(
     if cfg.scale_alpha_value and cfg.scale_alpha_value != 1.0:
         base *= cfg.scale_alpha_value ** (cfg.head_dim / (cfg.head_dim - 2))
 
-    yarn_max_position_embeddings = cfg.max_seq_len
+    factor = cfg.yarn_rope_factor
+    original_max_position_embeddings = \
+        cfg.yarn_rope_original_max_position_embeddings or cfg.max_seq_len
 
-    # Only activate if longer than original ctx
-    if cfg.max_seq_len > cfg.yarn_rope_original_max_position_embeddings:
+    def _get_mscale(scale, mscale=1.0):
+        if scale <= 1:
+            return 1.0
+        return 0.1 * mscale * math.log(scale) + 1.0
 
-        head_dim = int(cfg.head_dim * cfg.partial_rotary_factor)
-        factor = cfg.yarn_rope_factor
+    attention_factor = cfg.yarn_rope_attention_factor
+    if attention_factor is None:
+        mscale = cfg.yarn_rope_mscale
+        mscale_all_dim = cfg.yarn_rope_mscale_all_dim
+        if mscale and mscale_all_dim:
+            attention_factor = float(_get_mscale(factor, mscale) / _get_mscale(factor, mscale_all_dim))
+        else:
+            attention_factor = _get_mscale(factor)
+    scaling_factor = attention_factor
 
-        # Sets the attention factor as suggested in the paper
-        # See: https://github.com/huggingface/transformers/blob/main/examples/modular-transformers/modeling_super.py#L190-L191
-        scaling_factor = 0.1 * math.log(factor) + 1.0
+    beta_fast = cfg.yarn_rope_beta_fast or 32
+    beta_slow = cfg.yarn_rope_beta_slow or 1
 
-        # Optional config options
-        # beta_fast/beta_slow: as suggested in the paper, default to 32/1 (correspondingly)
-        beta_fast = 32
-        beta_slow = 1
+    # Compute the inverse frequencies
+    def find_correction_dim(num_rotations, dim, base, max_position_embeddings):
+        """Inverse dimension formula to find the dimension based on the number of rotations"""
+        return (dim * math.log(max_position_embeddings / (num_rotations * 2 * math.pi))) / (2 * math.log(base))
 
-        # Compute the inverse frequencies
-        def find_correction_dim(num_rotations, dim, base, yarn_max_position_embeddings):
-            """Inverse dimension formula to find the dimension based on the number of rotations"""
-            return (dim * math.log(yarn_max_position_embeddings / (num_rotations * 2 * math.pi))) / (2 * math.log(base))
+    def find_correction_range(low_rot, high_rot, dim, base, max_position_embeddings):
+        """Find dimension range bounds based on rotations"""
+        low = math.floor(find_correction_dim(low_rot, dim, base, max_position_embeddings))
+        high = math.ceil(find_correction_dim(high_rot, dim, base, max_position_embeddings))
+        return max(low, 0), min(high, dim - 1)
 
-        def find_correction_range(low_rot, high_rot, dim, base, yarn_max_position_embeddings):
-            """Find dimension range bounds based on rotations"""
-            low = math.floor(find_correction_dim(low_rot, dim, base, yarn_max_position_embeddings))
-            high = math.ceil(find_correction_dim(high_rot, dim, base, yarn_max_position_embeddings))
-            return max(low, 0), min(high, dim - 1)
+    def linear_ramp_factor(min, max, dim):
+        if min == max:
+            max += 0.001  # Prevent singularity
 
-        def linear_ramp_factor(min, max, dim):
-            if min == max:
-                max += 0.001  # Prevent singularity
+        linear_func = (torch.arange(dim, dtype = torch.float32) - min) / (max - min)
+        ramp_func = torch.clamp(linear_func, 0, 1)
+        return ramp_func
 
-            linear_func = (torch.arange(dim, dtype = torch.float32) - min) / (max - min)
-            ramp_func = torch.clamp(linear_func, 0, 1)
-            return ramp_func
+    # Note on variable naming: "interpolation" comes from the original technique, where we interpolate the position IDs
+    # to expand the possible context length. In other words, interpolation = apply scaling factor.
+    pos_freqs = base ** (torch.arange(0, head_dim, 2).float().to(device) / head_dim)
+    inv_freq_extrapolation = 1.0 / pos_freqs
+    inv_freq_interpolation = 1.0 / (factor * pos_freqs)
 
-        # Note on variable naming: "interpolation" comes from the original technique, where we interpolate the position IDs
-        # to expand the possible context length. In other words, interpolation = apply scaling factor.
-        pos_freqs = base ** (torch.arange(0, head_dim, 2).float().to(device) / head_dim)
-        inv_freq_extrapolation = 1.0 / pos_freqs
-        inv_freq_interpolation = 1.0 / (factor * pos_freqs)
+    low, high = find_correction_range(beta_fast, beta_slow, head_dim, base, original_max_position_embeddings)
 
-        low, high = find_correction_range(beta_fast, beta_slow, head_dim, base, yarn_max_position_embeddings)
-
-        # Get n-dimensional rotational scaling corrected for extrapolation
-        inv_freq_extrapolation_factor = 1 - linear_ramp_factor(low, high, head_dim // 2).float().to(device)
-        inv_freq = (
-                inv_freq_interpolation * (1 - inv_freq_extrapolation_factor)
-                + inv_freq_extrapolation * inv_freq_extrapolation_factor
-        )
-    else:
-        inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2, device=device).float() / head_dim))
-        scaling_factor = 1.0
+    # Get n-dimensional rotational scaling corrected for extrapolation
+    inv_freq_extrapolation_factor = 1 - linear_ramp_factor(low, high, head_dim // 2).float().to(device)
+    inv_freq = (
+            inv_freq_interpolation * (1 - inv_freq_extrapolation_factor)
+            + inv_freq_extrapolation * inv_freq_extrapolation_factor
+    )
 
     return inv_freq, scaling_factor
 

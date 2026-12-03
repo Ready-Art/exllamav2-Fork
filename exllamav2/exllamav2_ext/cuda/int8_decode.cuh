@@ -4,6 +4,21 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
+// Per-lane INT8 dim load: DPL = HD/32 contiguous bytes. Vectorized 4-byte loads
+// for HD >= 128; 2-byte for HD 64 (synthetic parity geometry), scalar below.
+template <int DPL>
+__device__ __forceinline__ void int8_load_dims(int8_t* dst, const int8_t* src)
+{
+    constexpr int LD = (DPL >= 4) ? 4 : ((DPL >= 2) ? 2 : 1);
+    #pragma unroll
+    for (int i = 0; i < DPL; i += LD)
+    {
+        if constexpr (LD == 4) *(int*)(dst + i) = *(const int*)(src + i);
+        else if constexpr (LD == 2) *(short*)(dst + i) = *(const short*)(src + i);
+        else dst[i] = src[i];
+    }
+}
+
 // INT8 KV flash-decode (q_len=1, GQA, contiguous KV, split-KV). Ampere has no FP8;
 // KV is symmetric per-(token,head) INT8 with fp16 scales, dequantized in-register.
 // One WARP per CTA (no block syncs, no shared): grid (nq, num_splits, batch), each

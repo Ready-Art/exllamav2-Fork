@@ -530,6 +530,23 @@ def measure_quant(job, save_fn, model, hidden_state_offload_layers):
     states_filename = os.path.join(job["out_dir"], "hidden_states.safetensors")
     measurement = job.get("measurement", {})
 
+    # EXL2.5 uniform fast lane (-x25u): quantize.py overrides every tensor's strategy
+    # with a single uniform bit-width, so the ~12x mixed-bit variant grid + allocation
+    # search measured here is discarded. Collapse the measurement grids to that one
+    # uniform config -- one variant per projection, one combination -- keeping full
+    # calibration quality at ~1/12 the measurement cost.
+    global qparams_attn, qparams_mlp, qparams_gdn
+    _ex = job.get("exl25") or {}
+    _ub = int(_ex.get("uniform_bits") or 0)
+    if _ub:
+        _gs = int(_ex.get("group_size", 128))
+        _uqp = QParams(_gs, [_ub], [1.0], 4)
+        qparams_attn = [[_uqp, _uqp, _uqp, _uqp]]
+        qparams_mlp = [[_uqp, _uqp, _uqp]]
+        qparams_gdn = [[_uqp, _uqp, _uqp, _uqp, _uqp]]
+        print(f" -- EXL2.5 uniform {_ub}-bit (group {_gs}): single-config measurement "
+              f"(mixed-bit variant grid skipped)", flush=True)
+
     # Quantize
 
     last_ckpt_layer_name = "None"

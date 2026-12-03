@@ -104,12 +104,8 @@ int8_attn_fast_kernel
             {
                 const int8_t* kp = kbase + (long)(key + u) * num_kv_heads * HD;
                 const int8_t* vp = vbase + (long)(key + u) * num_kv_heads * HD;
-                #pragma unroll
-                for (int i = 0; i < DPL; i += 4)
-                {
-                    *(int*)(kr[u] + i) = *(const int*)(kp + i);
-                    *(int*)(vr[u] + i) = *(const int*)(vp + i);
-                }
+                int8_load_dims<DPL>(kr[u], kp);
+                int8_load_dims<DPL>(vr[u], vp);
                 sk[u] = __half2float(skbase[(long)(key + u) * num_kv_heads]);
                 sv[u] = __half2float(svbase[(long)(key + u) * num_kv_heads]);
             }
@@ -205,5 +201,21 @@ void int8_attn_fast_cuda
              depth, q_len, num_qo_heads, num_kv_heads, num_splits, batch_size,
              scale_log2e);
         int8_merge_cuda(po, pl, o, HR, batch_size, num_splits, 256, stream);
+    }
+    else if (head_dim == 128)
+    {
+        int8_attn_fast_kernel<128><<<grid, 128, 0, stream>>>
+            (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             depth, q_len, num_qo_heads, num_kv_heads, num_splits, batch_size,
+             scale_log2e);
+        int8_merge_cuda(po, pl, o, HR, batch_size, num_splits, 128, stream);
+    }
+    else if (head_dim == 64)
+    {
+        int8_attn_fast_kernel<64><<<grid, 128, 0, stream>>>
+            (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
+             depth, q_len, num_qo_heads, num_kv_heads, num_splits, batch_size,
+             scale_log2e);
+        int8_merge_cuda(po, pl, o, HR, batch_size, num_splits, 64, stream);
     }
 }

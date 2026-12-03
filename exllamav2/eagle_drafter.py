@@ -1,0 +1,1164 @@
+from __future__ import annotations
+import os
+import json
+import torch
+import torch.nn.functional as F
+
+from exllamav2.stloader import STFile
+from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
+
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from exllamav2.model import ExLlamaV2
+
+
+# ---------------------------------------------------------------------------
+# EAGLE drafter for Mistral Medium 3.5 (e.g. mistralai/Mistral-Medium-3.5-128B-EAGLE,
+# the drafter for Behemoth-128B-v3). EXPERIMENTAL.
+#
+# Checkpoint format is Mistral-native (params.json + consolidated.safetensors,
+# fp8_e4m3 weights with per-tensor qscale_weight):
+#
+#   eagle_linear            : 2H -> H fc, consumes cat([embed(tok), hidden])
+#   layers.{0..L-1}         : standard Mistral decoder layers (GQA, NEOX yarn
+#                             rope, SwiGLU, plain RMSNorm) -- L=2 on the 128B EAGLE
+#   norm                    : final RMSNorm
+#
+# embed_tokens and lm_head are SHARED with the target (never in the checkpoint).
+# Semantics verified against vLLM (mistral_eagle.py EagleMistralForCausalLM +
+# v1/spec_decode/eagle.py EagleProposer):
+#
+#   * fc input order: cat([inputs_embeds, hidden_states]) -- embed FIRST.
+#   * the conditioning hidden is the target's POST-final-norm state (the lm_head
+#     input). The MP driver taps PRE-final-norm states, so the target's final
+#     norm is applied here (EXL2_MTP_TARGET_NORM=0 disables, same as built-in MTP).
+#   * EAGLE's shifted pairing: KV slot j is computed from (token_{j+1}, hidden_j)
+#     with RoPE at position j. The token processed at a slot is always ONE AHEAD
+#     of the hidden it is paired with. Autoregressive draft steps reuse the
+#     drafter's own post-norm output as the next hidden (EAGLE recurrence).
+#
+# Because of the shift, the drafter keeps a per-row history of the target hiddens
+# it has consumed (host pinned fp16 ring): commit/heal/append-prefill need the
+# hidden ONE POSITION BEFORE the first token they process. The ring is indexed by
+# hidden position; kv_lens stay in the driver's TOKEN convention (kv_len tokens
+# committed == kv_len-1 pair slots filled).
+#
+# Rides the built-in-MTP MP protocol unchanged (BuiltinMTPMPAdapter ->
+# MTPMPDriver / MTPMPBatchDriver): own per-row KV, batched verify, draft graphs,
+# INT8 own-KV (EXL2_MTP_INT8_KV), INT8 weight-only GEMVs (EXL2_MTP_INT8_W),
+# sparse draft head, TP head fanout (EXL2_MTP_TP), prompt-cache export/import.
+# Verification always uses the target's full head -- drafting only affects the
+# acceptance rate, never the emitted distribution.
+# ---------------------------------------------------------------------------
+
+
+def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Plain RMSNorm (x * w, no +1 bias -- Mistral stores final weights). fp32
+    reduction in the fused ext kernel (BUG 38 pattern)."""
+    shape = x.shape
+    x2 = x.reshape(-1, shape[-1])
+    if not x2.is_contiguous():
+        x2 = x2.contiguous()
+    y = torch.empty_like(x2)
+    ext_c.rms_norm(x2, weight, y, eps)
+    return y.view(shape)
+
+
+class EagleMistralDrafter:
+
+    def __init__(
+        self,
+        model: ExLlamaV2,
+        draft_dir: str,
+        device: int | str = 0,
+        num_draft_tokens: int = 3,
+        max_seq_len: int | None = None,
+        max_batch: int = 1,
+        sparse_head_columns: int = 0,
+    ):
+        self.model = model
+        self.cfg = model.config
+        self.draft_dir = draft_dir
+        self.device = torch.device(device if isinstance(device, str) else f"cuda:{device}")
+        self.num_draft_tokens = num_draft_tokens
+        self.max_batch = max_batch
+        self._row = 0
+        self.kv_lens = [0] * max_batch
+        self.hidden_size = self.cfg.hidden_size
+        self.backbone_hidden_size = self.hidden_size
+        self.nq = self.cfg.num_attention_heads
+        self.nkv = self.cfg.num_key_value_heads
+        self.hd = self.cfg.head_dim
+        self.nkg = self.nq // self.nkv
+        self.eps = self.cfg.norm_eps
+        self.max_seq_len = max_seq_len or self.cfg.max_seq_len
+
+        self._vram_trace = os.environ.get("EXL2_VRAM_TRACE", "1") != "0"
+        self._vram_stage("init start (target loaded, drafter empty)")
+
+        # ---- checkpoint geometry (params.json) + cross-check vs the target
+        with open(os.path.join(draft_dir, "params.json"), encoding="utf8") as f:
+            self.params = json.load(f)
+        p = self.params
+        assert p["dim"] == self.hidden_size, "EAGLE dim != target hidden_size"
+        assert p["n_heads"] == self.nq and p["n_kv_heads"] == self.nkv, \
+            "EAGLE head counts != target"
+        assert p["head_dim"] == self.hd, "EAGLE head_dim != target"
+        assert p["vocab_size"] == self.cfg.vocab_size, "EAGLE vocab != target"
+        self.num_layers = int(p["n_layers"])
+        self.intermediate = int(p["hidden_dim"])
+        self.eps = float(p.get("norm_eps", self.eps))
+
+        # ---- weights (fp8 -> fp16 dequant at load; norms bf16 -> fp16)
+        self.layers: list[dict] = []
+        self._load_weights()
+        self._vram_stage("layer weights fp16")
+
+        # Target final norm: the driver pipes PRE-final-norm states; EAGLE consumes
+        # POST-norm (vLLM feeds the lm_head input). Plain Mistral RMSNorm (no +1).
+        self.target_norm_w = None
+        nk = getattr(self.cfg.arch.lm, "norm_key", "model.norm")
+        tn_key = self.cfg.arch.lm_prefix + nk + ".weight"
+        fn = self.cfg.tensor_file_map.get(tn_key)
+        if fn is not None:
+            st = STFile.open(fn, keymap=self.cfg.arch.keymap)
+            self.target_norm_w = st.get_tensor(tn_key, device=self.device).half()
+
+        # ---- shared embed / head (same schemes as the built-in MTP drafter)
+        self._tp_head = os.environ.get("EXL2_MTP_TP", "0") != "0"
+        self._pg = None
+        self._full_embed = None
+        self._full_head = None
+        emb_mod = self.model.modules[0]
+        if getattr(emb_mod, "_tp_vocab_shard", None) is not None:
+            key = self.cfg.arch.lm_prefix + getattr(self.cfg.arch.lm, "embed_key", "embed_tokens") + ".weight"
+            fn = self.cfg.tensor_file_map.get(key)
+            if fn is not None:
+                st = STFile.open(fn, keymap=self.cfg.arch.keymap)
+                self._full_embed = st.get_tensor(key, device=self.device).half()
+        head = self.model.modules[self.model.head_layer_idx]
+        if getattr(head, "_tp_vocab_parallel", False) and not self._tp_head:
+            key = self.cfg.arch.lm_prefix + "lm_head.weight"
+            fn = self.cfg.tensor_file_map.get(key)
+            if fn is not None:
+                st = STFile.open(fn, keymap=self.cfg.arch.keymap)
+                self._full_head = st.get_tensor(key, device=self.device).half()
+        self._vram_stage("full embed/head copies")
+
+        # ---- INT8 opt-ins (same env flags as the other drafters)
+        #   EXL2_MTP_INT8_W  -- weight-only INT8 GEMVs (m <= 16) + W8A8 _int_mm
+        #                       prefill (m > 16); fp16 layer originals DROPPED
+        #                       (the 128B target leaves no GPU room for both).
+        #   EXL2_MTP_INT8_KV -- INT8-primary own KV (no fp16 shadow), transient
+        #                       fp16 prefill staging only.
+        self._int8_w = os.environ.get("EXL2_MTP_INT8_W", "0") != "0"
+        self._int8_kv = os.environ.get("EXL2_MTP_INT8_KV", "0") != "0"
+        self._w8 = {}
+        self._embed8 = None
+        self._embeds = None
+
+        # ---- sparse draft head (opt-in; verification keeps the target full head)
+        self.sparse = None
+        if sparse_head_columns > 0:
+            from exllamav2.sparse_head import SparseHead, stats_key_for
+            _skey = stats_key_for(getattr(self.cfg, "model_dir", "model"), self.cfg.vocab_size)
+            if self._tp_head:
+                self.sparse = SparseHead(
+                    None, sparse_head_columns, _skey, self.cfg.vocab_size,
+                    self.device, int8=self._int8_w,
+                    full_logits_fn=self._tp_full_logits, full_rows_fn=self._tp_full_rows)
+            else:
+                if self._full_head is None:
+                    key = self.cfg.arch.lm_prefix + "lm_head.weight"
+                    fn = self.cfg.tensor_file_map.get(key)
+                    if fn is not None:
+                        st = STFile.open(fn, keymap=self.cfg.arch.keymap)
+                        self._full_head = st.get_tensor(key, device=self.device).half()
+                if self._full_head is not None:
+                    self.sparse = SparseHead(
+                        self._full_head, sparse_head_columns,
+                        stats_key_for(getattr(self.cfg, "model_dir", "model"),
+                                      self._full_head.shape[0]),
+                        self.cfg.vocab_size, self.device, int8=self._int8_w)
+                else:
+                    print("[eagle] sparse_draft_head needs an fp16 lm_head in the "
+                          "checkpoint; staying full head", flush=True)
+        self._vram_stage("sparse head")
+
+        if self._int8_w:
+            self._quantize_weights()
+        self._vram_stage("int8 weight copies")
+
+        # ---- own K/V cache, PER LAYER. Depth rounded to whole 128-token pages
+        # (FlashInfer paged view). Allocated outside InferenceMode (job threads
+        # mutate in place).
+        self.page_size = 128
+        self.max_seq_len = ((self.max_seq_len + self.page_size - 1) // self.page_size) * self.page_size
+        self.npages = self.max_seq_len // self.page_size
+        with torch.inference_mode(False):
+            self.k8 = []; self.v8 = []; self.ks = []; self.vs = []
+            self.k_cache = []; self.v_cache = []
+            self._i8_kvl = None
+            self._i8_po = self._i8_pl = None
+            self._i8_ver_bufs = {}
+            self._pf_k = [None] * self.num_layers
+            self._pf_v = [None] * self.num_layers
+            if self._int8_kv:
+                for _ in range(self.num_layers):
+                    self.k8.append(torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.int8, device=self.device))
+                    self.v8.append(torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.int8, device=self.device))
+                    self.ks.append(torch.zeros((max_batch, self.max_seq_len, self.nkv), dtype=torch.half, device=self.device))
+                    self.vs.append(torch.zeros((max_batch, self.max_seq_len, self.nkv), dtype=torch.half, device=self.device))
+                self._i8_kvl = torch.zeros((max_batch,), dtype=torch.int32, device=self.device)
+                splits = max(8, min(256, self.max_seq_len // 512))
+                self._i8_splits = splits
+                self._i8_po = torch.empty((max_batch, splits, self.nq, self.hd), dtype=torch.float32, device=self.device)
+                self._i8_pl = torch.empty((max_batch, splits, self.nq, 2), dtype=torch.float32, device=self.device)
+            else:
+                for _ in range(self.num_layers):
+                    self.k_cache.append(torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.half, device=self.device))
+                    self.v_cache.append(torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.half, device=self.device))
+        self._vram_stage("own KV (per layer)")
+
+        # ---- target-hidden history ring (host pinned fp16). EAGLE's shifted
+        # pairing needs hidden_{pos-1} when processing the token at pos; commit /
+        # heal / append-prefill read it back by position. Lazy-allocated on first
+        # prefill; indexed [row, hidden_position]. Entries stay valid after a
+        # rewind (only kv_lens shrink), which is what makes truncate+append reuse
+        # exact. export_row carries the two frontier hiddens (see import_row).
+        self._hist = None
+        self._last_tok = [None] * max_batch
+        self._hist_valid_from = [0] * max_batch
+
+        self._fi_decode = None
+        self._fi_prefill = None
+
+        # Whole-window draft CUDA graph (EXL2_MTP_DRAFT_GRAPH, default on like the
+        # built-in drafter; capture failure falls back to the eager batched chain).
+        self._draft_graph_enabled = os.environ.get("EXL2_MTP_DRAFT_GRAPH", "1") != "0"
+        self._draft_graphs = {}
+        self._draft_graph_failed = set()
+
+        self._build_rope()
+        self._vram_stage("init done (rope built)")
+
+    def _vram_stage(self, label):
+        if getattr(self, "_vram_trace", False):
+            a = torch.cuda.memory_allocated(self.device) / 1024 ** 2
+            r = torch.cuda.memory_reserved(self.device) / 1024 ** 2
+            print(f"[eagle][vram] {label}: alloc {a:.0f} MiB "
+                  f"reserved {r:.0f} MiB", flush=True)
+
+    # ------------------------------------------------------------------ load
+
+    def _load_weights(self):
+        st = STFile.open(os.path.join(self.draft_dir, "consolidated.safetensors"))
+
+        def deq(key: str) -> torch.Tensor:
+            w = st.get_tensor(key + ".weight", device=self.device)
+            if w.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                s = st.get_tensor(key + ".qscale_weight", device=self.device).float()
+                w = (w.to(torch.float32) * s).half()
+            else:
+                w = w.half()
+            return w.contiguous()
+
+        self.fc_w = deq("eagle_linear")
+        self.norm_w = st.get_tensor("norm.weight", device=self.device).half()
+        for i in range(self.num_layers):
+            pre = f"layers.{i}"
+            self.layers.append({
+                "q": deq(f"{pre}.attention.wq"),
+                "k": deq(f"{pre}.attention.wk"),
+                "v": deq(f"{pre}.attention.wv"),
+                "o": deq(f"{pre}.attention.wo"),
+                "w1": deq(f"{pre}.feed_forward.w1"),
+                "w2": deq(f"{pre}.feed_forward.w2"),
+                "w3": deq(f"{pre}.feed_forward.w3"),
+                "attention_norm": st.get_tensor(f"{pre}.attention_norm.weight", device=self.device).half(),
+                "ffn_norm": st.get_tensor(f"{pre}.ffn_norm.weight", device=self.device).half(),
+            })
+
+    def _build_rope(self):
+        from exllamav2 import rope
+        # The drafter's rope is the TARGET's rope (yarn on Mistral Medium 3.5).
+        # params.json carries the same yarn block; prefer the parsed target config
+        # (bit-matched to transformers) and cross-check the factor.
+        py = self.params.get("yarn")
+        if py is not None and self.cfg.alt_rope_method == "yarn":
+            assert float(py["factor"]) == float(self.cfg.yarn_rope_factor), \
+                "EAGLE yarn factor != target config"
+        inv_freq, sf = rope.get_rope_params(self.device, self.cfg, self.cfg.rotary_embedding_base)
+        t = torch.arange(self.max_seq_len, device=self.device, dtype=torch.float32)
+        freqs = torch.einsum("i,j->ij", t, inv_freq)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        self.sin = (emb.sin() * sf)[None, None, :, :].half()
+        self.cos = (emb.cos() * sf)[None, None, :, :].half()
+
+    # ------------------------------------------------------------- embeddings
+
+    def _embed(self, ids: torch.Tensor) -> torch.Tensor:
+        if self._embed8 is not None:
+            e = F.embedding(ids.to(self._embed8.device), self._embed8)
+            s = self._embeds[ids.to(self._embeds.device)]
+            return (e.float() * s.unsqueeze(-1)).half().to(self.device)
+        if getattr(self, "_full_embed", None) is not None:
+            return F.embedding(ids.to(self._full_embed.device), self._full_embed).to(self.device)
+        emb_mod = self.model.modules[0]
+        w = emb_mod.get_weight() if hasattr(emb_mod, "get_weight") else emb_mod.weight
+        if isinstance(w, tuple):
+            w = w[0]
+        return F.embedding(ids.to(w.device), w).to(self.device)
+
+    def _tp_full_logits(self, h: torch.Tensor) -> torch.Tensor:
+        shp = h.shape
+        return self._pg.draft_head_logits(h.reshape(-1, shp[-1])).view(*shp[:-1], -1).to(self.device)
+
+    def _tp_full_rows(self, ids: torch.Tensor) -> torch.Tensor:
+        return self._pg.draft_head_rows(ids).to(self.device)
+
+    def _head_logits(self, h: torch.Tensor) -> torch.Tensor:
+        if self._tp_head:
+            return self._tp_full_logits(h)
+        if getattr(self, "_full_head", None) is not None:
+            return self._lin(h.to(self._full_head.device), self._full_head, key="head").to(self.device)
+        head = self.model.modules[self.model.head_layer_idx]
+        if head.q_handle is not None:
+            from exllamav2.compat import safe_move_tensor
+            hh = safe_move_tensor(h, head.device())
+            return head.forward(hh).to(self.device)
+        if getattr(head, "_head_int8", False):
+            from exllamav2.compat import safe_move_tensor
+            hh = safe_move_tensor(h, head.device()).reshape(-1, h.shape[-1])
+            return head.head_int8_matmul(hh).view(*h.shape[:-1], -1).to(self.device)
+        w = head.linear.weight if head.linear is not None else head.get_weight()
+        return F.linear(h.to(w.device), w).to(self.device)
+
+    # -------------------------------------------------------------- INT8 / sparse
+
+    def _quantize_weights(self):
+        """Per-output-row symmetric INT8 + fp16 scale for every drafter weight.
+        Unlike the built-in MTP drafter, the fp16 layer originals are DROPPED:
+        a 128B target leaves no GPU room for both copies. m <= 16 runs the
+        weight-only kernel; prefill (m > 16) runs W8A8 via torch._int_mm with
+        dynamic per-token activation scales (draft-quality only -- verification
+        always uses the target). The embed copy goes INT8 too (row-dequant on
+        lookup). A local fp16 full head (non-TP-head mode) is kept for the sparse
+        rebuild; the TP-head mode never holds one.
+
+        _w8k uses STABLE STRING keys: the fp16 originals are dropped, so neither
+        id() nor a .cpu() rebind can serve as the lookup key."""
+        from exllamav2.mtp_drafter import Gemma4AssistantDrafter
+        self._w8k = {}
+        with torch.inference_mode(False):
+            self._w8k["fc"] = Gemma4AssistantDrafter._quant_rows(self.fc_w)
+            for l in range(self.num_layers):
+                for dst in ("q", "k", "v", "o", "w1", "w2", "w3"):
+                    self._w8k[f"{l}.{dst}"] = \
+                        Gemma4AssistantDrafter._quant_rows(self.layers[l][dst])
+            if getattr(self, "_full_head", None) is not None:
+                self._w8k["head"] = Gemma4AssistantDrafter._quant_rows(self._full_head)
+            # INT8 embed copy (whichever full table this mode holds); quantize on
+            # the source device, keep only the INT8 result on the drafter device.
+            emb = self._full_embed
+            if emb is None:
+                emb_mod = self.model.modules[0]
+                w = emb_mod.get_weight() if hasattr(emb_mod, "get_weight") else emb_mod.weight
+                if isinstance(w, tuple):
+                    w = w[0]
+                emb = w.half()
+            if emb is not None:
+                q8, qs = Gemma4AssistantDrafter._quant_rows(emb)
+                self._embed8 = q8.to(self.device)
+                self._embeds = qs.to(self.device)
+        # Drop the fp16 originals (_lin resolves them through _w8k).
+        self.fc_w = None
+        for L in self.layers:
+            for k in ("q", "k", "v", "o", "w1", "w2", "w3"):
+                L[k] = None
+        if getattr(self, "_full_embed", None) is not None:
+            self._full_embed = None
+        torch.cuda.empty_cache()
+        print(f"[eagle] INT8 weight-only GEMVs + W8A8 prefill enabled "
+              f"({len(self._w8k)} matrices, fp16 originals dropped)", flush=True)
+
+    def _lin(self, x: torch.Tensor, w: torch.Tensor, key: str | None = None) -> torch.Tensor:
+        """x @ w.t(). INT8 mode: weight-only kernel at m <= 16, W8A8 _int_mm above.
+        `key` resolves the quantized weight in _w8k (the fp16 original `w` is None
+        after the drop); without a key, id-based lookup serves kept tensors."""
+        shp = x.shape
+        m = x.numel() // shp[-1]
+        if self._int8_w:
+            e = self._w8k.get(key) if key is not None else \
+                (self._w8.get(id(w)) if w is not None else None)
+            if e is not None:
+                x2 = x.reshape(-1, shp[-1])
+                if m <= 16:
+                    return ext_c.mtp_int8_gemm(x2.contiguous(), e[0], e[1]).view(*shp[:-1], e[0].shape[0])
+                return self._w8a8_mm(x2, e[0], e[1]).view(*shp[:-1], e[0].shape[0])
+        return F.linear(x, w)
+
+    @staticmethod
+    def _w8a8_mm(x: torch.Tensor, w8: torch.Tensor, ws: torch.Tensor) -> torch.Tensor:
+        """W8A8 GEMM for prefill-sized m: dynamic per-token symmetric INT8
+        activations + cuBLASLt int8 GEMM + fp16 dequant. Pads m to a multiple of
+        16 (torch._int_mm shape constraint); K/N of every drafter weight are
+        multiples of 8. Draft-path only -- acceptance, never output correctness."""
+        m, k = x.shape
+        n = w8.shape[0]
+        xs = x.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+        x8 = torch.round(x / xs).clamp_(-127, 127).to(torch.int8)
+        pad = (-m) % 16
+        if pad:
+            x8 = torch.cat([x8, torch.zeros((pad, k), dtype=torch.int8, device=x.device)], dim=0)
+        acc = torch._int_mm(x8, w8.t())
+        out = (acc[:m].float() * xs.float() * ws.float().unsqueeze(0)).half()
+        return out
+
+    def _draft_logits(self, h: torch.Tensor) -> torch.Tensor:
+        sp = self.sparse
+        if sp is not None and sp.active:
+            return sp.logits(h)
+        return self._head_logits(h)
+
+    def _argmax_draft(self, logits: torch.Tensor) -> torch.Tensor:
+        tok = logits.argmax(dim=-1)
+        sp = self.sparse
+        if sp is not None and sp.active:
+            tok = sp.map_ids(tok)
+        return tok
+
+    def observe_tokens(self, ids: torch.Tensor):
+        if self.sparse is not None:
+            self.sparse.observe(ids)
+
+    def refresh_sparse_head(self):
+        if self.sparse is not None and self.sparse.rebuild():
+            self._draft_graphs.clear()
+
+    # ------------------------------------------------------- hidden history ring
+
+    def _ensure_hist(self):
+        if self._hist is None:
+            with torch.inference_mode(False):
+                self._hist = torch.empty(
+                    (self.max_batch, self.max_seq_len, self.hidden_size),
+                    dtype=torch.half, device="cpu", pin_memory=True)
+
+    def _hist_store(self, row: int, start: int, h: torch.Tensor):
+        """h (1, n, H) fp16 on device -> ring[row, start:start+n] (D2H, pinned)."""
+        self._ensure_hist()
+        n = h.shape[1]
+        self._hist[row, start:start + n].copy_(h[0].to("cpu", non_blocking=True))
+
+    def _hist_load(self, row: int, pos: int) -> torch.Tensor:
+        """ring[row, pos] -> (1, 1, H) fp16 on device. Guards the import invariant:
+        after import_row only positions >= valid_from are readable (restore is
+        always prefix-matched, so live flows never read below it)."""
+        assert self._hist is not None and pos >= self._hist_valid_from[row], \
+            f"[eagle] hidden history at {pos} unavailable (row {row}, " \
+            f"valid from {self._hist_valid_from[row]})"
+        return self._hist[row, pos:pos + 1].unsqueeze(0).to(self.device, non_blocking=True)
+
+    # -------------------------------------------------------------- attention
+
+    def _i8_attn_decode(self, l: int, q: torch.Tensor, kv_lens: list, row: int = None) -> torch.Tensor:
+        B = q.shape[0]
+        if row is not None:
+            k8, v8 = self.k8[l][row:row + 1], self.v8[l][row:row + 1]
+            ks, vs = self.ks[l][row:row + 1], self.vs[l][row:row + 1]
+        else:
+            k8, v8, ks, vs = self.k8[l], self.v8[l], self.ks[l], self.vs[l]
+        self._i8_kvl[:B].copy_(torch.tensor(kv_lens, dtype=torch.int32, device=self.device))
+        o = torch.empty(B, self.nq, self.hd, device=self.device, dtype=torch.half)
+        ext_c.int8_decode(q.contiguous(), k8, v8, ks, vs, o,
+                          self._i8_po[:B], self._i8_pl[:B], self._i8_kvl[:B],
+                          B, self.nq, self.nkv, self._i8_splits,
+                          self.hd ** -0.5, self.hd, none_tensor)
+        return o
+
+    def _i8_attn_verify(self, l: int, q: torch.Tensor, kv_len: int, row: int) -> torch.Tensor:
+        T = q.shape[1]
+        hr = self.nq * T
+        b = self._i8_ver_bufs.get((l, T))
+        if b is None:
+            with torch.inference_mode(False):
+                b = (torch.empty(1, self._i8_splits, hr, self.hd, dtype=torch.float32, device=self.device),
+                     torch.empty(1, self._i8_splits, hr, 2, dtype=torch.float32, device=self.device),
+                     torch.empty(1, T, self.nq, self.hd, dtype=torch.half, device=self.device))
+            self._i8_ver_bufs[(l, T)] = b
+        po, pl, o = b
+        kvl = torch.tensor([kv_len], dtype=torch.int32, device=self.device)
+        ext_c.int8_attn_fast(q.contiguous(), self.k8[l][row:row + 1], self.v8[l][row:row + 1],
+                             self.ks[l][row:row + 1], self.vs[l][row:row + 1], o, po, pl, kvl,
+                             1, T, self.nq, self.nkv, self._i8_splits,
+                             self.hd ** -0.5, self.hd, none_tensor)
+        return o
+
+    def _pf_begin(self, needed: int):
+        """Transient fp16 staging for INT8-primary prefill (FI paged-prefill reads
+        fp16; the int8 verify partials explode at chunk q_len). Per layer; the
+        committed prefix of the prefilling row is restored from INT8."""
+        if not self._int8_kv:
+            return
+        depth = ((max(needed, self.page_size) + self.page_size - 1) // self.page_size) * self.page_size
+        depth = min(depth, self.max_seq_len)
+        with torch.inference_mode(False):
+            for l in range(self.num_layers):
+                if self._pf_k[l] is None or self._pf_k[l].shape[1] < depth:
+                    self._pf_k[l] = torch.zeros((self.max_batch, depth, self.nkv, self.hd), dtype=torch.half, device=self.device)
+                    self._pf_v[l] = torch.zeros((self.max_batch, depth, self.nkv, self.hd), dtype=torch.half, device=self.device)
+                    r = self._row
+                    n = min(self.kv_lens[r] - 1, depth)   # pair slots committed
+                    if n > 0:
+                        ext_c.kv_dequant(self.k8[l][r], self.v8[l][r], self.ks[l][r], self.vs[l][r],
+                                         self._pf_k[l][r, :n], self._pf_v[l][r, :n],
+                                         0, n, self.nkv, self.hd)
+        torch.cuda.synchronize(self.device)
+
+    def _pf_end(self):
+        if not self._int8_kv:
+            return
+        self._pf_k = [None] * self.num_layers
+        self._pf_v = [None] * self.num_layers
+        torch.cuda.empty_cache()
+
+    def _fi_wrappers(self):
+        if self._fi_decode is None:
+            import flashinfer
+            from exllamav2 import attn_backend
+            with torch.inference_mode(False):
+                ws = attn_backend.FlashInferPaged._get_workspace(self.device)
+                self._fi_decode = flashinfer.BatchDecodeWithPagedKVCacheWrapper(ws, "NHD", backend="fa2")
+                self._fi_prefill = flashinfer.BatchPrefillWithPagedKVCacheWrapper(ws, "NHD", backend="fa2")
+
+    def _attn_own_kv(self, l: int, q: torch.Tensor, kv_len: int) -> torch.Tensor:
+        """q (1, T, nq, hd) fp16; causal attention over layer-l own KV [0, kv_len)."""
+        from exllamav2 import attn_backend
+        if not attn_backend.has_flashinfer:
+            return self._attn_own_kv_torch(l, q, kv_len)
+        self._fi_wrappers()
+        B, T, _, _ = q.shape
+        r = self._row
+        kc = self._pf_k[l] if self._int8_kv else self.k_cache[l]
+        vc = self._pf_v[l] if self._int8_kv else self.v_cache[l]
+        kp = kc[r].view(-1, self.page_size, self.nkv, self.hd)
+        vp = vc[r].view(-1, self.page_size, self.nkv, self.hd)
+        pv = (kv_len + self.page_size - 1) // self.page_size
+        indptr = torch.tensor([0, pv], dtype=torch.int32, device=self.device)
+        indices = torch.arange(pv, dtype=torch.int32, device=self.device)
+        lpl = torch.tensor([kv_len - (pv - 1) * self.page_size], dtype=torch.int32, device=self.device)
+        if T == 1:
+            self._fi_decode.plan(
+                indptr=indptr, indices=indices, last_page_len=lpl,
+                num_qo_heads=self.nq, num_kv_heads=self.nkv, head_dim=self.hd,
+                page_size=self.page_size, pos_encoding_mode="NONE",
+                logits_soft_cap=None, sm_scale=self.hd ** -0.5,
+                q_data_type=torch.half, kv_data_type=torch.half)
+            return self._fi_decode.run(q.view(B, self.nq, self.hd), (kp, vp)).view(B, T, self.nq, self.hd)
+        qo_indptr = torch.tensor([0, T], dtype=torch.int32, device=self.device)
+        self._fi_prefill.plan(
+            qo_indptr=qo_indptr,
+            paged_kv_indptr=indptr, paged_kv_indices=indices, paged_kv_last_page_len=lpl,
+            num_qo_heads=self.nq, num_kv_heads=self.nkv, head_dim_qk=self.hd,
+            page_size=self.page_size, causal=True, pos_encoding_mode="NONE",
+            logits_soft_cap=None, sm_scale=self.hd ** -0.5,
+            q_data_type=torch.half, kv_data_type=torch.half)
+        return self._fi_prefill.run(q.view(T, self.nq, self.hd), (kp, vp)).view(B, T, self.nq, self.hd)
+
+    def _attn_own_kv_torch(self, l: int, q: torch.Tensor, kv_len: int, row: int | None = None) -> torch.Tensor:
+        """No-FlashInfer fallback: causal GQA fp32 masked matmul (lower-right)."""
+        r = self._row if row is None else row
+        kc = self._pf_k[l] if self._int8_kv else self.k_cache[l]
+        vc = self._pf_v[l] if self._int8_kv else self.v_cache[l]
+        T = q.shape[1]
+        nq, nkv, hd = self.nq, self.nkv, self.hd
+        g = nq // nkv
+        k = kc[r, :kv_len].permute(1, 0, 2).float()
+        v = vc[r, :kv_len].permute(1, 0, 2).float()
+        qg = q[0].view(T, nkv, g, hd).permute(1, 0, 2, 3).float()
+        scores = torch.matmul(qg, k.transpose(-1, -2).unsqueeze(1)) * (hd ** -0.5)
+        qi = torch.arange(T, device=q.device).view(T, 1) + (kv_len - T)
+        ki = torch.arange(kv_len, device=q.device).view(1, kv_len)
+        scores = scores.masked_fill((ki > qi).view(1, T, 1, kv_len), float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        out = torch.matmul(probs, v.unsqueeze(1))
+        out = out.permute(1, 0, 2, 3).reshape(1, T, nq, hd)
+        return out.to(q.dtype)
+
+    def _attn_own_kv_batch_decode(self, l: int, q: torch.Tensor, kv_lens: list) -> torch.Tensor:
+        """Batched T=1 decode over all rows' layer-l pages."""
+        B = q.shape[0]
+        from exllamav2 import attn_backend
+        if not attn_backend.has_flashinfer:
+            outs = [self._attn_own_kv_torch(l, q[bi].view(1, 1, self.nq, self.hd),
+                                            kv_lens[bi], row=bi)[0, 0]
+                    for bi in range(B)]
+            return torch.stack(outs, dim=0)
+        self._fi_wrappers()
+        kc = self._pf_k[l] if self._int8_kv else self.k_cache[l]
+        vc = self._pf_v[l] if self._int8_kv else self.v_cache[l]
+        kp = kc.view(self.max_batch * self.npages, self.page_size, self.nkv, self.hd)
+        vp = vc.view(self.max_batch * self.npages, self.page_size, self.nkv, self.hd)
+        indptr = [0]
+        indices = []
+        lpl = []
+        for bi in range(B):
+            ln = max(1, kv_lens[bi])
+            pv = (ln + self.page_size - 1) // self.page_size
+            base = bi * self.npages
+            indices.extend(range(base, base + pv))
+            indptr.append(indptr[-1] + pv)
+            lpl.append(ln - (pv - 1) * self.page_size)
+        self._fi_decode.plan(
+            indptr=torch.tensor(indptr, dtype=torch.int32, device=self.device),
+            indices=torch.tensor(indices, dtype=torch.int32, device=self.device),
+            last_page_len=torch.tensor(lpl, dtype=torch.int32, device=self.device),
+            num_qo_heads=self.nq, num_kv_heads=self.nkv, head_dim=self.hd,
+            page_size=self.page_size, pos_encoding_mode="NONE",
+            logits_soft_cap=None, sm_scale=self.hd ** -0.5,
+            q_data_type=torch.half, kv_data_type=torch.half)
+        return self._fi_decode.run(q.view(B, self.nq, self.hd), (kp, vp))
+
+    # -------------------------------------------------------------- layer fwd
+
+    def _layer(self, l: int, x: torch.Tensor, slot: int) -> torch.Tensor:
+        """One Mistral decoder layer over (1, T, H), own KV at pair slots
+        [slot, slot+T). RoPE at the slot positions (EAGLE shifted convention)."""
+        B, T, _ = x.shape
+        assert B == 1
+        L = self.layers[l]
+        residual = x
+        xn = _rms_norm(x, L["attention_norm"], self.eps)
+        q = self._lin(xn, L["q"], key=f"{l}.q").view(B, T, self.nq, self.hd)
+        k = self._lin(xn, L["k"], key=f"{l}.k").view(B, T, self.nkv, self.hd)
+        v = self._lin(xn, L["v"], key=f"{l}.v").view(B, T, self.nkv, self.hd)
+        ext_c.rope_(q, self.sin, self.cos, slot, self.nq, self.hd, none_tensor, True)
+        ext_c.rope_(k, self.sin, self.cos, slot, self.nkv, self.hd, none_tensor, True)
+        r = self._row
+        if self._int8_kv:
+            ext_c.kv_quant_chunk(k[0], v[0], self.k8[l][r:r + 1], self.v8[l][r:r + 1],
+                                 self.ks[l][r:r + 1], self.vs[l][r:r + 1],
+                                 slot, T, self.nkv, self.hd)
+            if self._pf_k[l] is not None:
+                self._pf_k[l][r, slot:slot + T] = k[0]
+                self._pf_v[l][r, slot:slot + T] = v[0]
+        else:
+            self.k_cache[l][r, slot:slot + T] = k[0]
+            self.v_cache[l][r, slot:slot + T] = v[0]
+        kv_len = slot + T
+        if T == 1 and self._int8_kv:
+            ao = self._i8_attn_decode(l, q.view(B, self.nq, self.hd), [kv_len], row=r)
+            ao = ao.view(B, T, self.nq, self.hd)
+        elif self._int8_kv and self._pf_k[l] is None:
+            ao = self._i8_attn_verify(l, q, kv_len, r)
+        else:
+            ao = self._attn_own_kv(l, q, kv_len)
+        ao = ao.view(B, T, self.nq * self.hd)
+        x = self._lin(ao, L["o"], key=f"{l}.o") + residual
+        residual = x
+        xn = _rms_norm(x, L["ffn_norm"], self.eps)
+        g = self._lin(xn, L["w1"], key=f"{l}.w1")
+        u = self._lin(xn, L["w3"], key=f"{l}.w3")
+        d = self._lin(F.silu(g) * u, L["w2"], key=f"{l}.w2")
+        return d + residual
+
+    def _layer_batch_decode(self, l: int, x: torch.Tensor, slots: list) -> torch.Tensor:
+        """Batched single-token layer: x (B, 1, H), per-row pair slots."""
+        B = x.shape[0]
+        L = self.layers[l]
+        residual = x
+        xn = _rms_norm(x, L["attention_norm"], self.eps)
+        q = self._lin(xn, L["q"], key=f"{l}.q").view(B, 1, self.nq, self.hd)
+        k = self._lin(xn, L["k"], key=f"{l}.k").view(B, 1, self.nkv, self.hd)
+        v = self._lin(xn, L["v"], key=f"{l}.v").view(B, 1, self.nkv, self.hd)
+        pos_t = torch.tensor(slots, dtype=torch.int32, device=self.device)
+        ext_c.rope_(q, self.sin, self.cos, -1, self.nq, self.hd, pos_t, True)
+        ext_c.rope_(k, self.sin, self.cos, -1, self.nkv, self.hd, pos_t, True)
+        kv_lens = []
+        for bi in range(B):
+            s = slots[bi]
+            if not self._int8_kv:
+                self.k_cache[l][bi, s] = k[bi, 0]
+                self.v_cache[l][bi, s] = v[bi, 0]
+            kv_lens.append(s + 1)
+        if self._int8_kv:
+            ext_c.kv_quant_new(k, v, self.k8[l], self.v8[l], self.ks[l], self.vs[l],
+                               pos_t, B, 1, self.nkv, self.hd, none_tensor)
+            ao = self._i8_attn_decode(l, q.view(B, self.nq, self.hd), kv_lens)
+        else:
+            ao = self._attn_own_kv_batch_decode(l, q.view(B, self.nq, self.hd), kv_lens)
+        ao = ao.view(B, 1, self.nq * self.hd)
+        x = self._lin(ao, L["o"], key=f"{l}.o") + residual
+        residual = x
+        xn = _rms_norm(x, L["ffn_norm"], self.eps)
+        g = self._lin(xn, L["w1"], key=f"{l}.w1")
+        u = self._lin(xn, L["w3"], key=f"{l}.w3")
+        d = self._lin(F.silu(g) * u, L["w2"], key=f"{l}.w2")
+        return d + residual
+
+    def _norm_out(self, h: torch.Tensor) -> torch.Tensor:
+        return _rms_norm(h, self.norm_w, self.eps)
+
+    def _target_hidden(self, h: torch.Tensor) -> torch.Tensor:
+        if self.target_norm_w is not None and os.environ.get("EXL2_MTP_TARGET_NORM", "1") != "0":
+            return _rms_norm(h, self.target_norm_w, self.eps).half()
+        return h.half()
+
+    def _fc_in(self, tok: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+        emb = self._embed(tok)
+        return self._lin(torch.cat([emb, h], dim=-1), self.fc_w, key="fc")
+
+    def _step(self, tok: torch.Tensor, h: torch.Tensor, slot: int):
+        """One drafter step at PAIR SLOT `slot` (EAGLE: token one ahead of the
+        hidden). Returns (logits (1,1,V), next post-norm hidden (1,1,H))."""
+        x = self._fc_in(tok, h)
+        for l in range(self.num_layers):
+            x = self._layer(l, x, slot)
+        out = self._norm_out(x)
+        return self._draft_logits(out), out
+
+    def _step_batch(self, tok: torch.Tensor, h: torch.Tensor, slots: list):
+        x = self._fc_in(tok, h)
+        for l in range(self.num_layers):
+            x = self._layer_batch_decode(l, x, slots)
+        out = self._norm_out(x)
+        return self._draft_logits(out), out
+
+    # ---------------------------------------------------- streaming interface
+
+    @property
+    def kv_len(self):
+        return self.kv_lens[self._row]
+
+    @kv_len.setter
+    def kv_len(self, value):
+        self.kv_lens[self._row] = int(value)
+
+    def reset(self):
+        self.kv_len = 0
+        self._last_tok[self._row] = None
+        self._hist_valid_from[self._row] = 0
+
+    @torch.inference_mode()
+    def prefill(self, ids: torch.Tensor, target_states: torch.Tensor, start_pos: int = 0):
+        """Draft-extend over tokens at absolute positions [start_pos, start_pos+T).
+        EAGLE pairing: slot j consumes (token_{j+1}, hidden_j). A fresh prefill
+        fills slots 0..T-2 (token 0 has no preceding hidden -- vLLM drops it too);
+        an append prefill (start_pos>0) also fills slot start_pos-1 from the ring's
+        hidden_{start_pos-1}. The ring keeps hidden_{start_pos+T-1} for the next
+        operation. kv_len lands at start_pos+T (TOKEN convention)."""
+        if start_pos == 0:
+            self.reset()
+        else:
+            self.kv_len = min(self.kv_len, start_pos)
+        T = ids.shape[1]
+        if T == 0:
+            return
+        r = self._row
+        h_all = self._target_hidden(target_states.to(self.device))
+        self._ensure_hist()
+        # Pair hiddens: [ring[start_pos-1]] + h_all[0:T-1] (append), or h_all[0:T-1]
+        # (fresh). Pair tokens: ids[0:T] (append) / ids[1:T] (fresh).
+        if start_pos > 0:
+            h_prev = self._hist_load(r, start_pos - 1)
+            h_pairs = torch.cat([h_prev, h_all[:, :T - 1]], dim=1) if T > 1 else h_prev
+            toks = ids
+            slot0 = start_pos - 1
+        else:
+            h_pairs = h_all[:, :T - 1]
+            toks = ids[:, 1:]
+            slot0 = 0
+        n_pairs = toks.shape[1]
+        self._pf_begin(slot0 + n_pairs)
+        chunk = 1024
+        for s in range(0, n_pairs, chunk):
+            e = min(s + chunk, n_pairs)
+            x = self._fc_in(toks[:, s:e].to(self.device), h_pairs[:, s:e])
+            for l in range(self.num_layers):
+                x = self._layer(l, x, slot0 + s)
+            self._hist_store(r, slot0 + s, h_pairs[:, s:e])
+        self._pf_end()
+        # Frontier hidden (of the LAST token) for the next slot / commit / heal.
+        self._hist_store(r, start_pos + T - 1, h_all[:, T - 1:T])
+        self.kv_len = start_pos + T
+        self._last_tok[r] = int(ids[0, -1])
+        self._hist_valid_from[r] = min(self._hist_valid_from[r], start_pos)
+
+    def gather_target(self, cache):
+        pass
+
+    def _heal_refill(self, row: int, pos: int):
+        """The batch heal trims the row to pos-1 tokens but never re-commits the
+        drafter (no commit_bonus in begin_row). Restore the dropped frontier pair
+        slot pos-2 = (token_{pos-1}, hidden_{pos-2}) from the ring + last_tok."""
+        if self.kv_lens[row] == pos - 1 and pos >= 2 \
+                and self._last_tok[row] is not None \
+                and self._hist is not None and pos - 2 >= self._hist_valid_from[row]:
+            saved_row = self._row
+            self._row = row
+            tok = torch.tensor([[self._last_tok[row]]], dtype=torch.long, device=self.device)
+            h = self._hist_load(row, pos - 2)
+            x = self._fc_in(tok, h)
+            for l in range(self.num_layers):
+                x = self._layer(l, x, pos - 2)
+            self.kv_lens[row] = pos
+            self._row = saved_row
+
+    @torch.inference_mode()
+    def draft_window(self, base_tok: torch.Tensor, base_state: torch.Tensor, pos: int, num_tokens: int):
+        """Greedy draft of `num_tokens` from frontier `pos`. Mode-B contract:
+        base_tok is the UNCOMMITTED bonus at pos, base_state the hidden at pos-1.
+        EAGLE processes the bonus at PAIR SLOT pos-1 (RoPE pos-1), each step
+        processes its input one slot ahead of the paired hidden. Provisional KV
+        is rewound to the frontier afterwards."""
+        self._heal_refill(self._row, pos)
+        kv_save = self.kv_len
+        tok = base_tok.to(self.device)
+        h = self._target_hidden(base_state.to(self.device))
+        drafts = []
+        sp = self.sparse
+        probe = sp is not None and sp.should_probe()
+        slot = pos - 1
+        for i in range(num_tokens):
+            logits, h = self._step(tok, h, slot)
+            if i == 0 and probe:
+                sp.probe(h)
+            tok = self._argmax_draft(logits)
+            drafts.append(tok)
+            slot += 1
+        self.kv_len = kv_save
+        return torch.cat(drafts, dim=-1), None
+
+    @torch.inference_mode()
+    def commit(self, ids: torch.Tensor, target_states: torch.Tensor, pos: int):
+        """Advance own KV over committed tokens at [pos, pos+n). EAGLE pairs:
+        slot pos-1+k = (ids[k], hidden_{pos-1+k}); the first hidden comes from the
+        ring (it is the previous round's base_state), the rest are states[:-1].
+        The ring keeps states[-1] as the next frontier hidden."""
+        n = ids.shape[1]
+        if n == 0:
+            return
+        r = self._row
+        h_all = self._target_hidden(target_states.to(self.device))
+        h_prev = self._hist_load(r, pos - 1)
+        h_pairs = torch.cat([h_prev, h_all[:, :n - 1]], dim=1) if n > 1 else h_prev
+        x = self._fc_in(ids.to(self.device), h_pairs)
+        for l in range(self.num_layers):
+            x = self._layer(l, x, pos - 1)
+        self._hist_store(r, pos - 1, h_pairs)
+        self._hist_store(r, pos + n - 1, h_all[:, n - 1:n])
+        self.kv_len = max(self.kv_len, pos + n)
+        self._last_tok[r] = int(ids[0, -1])
+
+    @torch.inference_mode()
+    def commit_bonus(self, tok: torch.Tensor, state: torch.Tensor, pos: int):
+        """Heal re-commit of the token at pos: idempotent rewrite of pair slot
+        pos-1 = (tok, hidden_{pos-1} from the ring); the fresh state becomes the
+        frontier hidden at pos."""
+        r = self._row
+        h_prev = self._hist_load(r, pos - 1)
+        x = self._fc_in(tok.to(self.device), h_prev)
+        for l in range(self.num_layers):
+            x = self._layer(l, x, pos - 1)
+        self._hist_store(r, pos, self._target_hidden(state.to(self.device)))
+        self.kv_len = max(self.kv_len, pos + 1)
+        self._last_tok[r] = int(tok[0, -1])
+
+    def rewind(self, pos: int):
+        self.kv_len = min(self.kv_len, pos)
+
+    # ---------------------------------------------------- multi-batch interface
+
+    def gather_target_batch(self, rows):
+        pass
+
+    def prefill_row(self, row: int, ids: torch.Tensor, target_states: torch.Tensor,
+                    start_pos: int = 0):
+        self._row = row
+        self.prefill(ids, target_states, start_pos)
+
+    def reset_row(self, row: int):
+        self.kv_lens[row] = 0
+        self._last_tok[row] = None
+        self._hist_valid_from[row] = 0
+
+    @torch.inference_mode()
+    def draft_window_batch(self, base_tok: torch.Tensor, base_state: torch.Tensor,
+                           pos: list, num_tokens: int):
+        B = base_tok.shape[0]
+        for bi in range(B):
+            self._heal_refill(bi, pos[bi])
+        kv_save = list(self.kv_lens[:B])
+        sp = self.sparse
+        probe = sp is not None and sp.should_probe()
+        if self._draft_graph_enabled and not probe and num_tokens == self.num_draft_tokens:
+            g = self._draft_window_graph(base_tok, base_state, pos, B)
+            if g is not None:
+                self.kv_lens[:B] = kv_save
+                return g
+        tok = base_tok.to(self.device)
+        h = self._target_hidden(base_state.to(self.device))
+        slots = [p - 1 for p in pos]
+        drafts = []
+        for i in range(num_tokens):
+            logits, h = self._step_batch(tok, h, slots)
+            if i == 0 and probe:
+                sp.probe(h)
+            tok = self._argmax_draft(logits)
+            drafts.append(tok)
+            slots = [s + 1 for s in slots]
+        self.kv_lens[:B] = kv_save
+        return torch.cat(drafts, dim=-1).cpu()
+
+    def commit_batch(self, rows: list, ids_list: list, states_list: list, pos_list: list):
+        for bi, r in enumerate(rows):
+            self._row = bi
+            self.commit(ids_list[bi], states_list[bi], pos_list[bi])
+
+    def rewind_batch(self, rows: list, pos_list: list):
+        for bi, r in enumerate(rows):
+            self.kv_lens[bi] = min(self.kv_lens[bi], pos_list[bi])
+
+    def rewind_row(self, row: int, n: int):
+        self.kv_lens[row] = min(self.kv_lens[row], n)
+
+    # ---------------------------------------------------- whole-window draft graph
+
+    def _ensure_draft_graph(self, B: int):
+        ent = self._draft_graphs.get(B)
+        if ent is not None:
+            return ent
+        if B in self._draft_graph_failed:
+            return None
+        try:
+            import flashinfer
+            from exllamav2 import attn_backend
+            dev = self.device
+            H = self.hidden_size
+            W = self.num_draft_tokens
+            page = self.page_size
+            ws = attn_backend.FlashInferPaged._get_workspace(dev)
+
+            def mk_wrap():
+                return flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+                    ws, "NHD", use_cuda_graph=True, backend="fa2",
+                    paged_kv_indptr_buffer=torch.zeros(B + 1, dtype=torch.int32, device=dev),
+                    paged_kv_indices_buffer=torch.empty(B * self.npages, dtype=torch.int32, device=dev),
+                    paged_kv_last_page_len_buffer=torch.zeros(B, dtype=torch.int32, device=dev))
+
+            with torch.inference_mode(False):
+                ent = {
+                    "graph": None,
+                    "wraps": [[mk_wrap() for _ in range(W)] for _ in range(self.num_layers)],
+                    "state": torch.empty((B, 1, H), dtype=torch.half, device=dev),
+                    "id_in": torch.empty((B, 1), dtype=torch.long, device=dev),
+                    "ids": torch.empty((B, W), dtype=torch.long, device=dev),
+                    "pos": torch.zeros((B,), dtype=torch.int32, device=dev),
+                    "kvl": torch.zeros((B,), dtype=torch.int32, device=dev),
+                    "sparse_sig": self._sparse_sig(),
+                }
+                ent["id_in"].zero_()
+                ent["state"].zero_()
+                ent["pos"].fill_(1)
+                ent["kvl"].fill_(2)
+                if not self._int8_kv:
+                    for l in range(self.num_layers):
+                        for k in range(W):
+                            self._plan_graph_wrap(ent["wraps"][l][k], [2 + k] * B, B)
+
+                def step_fn():
+                    tok = ent["id_in"]
+                    h = ent["state"]
+                    p = ent["pos"]
+                    x = self._fc_in(tok, h)
+                    for l in range(self.num_layers):
+                        L = self.layers[l]
+                        residual = x
+                        xn = _rms_norm(x, L["attention_norm"], self.eps)
+                        q = self._lin(xn, L["q"], key=f"{l}.q").view(B, 1, self.nq, self.hd)
+                        kk = self._lin(xn, L["k"], key=f"{l}.k").view(B, 1, self.nkv, self.hd)
+                        vv = self._lin(xn, L["v"], key=f"{l}.v").view(B, 1, self.nkv, self.hd)
+                        ext_c.rope_(q, self.sin, self.cos, -1, self.nq, self.hd, p, True)
+                        ext_c.rope_(kk, self.sin, self.cos, -1, self.nkv, self.hd, p, True)
+                        if not self._int8_kv:
+                            ext_c.kv_write(kk, vv, self.k_cache[l], self.v_cache[l], p, B, 1,
+                                           self.nkv, self.hd, none_tensor)
+                            ao = ent["wraps"][l][k_step].run(q.view(B, self.nq, self.hd),
+                                                             (self.k_cache[l].view(self.max_batch * self.npages, page, self.nkv, self.hd),
+                                                              self.v_cache[l].view(self.max_batch * self.npages, page, self.nkv, self.hd)))
+                        else:
+                            ext_c.kv_quant_new(kk, vv, self.k8[l], self.v8[l], self.ks[l], self.vs[l],
+                                               p, B, 1, self.nkv, self.hd, none_tensor)
+                            ao = torch.empty(B, self.nq, self.hd, device=dev, dtype=torch.half)
+                            ext_c.int8_decode(q.view(B, self.nq, self.hd).contiguous(),
+                                              self.k8[l], self.v8[l], self.ks[l], self.vs[l], ao,
+                                              self._i8_po[:B], self._i8_pl[:B], ent["kvl"],
+                                              B, self.nq, self.nkv, self._i8_splits,
+                                              self.hd ** -0.5, self.hd, none_tensor)
+                        ao = ao.view(B, 1, self.nq * self.hd)
+                        x = self._lin(ao, L["o"], key=f"{l}.o") + residual
+                        residual = x
+                        xn = _rms_norm(x, L["ffn_norm"], self.eps)
+                        gg = self._lin(xn, L["w1"], key=f"{l}.w1")
+                        uu = self._lin(xn, L["w3"], key=f"{l}.w3")
+                        dd = self._lin(F.silu(gg) * uu, L["w2"], key=f"{l}.w2")
+                        x = dd + residual
+                    out = self._norm_out(x)
+                    logits = self._draft_logits(out)
+                    tok = self._argmax_draft(logits)
+                    ent["ids"][:, k_step:k_step + 1].copy_(tok)
+                    ent["state"].copy_(out)
+                    ent["id_in"].copy_(tok)
+                    ent["pos"].add_(1)
+                    if self._int8_kv:
+                        ent["kvl"].add_(1)
+
+                # W steps unrolled (k_step is the capture-time loop variable).
+                def full_fn():
+                    nonlocal k_step
+                    for k_step in range(W):
+                        step_fn()
+
+                k_step = 0
+                with torch.cuda.device(dev):
+                    s = torch.cuda.Stream(dev)
+                    s.wait_stream(torch.cuda.current_stream(dev))
+                    with torch.cuda.stream(s):
+                        for _ in range(3):
+                            full_fn()
+                    torch.cuda.current_stream(dev).wait_stream(s)
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, pool=torch.cuda.graph_pool_handle()):
+                        full_fn()
+                ent["graph"] = g
+            self._draft_graphs[B] = ent
+            print(f"[eagle] captured {W}-step batch draft graph (B={B}, "
+                  f"{self.num_layers} layers)", flush=True)
+            return ent
+        except Exception as e:
+            self._draft_graph_failed.add(B)
+            print(f"[eagle] draft graph capture failed B={B} "
+                  f"({type(e).__name__}: {e}); eager fallback", flush=True)
+            return None
+
+    def _plan_graph_wrap(self, wrap, kv_lens: list, B: int):
+        indptr = [0]
+        indices = []
+        lpl = []
+        for bi in range(B):
+            ln = max(1, kv_lens[bi])
+            pv = (ln + self.page_size - 1) // self.page_size
+            base = bi * self.npages
+            indices.extend(range(base, base + pv))
+            indptr.append(indptr[-1] + pv)
+            lpl.append(ln - (pv - 1) * self.page_size)
+        wrap.plan(
+            indptr=torch.tensor(indptr, dtype=torch.int32, device=self.device),
+            indices=torch.tensor(indices, dtype=torch.int32, device=self.device),
+            last_page_len=torch.tensor(lpl, dtype=torch.int32, device=self.device),
+            num_qo_heads=self.nq, num_kv_heads=self.nkv, head_dim=self.hd,
+            page_size=self.page_size, pos_encoding_mode="NONE",
+            logits_soft_cap=None, sm_scale=self.hd ** -0.5,
+            q_data_type=torch.half, kv_data_type=torch.half)
+
+    def _sparse_sig(self):
+        sp = self.sparse
+        if sp is None:
+            return None
+        return (id(sp.subset), sp.disabled)
+
+    def _draft_window_graph(self, base_tok, base_state, pos, B):
+        ent = self._ensure_draft_graph(B)
+        if ent is None:
+            return None
+        if ent["sparse_sig"] != self._sparse_sig():
+            self._draft_graphs.pop(B, None)
+            ent = self._ensure_draft_graph(B)
+            if ent is None:
+                return None
+        W = self.num_draft_tokens
+        # Step k attends over pair slots [0, pos-1+k+1) -> kv_len = pos+k.
+        if not self._int8_kv:
+            for l in range(self.num_layers):
+                for k in range(W):
+                    self._plan_graph_wrap(ent["wraps"][l][k], [p + k for p in pos], B)
+        ent["id_in"].copy_(base_tok.to(self.device))
+        ent["state"].copy_(self._target_hidden(base_state.to(self.device)))
+        ent["pos"].copy_(torch.tensor([p - 1 for p in pos], dtype=torch.int32, device=self.device))
+        ent["kvl"].copy_(torch.tensor(pos, dtype=torch.int32, device=self.device))
+        ent["graph"].replay()
+        return ent["ids"].cpu()
+
+    # ---------------------------------------------------- lineage save / restore
+
+    def export_row(self, row: int):
+        n = self.kv_lens[row]
+        out = {"kv_len": n, "last_tok": self._last_tok[row]}
+        npairs = max(0, n - 1)
+        if self._int8_kv:
+            for l in range(self.num_layers):
+                out[f"k8_{l}"] = self.k8[l][row, :npairs].detach().cpu()
+                out[f"v8_{l}"] = self.v8[l][row, :npairs].detach().cpu()
+                out[f"ks_{l}"] = self.ks[l][row, :npairs].detach().cpu()
+                out[f"vs_{l}"] = self.vs[l][row, :npairs].detach().cpu()
+        else:
+            for l in range(self.num_layers):
+                out[f"k_{l}"] = self.k_cache[l][row, :npairs].detach().cpu()
+                out[f"v_{l}"] = self.v_cache[l][row, :npairs].detach().cpu()
+        # Frontier hiddens: commit at pos=n reads ring[n-1]; the heal refill reads
+        # ring[n-2]. Restore is prefix-matched, so deeper reads never happen.
+        # Sync first: the ring writes are async D2H on the current stream, and at
+        # npairs==0 no blocking .cpu() copy above has drained them.
+        torch.cuda.current_stream(self.device).synchronize()
+        if self._hist is not None and n >= 1:
+            out["hist_last"] = self._hist[row, n - 1].clone()
+        if self._hist is not None and n >= 2:
+            out["hist_prev"] = self._hist[row, n - 2].clone()
+        return out
+
+    def import_row(self, row: int, st: dict, p: int):
+        if st is None:
+            self.reset_row(row)
+            return
+        n = min(st["kv_len"], p)
+        if p < st["kv_len"] - 1:
+            # The bundle carries only the two frontier hiddens; a restore deeper
+            # than frontier-1 would place them at the wrong positions and leave
+            # the ring unreadable below. Restore is prefix-matched in every live
+            # flow -- fail loudly rather than corrupt the draft lineage.
+            raise RuntimeError(
+                f"[eagle] partial restore below exported frontier-1 "
+                f"(p={p}, kv={st['kv_len']}) -- hidden history unavailable")
+        npairs = max(0, n - 1)
+        with torch.inference_mode():
+            if npairs > 0:
+                for l in range(self.num_layers):
+                    if self._int8_kv:
+                        if f"k8_{l}" in st:
+                            self.k8[l][row, :npairs].copy_(st[f"k8_{l}"][:npairs], non_blocking=True)
+                            self.v8[l][row, :npairs].copy_(st[f"v8_{l}"][:npairs], non_blocking=True)
+                            self.ks[l][row, :npairs].copy_(st[f"ks_{l}"][:npairs], non_blocking=True)
+                            self.vs[l][row, :npairs].copy_(st[f"vs_{l}"][:npairs], non_blocking=True)
+                        else:
+                            chunk = 4096
+                            for s in range(0, npairs, chunk):
+                                e = min(s + chunk, npairs)
+                                kc = st[f"k_{l}"][s:e].to(self.device, non_blocking=True)
+                                vc = st[f"v_{l}"][s:e].to(self.device, non_blocking=True)
+                                ext_c.kv_quant_chunk(kc, vc,
+                                                     self.k8[l][row:row + 1], self.v8[l][row:row + 1],
+                                                     self.ks[l][row:row + 1], self.vs[l][row:row + 1],
+                                                     s, e - s, self.nkv, self.hd)
+                    else:
+                        self.k_cache[l][row, :npairs].copy_(st[f"k_{l}"][:npairs], non_blocking=True)
+                        self.v_cache[l][row, :npairs].copy_(st[f"v_{l}"][:npairs], non_blocking=True)
+            torch.cuda.current_stream().synchronize()
+        self._ensure_hist()
+        if n >= 1 and "hist_last" in st:
+            self._hist[row, n - 1].copy_(st["hist_last"])
+        if n >= 2 and "hist_prev" in st:
+            self._hist[row, n - 2].copy_(st["hist_prev"])
+        self.kv_lens[row] = n
+        self._last_tok[row] = st.get("last_tok")
+        self._hist_valid_from[row] = max(0, n - 2)
