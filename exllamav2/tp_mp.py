@@ -697,7 +697,16 @@ def _worker_draft_head(ctx, hidden):
         if getattr(head, "_head_int8", False):
             shard = head.head_int8_matmul(h)
         else:
-            shard = h @ head.linear.weight.t()
+            # Match the target head forward EXACTLY (linear.py): dequantized weight
+            # orientation + bias + prescale. The raw linear.weight.t() matmul skipped
+            # bias/prescale, which diverges from the target's own logits on models
+            # whose head carries them (Mistral finetune) -> wrong draft argmax.
+            shard = torch.matmul(h, head.get_weight_tensor_dq())
+            if getattr(head, "has_bias", False):
+                shard = shard + head.get_bias_tensor()
+            _ps = getattr(head, "prescale", 1)
+            if _ps != 1:
+                shard = shard * _ps
         full = model.tp_context._gather_nccl(shard.view(-1, shard.shape[-1]), BROADCAST_VC, 1, tag = 3)
         full = full.view(shard.shape[0], -1)
         return full[:, :model.config.vocab_size].contiguous()
