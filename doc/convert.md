@@ -300,6 +300,13 @@ normally; gate logits (`in_proj_b/a`), hyper-connection weights, the QSA indexer
 projections and `mtp.*` pass through as fp16. During calibration the engram module can read
 the original bf16 shards directly (no pre-conversion needed).
 
+**Mistral Medium 3.5 / Behemoth-123B-v3** (`MistralForCausalLM`, dense 128B, 96 query / 8 KV
+heads, head_dim 128) converts with the ordinary pipeline and is **supported on EXL2.5**. Its
+YaRN scaling ships in the transformers-5.x `rope_parameters` block (factor 64, `beta_fast` 4,
+`beta_slow` 1, original context 4096) rather than `rope_scaling`; the converter and runtime
+read both, and the rope is bit-exact against transformers. Verified end-to-end on
+`Behemoth-123B-v3-EXL25-4U-HAD-AWQ-HB16` (4× RTX 3090) with MP tensor parallel and INT8 KV.
+
 **Important notes for EXL2.5 jobs:**
 
 - **Use a fresh work dir per job, and never resume across converter code changes.** The work
