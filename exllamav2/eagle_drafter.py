@@ -316,12 +316,15 @@ class EagleMistralDrafter:
     # ------------------------------------------------------------- embeddings
 
     def _embed(self, ids: torch.Tensor) -> torch.Tensor:
-        if getattr(self, "_embed_fp16", None) is not None:
-            return F.embedding(ids.to("cpu"), self._embed_fp16).to(self.device, non_blocking=True)
+        # GPU-resident INT8 embed FIRST: it is CUDA-graph-capturable (all device
+        # tensors). The host fp16 table below does ids.to("cpu"), which is illegal
+        # under capture and aborts the whole-window draft graph -> eager fallback.
         if self._embed8 is not None:
             e = F.embedding(ids.to(self._embed8.device), self._embed8)
             s = self._embeds[ids.to(self._embeds.device)]
             return (e.float() * s.unsqueeze(-1)).half().to(self.device)
+        if getattr(self, "_embed_fp16", None) is not None:
+            return F.embedding(ids.to("cpu"), self._embed_fp16).to(self.device, non_blocking=True)
         if getattr(self, "_full_embed", None) is not None:
             return F.embedding(ids.to(self._full_embed.device), self._full_embed).to(self.device)
         emb_mod = self.model.modules[0]
@@ -329,6 +332,21 @@ class EagleMistralDrafter:
         if isinstance(w, tuple):
             w = w[0]
         return F.embedding(ids.to(w.device), w).to(self.device)
+
+    def _ensure_gpu_embed(self):
+        """Lazily build the GPU-resident INT8 embed the whole-window draft graph needs.
+        The host fp16 table (_embed_fp16) forces ids.to("cpu") in _embed, which is
+        illegal under CUDA-graph capture and aborts the window -> permanent eager
+        draft. Called only when a graph is actually captured, so graph-off / gated-off
+        runs never pay the ~1.6 GB. Per-row INT8 (embed rows are not outlier-dominated
+        like the attention weights); _embed prefers this GPU copy once present."""
+        if self._embed8 is not None or getattr(self, "_embed_fp16", None) is None:
+            return
+        from exllamav2.mtp_drafter import Gemma4AssistantDrafter
+        with torch.inference_mode(False):
+            q8, qs = Gemma4AssistantDrafter._quant_rows(self._embed_fp16)
+            self._embed8 = q8.to(self.device)
+            self._embeds = qs.to(self.device)
 
     def _tp_full_logits(self, h: torch.Tensor) -> torch.Tensor:
         shp = h.shape
@@ -421,9 +439,12 @@ class EagleMistralDrafter:
                     w = w[0]
                 emb = w.half().cpu()
             if emb is not None:
-                # Embed lookup reads the fp16 HOST table (_embed_fp16) directly — exact,
-                # tiny per-step H2D. The INT8 GPU embed copy (_embed8/_embeds, ~1.6 GB)
-                # is therefore UNUSED: do not allocate it (saves ~1.6 GB drafter VRAM).
+                # Exact fp16 HOST table for eager paths (tiny per-step H2D). The
+                # whole-window draft graph needs a GPU-resident embed (the host table
+                # forces ids.to("cpu"), illegal under capture); that GPU INT8 copy
+                # (~1.6 GB) is built LAZILY by _ensure_gpu_embed() only when a graph is
+                # actually captured, so graph-off / gated-off runs keep the 3263aba
+                # VRAM saving and never pay for an embed they won't use.
                 self._embed_fp16 = emb.half().cpu().pin_memory()
             # fp16 norms were loaded on CPU in INT8 mode -> move to the GPU.
             self.norm_w = self.norm_w.to(self.device)
@@ -1090,6 +1111,9 @@ class EagleMistralDrafter:
         if B in self._draft_graph_failed:
             return None
         try:
+            # The captured window chains device argmax tokens into _embed; build the
+            # GPU-resident embed now so capture never hits the host ids.to("cpu") copy.
+            self._ensure_gpu_embed()
             import flashinfer
             from exllamav2 import attn_backend
             dev = self.device
