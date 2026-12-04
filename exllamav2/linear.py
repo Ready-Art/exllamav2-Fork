@@ -798,9 +798,23 @@ class ExLlamaV2Linear(ExLlamaV2Module):
             return
         if os.environ.get("EXL2_HEAD_INT8", "0") == "0":
             return
-        from exllamav2.mtp_drafter import Gemma4AssistantDrafter
+        # Per-group (128) symmetric INT8, NOT per-output-row: the lm_head rows are
+        # outlier-dominated, so per-row scales quantize the bulk of each row coarsely
+        # and collapse the EAGLE drafter's draft logits (constant-token drafts, acc~0)
+        # once head_int8 is on. Per-group keeps each 128-wide slice accurate.
+        self._head_int8_group = 128
+        w = self.linear.weight.data
+        N, K = w.shape
+        grp = self._head_int8_group
+        ng = K // grp
         with torch.inference_mode(False):
-            q, s = Gemma4AssistantDrafter._quant_rows(self.linear.weight.data)
+            q = torch.empty((N, K), dtype=torch.int8, device=w.device)
+            s = torch.empty((N, ng), dtype=torch.half, device=w.device)
+            for i in range(0, N, 4096):
+                blk = w[i:i + 4096].float().view(-1, ng, grp)
+                sc = blk.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+                q[i:i + blk.shape[0]] = torch.round(blk / sc).clamp_(-127, 127).to(torch.int8).view(-1, K)
+                s[i:i + blk.shape[0]] = sc.squeeze(-1).half()
             self.linear.weight = nn.Parameter(q, requires_grad = False)
             self._w8_scale = s
         self._head_int8 = True
@@ -814,11 +828,12 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         x = x.contiguous()
         w8 = self.linear.weight
         s = self._w8_scale
+        g = self._head_int8_group
         m = x.shape[0]
         if m <= 16:
-            return ext_c.mtp_int8_gemm(x, w8, s)
+            return ext_c.mtp_int8_gemm(x, w8, s, g)
         return torch.cat(
-            [ext_c.mtp_int8_gemm(x[a:a + 16], w8, s) for a in range(0, m, 16)],
+            [ext_c.mtp_int8_gemm(x[a:a + 16], w8, s, g) for a in range(0, m, 16)],
             dim = 0)
 
 
@@ -828,9 +843,10 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         hot path, which runs the INT8 kernel directly."""
         w8 = self.linear.weight
         s = self._w8_scale
+        g = self._head_int8_group
         out = torch.empty(w8.shape, dtype = torch.half, device = w8.device)
         for i in range(0, w8.shape[0], 32768):
-            out[i:i + 32768] = w8[i:i + 32768].half() * s[i:i + 32768].unsqueeze(1)
+            out[i:i + 32768] = w8[i:i + 32768].half() * s[i:i + 32768].repeat_interleave(g, dim = 1)
         return out
 
 
