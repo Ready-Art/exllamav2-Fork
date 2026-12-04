@@ -1014,9 +1014,13 @@ class EagleMistralDrafter:
         sp = self.sparse
         probe = sp is not None and sp.should_probe()
         # The TP-head fanout (draft_head_logits) does a .cpu() copy + pipe send per
-        # step, which is not CUDA-graph-capturable; under mtp_tp run eager (same
-        # gate as the built-in Qwen3.5 drafter) instead of failing capture each call.
-        if self._draft_graph_enabled and not self._tp_head and not probe \
+        # step, which is not CUDA-graph-capturable. BUT when the sparse head is ACTIVE
+        # the draft logits are a master-local subset GEMV (no fanout/collective), so the
+        # window IS capturable under mtp_tp. Allow the graph in that case; the sparse_sig
+        # guard in _draft_window_graph recaptures on subset swap/disable, and probe
+        # windows (full-head fanout) stay eager. Sparse-inactive under TP stays eager.
+        _sparse_local = sp is not None and sp.active
+        if self._draft_graph_enabled and (not self._tp_head or _sparse_local) and not probe \
                 and num_tokens == self.num_draft_tokens:
             g = self._draft_window_graph(base_tok, base_state, pos, B)
             if g is not None:
@@ -1160,6 +1164,12 @@ class EagleMistralDrafter:
                         x = dd + residual
                     out = self._norm_out(x)
                     logits = self._draft_logits(out)
+                    # Under mtp_tp the graph is only valid while the sparse head keeps
+                    # the logits master-local. If it disabled mid-capture, _draft_logits
+                    # would take the non-capturable fanout — abort so replay never bakes a
+                    # collective (caller falls back to eager).
+                    if self._tp_head and (self.sparse is None or not self.sparse.active):
+                        raise RuntimeError("sparse head inactive under TP; draft graph needs the master-local subset")
                     tok = self._argmax_draft(logits)
                     ent["ids"][:, k_step:k_step + 1].copy_(tok)
                     ent["state"].copy_(out)
