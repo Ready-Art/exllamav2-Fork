@@ -88,7 +88,8 @@ void int8_decode
     int num_splits,
     double sm_scale,
     int head_dim,
-    torch::Tensor row_map
+    torch::Tensor row_map,
+    int group_size
 )
 {
     TORCH_CHECK_DTYPE(q, kHalf);
@@ -128,7 +129,7 @@ void int8_decode
         (const int*) kv_len_dev.data_ptr(),
         row_map_ptr,
         depth, batch_size, num_qo_heads, num_kv_heads, num_splits,
-        (float) sm_scale, head_dim, stream
+        (float) sm_scale, head_dim, group_size, stream
     );
 }
 
@@ -152,7 +153,8 @@ void int8_verify
     int num_splits,
     double sm_scale,
     int head_dim,
-    torch::Tensor row_map
+    torch::Tensor row_map,
+    int group_size
 )
 {
     TORCH_CHECK_DTYPE(q, kHalf);
@@ -189,7 +191,7 @@ void int8_verify
         (const int*) kv_len_dev.data_ptr(),
         row_map_ptr,
         depth, batch_size, q_len, num_qo_heads, num_kv_heads, num_splits,
-        (float) sm_scale, head_dim, stream
+        (float) sm_scale, head_dim, group_size, stream
     );
 }
 
@@ -206,7 +208,8 @@ void kv_quant_chunk
     int dst_row,
     int n,
     int kv_heads,
-    int head_dim
+    int head_dim,
+    int group_size
 )
 {
     TORCH_CHECK_DTYPE(src_k, kHalf);
@@ -227,7 +230,7 @@ void kv_quant_chunk
         (int8_t*) v_i8.data_ptr(),
         (half*) k_scale.data_ptr(),
         (half*) v_scale.data_ptr(),
-        dst_row, n, kv_heads, head_dim, (int) k_i8.size(1)
+        dst_row, n, kv_heads, head_dim, (int) k_i8.size(1), group_size
     );
 }
 
@@ -246,7 +249,8 @@ void kv_quant_new
     int q_len,
     int kv_heads,
     int head_dim,
-    torch::Tensor row_map
+    torch::Tensor row_map,
+    int group_size
 )
 {
     TORCH_CHECK_DTYPE(src_k, kHalf);
@@ -276,7 +280,7 @@ void kv_quant_new
         (half*) v_scale.data_ptr(),
         (const int32_t*) pos.data_ptr(),
         row_map_ptr,
-        batch_size, q_len, kv_heads, head_dim, (int) k_i8.size(1)
+        batch_size, q_len, kv_heads, head_dim, (int) k_i8.size(1), group_size
     );
 }
 
@@ -293,7 +297,8 @@ void kv_dequant
     int start,
     int n,
     int kv_heads,
-    int head_dim
+    int head_dim,
+    int group_size
 )
 {
     TORCH_CHECK_DTYPE(k_i8, kChar);
@@ -314,7 +319,7 @@ void kv_dequant
         (const half*) v_scale.data_ptr(),
         (half*) dst_k.data_ptr(),
         (half*) dst_v.data_ptr(),
-        start, n, kv_heads, head_dim
+        start, n, kv_heads, head_dim, group_size
     );
 }
 
@@ -338,7 +343,8 @@ void int8_attn_fast
     int num_splits,
     double sm_scale,
     int head_dim,
-    torch::Tensor row_map
+    torch::Tensor row_map,
+    int group_size
 )
 {
     TORCH_CHECK_DTYPE(q, kHalf);
@@ -376,7 +382,7 @@ void int8_attn_fast
         (const int*) kv_len_dev.data_ptr(),
         row_map_ptr,
         depth, batch_size, q_len, num_qo_heads, num_kv_heads, num_splits,
-        (float) sm_scale, head_dim, stream
+        (float) sm_scale, head_dim, group_size, stream
     );
 }
 

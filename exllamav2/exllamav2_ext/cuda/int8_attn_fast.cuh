@@ -29,6 +29,7 @@ void int8_attn_fast_cuda
     int num_splits,
     float sm_scale,
     int head_dim,
+    int group_size,
     cudaStream_t stream
 );
 

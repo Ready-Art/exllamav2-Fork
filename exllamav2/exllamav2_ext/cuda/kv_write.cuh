@@ -70,7 +70,8 @@ void kv_quant_new_cuda
     int q_len,
     int kv_heads,
     int head_dim,
-    int dst_depth
+    int dst_depth,
+    int group_size
 );
 
 // Dequantize INT8 KV rows [start, start+n) of ONE cache row (src: depth, kvh, hd
@@ -89,7 +90,8 @@ void kv_dequant_cuda
     int start,
     int n,
     int kv_heads,
-    int head_dim
+    int head_dim,
+    int group_size
 );
 
 // Quantize a contiguous fp16 chunk (n, kvh, hd) into one row of a full-depth INT8
@@ -107,7 +109,8 @@ void kv_quant_chunk_cuda
     int n,
     int kv_heads,
     int head_dim,
-    int dst_depth
+    int dst_depth,
+    int group_size
 );
 
 #endif

@@ -203,25 +203,25 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         py::arg("o"), py::arg("po"), py::arg("pl"), py::arg("kv_len_dev"),
         py::arg("batch_size"), py::arg("num_qo_heads"), py::arg("num_kv_heads"),
         py::arg("num_splits"), py::arg("sm_scale"), py::arg("head_dim"),
-        py::arg("row_map") = torch::Tensor());
+        py::arg("row_map") = torch::Tensor(), py::arg("group_size") = 0);
     m.def("mtp_int8_gemm", &mtp_int8_gemm, "mtp_int8_gemm",
         py::arg("x"), py::arg("w8"), py::arg("scale"), py::arg("group_size") = 0);
     m.def("kv_quant_chunk", &kv_quant_chunk, "kv_quant_chunk",
         py::arg("src_k"), py::arg("src_v"), py::arg("k_i8"), py::arg("v_i8"),
         py::arg("k_scale"), py::arg("v_scale"), py::arg("dst_row"),
-        py::arg("n"), py::arg("kv_heads"), py::arg("head_dim"));
+        py::arg("n"), py::arg("kv_heads"), py::arg("head_dim"), py::arg("group_size") = 0);
     m.def("int8_verify", &int8_verify, "int8_verify",
         py::arg("q"), py::arg("k_i8"), py::arg("v_i8"), py::arg("k_scale"), py::arg("v_scale"),
         py::arg("o"), py::arg("po"), py::arg("pl"), py::arg("kv_len_dev"),
         py::arg("batch_size"), py::arg("q_len"), py::arg("num_qo_heads"), py::arg("num_kv_heads"),
         py::arg("num_splits"), py::arg("sm_scale"), py::arg("head_dim"),
-        py::arg("row_map") = torch::Tensor());
+        py::arg("row_map") = torch::Tensor(), py::arg("group_size") = 0);
     m.def("int8_attn_fast", &int8_attn_fast, "int8_attn_fast",
         py::arg("q"), py::arg("k_i8"), py::arg("v_i8"), py::arg("k_scale"), py::arg("v_scale"),
         py::arg("o"), py::arg("po"), py::arg("pl"), py::arg("kv_len_dev"),
         py::arg("batch_size"), py::arg("q_len"), py::arg("num_qo_heads"), py::arg("num_kv_heads"),
         py::arg("num_splits"), py::arg("sm_scale"), py::arg("head_dim"),
-        py::arg("row_map") = torch::Tensor());
+        py::arg("row_map") = torch::Tensor(), py::arg("group_size") = 0);
     m.def("int8_attn_hmma", &int8_attn_hmma, "int8_attn_hmma",
         py::arg("q"), py::arg("k_i8"), py::arg("v_i8"), py::arg("k_scale"), py::arg("v_scale"),
         py::arg("o"), py::arg("po"), py::arg("pl"), py::arg("kv_len_dev"),
@@ -238,9 +238,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         py::arg("src_k"), py::arg("src_v"), py::arg("k_i8"), py::arg("v_i8"),
         py::arg("k_scale"), py::arg("v_scale"), py::arg("pos"),
         py::arg("batch_size"), py::arg("q_len"), py::arg("kv_heads"),
-        py::arg("head_dim"), py::arg("row_map") = torch::Tensor());
+        py::arg("head_dim"), py::arg("row_map") = torch::Tensor(), py::arg("group_size") = 0);
     m.def("kv_dequant", &kv_dequant, "kv_dequant",
         py::arg("k_i8"), py::arg("v_i8"), py::arg("k_scale"), py::arg("v_scale"),
         py::arg("dst_k"), py::arg("dst_v"), py::arg("start"),
-        py::arg("n"), py::arg("kv_heads"), py::arg("head_dim"));
+        py::arg("n"), py::arg("kv_heads"), py::arg("head_dim"), py::arg("group_size") = 0);
 }

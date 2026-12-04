@@ -47,7 +47,8 @@ int8_attn_fast_kernel
     int num_kv_heads,
     int num_splits,
     int batch_size,
-    float scale_log2e
+    float scale_log2e,
+    int group_size
 )
 {
     constexpr int DPL = HD / 32;
@@ -69,6 +70,8 @@ int8_attn_fast_kernel
     const int lane = threadIdx.x & 31;
     const int d0 = lane * DPL;
     const int kvh = h / (num_qo_heads / num_kv_heads);
+    const int ng = group_size > 0 ? HD / group_size : 1;
+    const int gidx = group_size > 0 ? d0 / group_size : 0;
 
     const int chunk = (kv_len + num_splits - 1) / num_splits;
     const int kv_begin = split * chunk;
@@ -89,8 +92,9 @@ int8_attn_fast_kernel
 
     const int8_t* kbase = k_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD + d0;
     const int8_t* vbase = v_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD + d0;
-    const half* skbase = k_scale + (long)br * depth * num_kv_heads + kvh;
-    const half* svbase = v_scale + (long)br * depth * num_kv_heads + kvh;
+    const half* skbase = k_scale + ((long)br * depth * num_kv_heads + kvh) * ng + gidx;
+    const half* svbase = v_scale + ((long)br * depth * num_kv_heads + kvh) * ng + gidx;
+    const long sstride = (long)num_kv_heads * ng;
 
     for (int key = kv_begin; key < kv_end; key += U)
     {
@@ -106,8 +110,8 @@ int8_attn_fast_kernel
                 const int8_t* vp = vbase + (long)(key + u) * num_kv_heads * HD;
                 int8_load_dims<DPL>(kr[u], kp);
                 int8_load_dims<DPL>(vr[u], vp);
-                sk[u] = __half2float(skbase[(long)(key + u) * num_kv_heads]);
-                sv[u] = __half2float(svbase[(long)(key + u) * num_kv_heads]);
+                sk[u] = __half2float(skbase[(long)(key + u) * sstride]);
+                sv[u] = __half2float(svbase[(long)(key + u) * sstride]);
             }
         }
         // U independent dot products; the shfl chains interleave (MLP).
@@ -178,6 +182,7 @@ void int8_attn_fast_cuda
     int num_splits,
     float sm_scale,
     int head_dim,
+    int group_size,
     cudaStream_t stream
 )
 {
@@ -191,7 +196,7 @@ void int8_attn_fast_cuda
         int8_attn_fast_kernel<512><<<grid, 128, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
              depth, q_len, num_qo_heads, num_kv_heads, num_splits, batch_size,
-             scale_log2e);
+             scale_log2e, group_size);
         int8_merge_cuda(po, pl, o, HR, batch_size, num_splits, 512, stream);
     }
     else if (head_dim == 256)
@@ -199,7 +204,7 @@ void int8_attn_fast_cuda
         int8_attn_fast_kernel<256><<<grid, 128, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
              depth, q_len, num_qo_heads, num_kv_heads, num_splits, batch_size,
-             scale_log2e);
+             scale_log2e, group_size);
         int8_merge_cuda(po, pl, o, HR, batch_size, num_splits, 256, stream);
     }
     else if (head_dim == 128)
@@ -207,7 +212,7 @@ void int8_attn_fast_cuda
         int8_attn_fast_kernel<128><<<grid, 128, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
              depth, q_len, num_qo_heads, num_kv_heads, num_splits, batch_size,
-             scale_log2e);
+             scale_log2e, group_size);
         int8_merge_cuda(po, pl, o, HR, batch_size, num_splits, 128, stream);
     }
     else if (head_dim == 64)
@@ -215,7 +220,7 @@ void int8_attn_fast_cuda
         int8_attn_fast_kernel<64><<<grid, 128, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
              depth, q_len, num_qo_heads, num_kv_heads, num_splits, batch_size,
-             scale_log2e);
+             scale_log2e, group_size);
         int8_merge_cuda(po, pl, o, HR, batch_size, num_splits, 64, stream);
     }
 }

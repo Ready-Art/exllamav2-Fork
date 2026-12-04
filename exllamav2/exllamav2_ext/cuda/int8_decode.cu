@@ -24,7 +24,8 @@ int8_decode_kernel
     int num_qo_heads,
     int num_kv_heads,
     int num_splits,
-    float scale_log2e
+    float scale_log2e,
+    int group_size
 )
 {
     constexpr int DPL = HD / 32;
@@ -39,6 +40,11 @@ int8_decode_kernel
     const int lane = threadIdx.x;
     const int d0 = lane * DPL;
     const int kvh = h / (num_qo_heads / num_kv_heads);
+    // Per-group KV scales (group along head_dim): ng groups per (token,kv-head).
+    // group_size==0 -> ng=1, the legacy per-(token,head) scheme (target/Gemma).
+    // DPL <= group_size keeps each lane's dims inside one group -> one scale/lane.
+    const int ng = group_size > 0 ? HD / group_size : 1;
+    const int gidx = group_size > 0 ? d0 / group_size : 0;
 
     const int chunk = (kv_len + num_splits - 1) / num_splits;
     const int kv_begin = split * chunk;
@@ -61,8 +67,9 @@ int8_decode_kernel
     const long kv_row = (long)depth * num_kv_heads;
     const int8_t* kbase = k_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD + d0;
     const int8_t* vbase = v_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD + d0;
-    const half* skbase = k_scale + (long)br * depth * num_kv_heads + kvh;
-    const half* svbase = v_scale + (long)br * depth * num_kv_heads + kvh;
+    const half* skbase = k_scale + ((long)br * depth * num_kv_heads + kvh) * ng + gidx;
+    const half* svbase = v_scale + ((long)br * depth * num_kv_heads + kvh) * ng + gidx;
+    const long sstride = (long)num_kv_heads * ng;
 
     int8_t kr[DPL], vr[DPL];
     float sk = 0.0f, sv = 0.0f;
@@ -72,8 +79,8 @@ int8_decode_kernel
         const int8_t* vp = vbase + (long)key * num_kv_heads * HD;
         int8_load_dims<DPL>(kr, kp);
         int8_load_dims<DPL>(vr, vp);
-        sk = __half2float(skbase[(long)key * num_kv_heads]);
-        sv = __half2float(svbase[(long)key * num_kv_heads]);
+        sk = __half2float(skbase[(long)key * sstride]);
+        sv = __half2float(svbase[(long)key * sstride]);
     };
 
     if (kv_begin < kv_end) load_key(kv_begin);
@@ -88,8 +95,8 @@ int8_decode_kernel
             const int8_t* vp = vbase + (long)(key + 1) * num_kv_heads * HD;
             int8_load_dims<DPL>(kr2, kp);
             int8_load_dims<DPL>(vr2, vp);
-            sk2 = __half2float(skbase[(long)(key + 1) * num_kv_heads]);
-            sv2 = __half2float(svbase[(long)(key + 1) * num_kv_heads]);
+            sk2 = __half2float(skbase[(long)(key + 1) * sstride]);
+            sv2 = __half2float(svbase[(long)(key + 1) * sstride]);
         }
 
         float s = 0.0f;
@@ -147,7 +154,8 @@ int8_verify_kernel
     int num_qo_heads,
     int num_kv_heads,
     int num_splits,
-    float scale_log2e
+    float scale_log2e,
+    int group_size
 )
 {
     constexpr int DPL = HD / 32;
@@ -163,6 +171,8 @@ int8_verify_kernel
     const int lane = threadIdx.x;
     const int d0 = lane * DPL;
     const int kvh = h / (num_qo_heads / num_kv_heads);
+    const int ng = group_size > 0 ? HD / group_size : 1;
+    const int gidx = group_size > 0 ? d0 / group_size : 0;
 
     const int chunk = (kv_len + num_splits - 1) / num_splits;
     const int kv_begin = split * chunk;
@@ -183,8 +193,9 @@ int8_verify_kernel
 
     const int8_t* kbase = k_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD + d0;
     const int8_t* vbase = v_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD + d0;
-    const half* skbase = k_scale + (long)br * depth * num_kv_heads + kvh;
-    const half* svbase = v_scale + (long)br * depth * num_kv_heads + kvh;
+    const half* skbase = k_scale + ((long)br * depth * num_kv_heads + kvh) * ng + gidx;
+    const half* svbase = v_scale + ((long)br * depth * num_kv_heads + kvh) * ng + gidx;
+    const long sstride = (long)num_kv_heads * ng;
 
     int8_t kr[DPL], vr[DPL];
     float sk = 0.0f, sv = 0.0f;
@@ -194,8 +205,8 @@ int8_verify_kernel
         const int8_t* vp = vbase + (long)kv_begin * num_kv_heads * HD;
         int8_load_dims<DPL>(kr, kp);
         int8_load_dims<DPL>(vr, vp);
-        sk = __half2float(skbase[(long)kv_begin * num_kv_heads]);
-        sv = __half2float(svbase[(long)kv_begin * num_kv_heads]);
+        sk = __half2float(skbase[(long)kv_begin * sstride]);
+        sv = __half2float(svbase[(long)kv_begin * sstride]);
     }
     for (int key = kv_begin; key < kv_end; key++)
     {
@@ -207,8 +218,8 @@ int8_verify_kernel
             const int8_t* vp = vbase + (long)(key + 1) * num_kv_heads * HD;
             int8_load_dims<DPL>(kr2, kp);
             int8_load_dims<DPL>(vr2, vp);
-            sk2 = __half2float(skbase[(long)(key + 1) * num_kv_heads]);
-            sv2 = __half2float(svbase[(long)(key + 1) * num_kv_heads]);
+            sk2 = __half2float(skbase[(long)(key + 1) * sstride]);
+            sv2 = __half2float(svbase[(long)(key + 1) * sstride]);
         }
 
         float s = 0.0f;
@@ -332,6 +343,7 @@ void int8_decode_cuda
     int num_splits,
     float sm_scale,
     int head_dim,
+    int group_size,
     cudaStream_t stream
 )
 {
@@ -342,25 +354,25 @@ void int8_decode_cuda
     {
         int8_decode_kernel<512><<<grid, 32, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
-             depth, num_qo_heads, num_kv_heads, num_splits, scale_log2e);
+             depth, num_qo_heads, num_kv_heads, num_splits, scale_log2e, group_size);
     }
     else if (head_dim == 256)
     {
         int8_decode_kernel<256><<<grid, 32, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
-             depth, num_qo_heads, num_kv_heads, num_splits, scale_log2e);
+             depth, num_qo_heads, num_kv_heads, num_splits, scale_log2e, group_size);
     }
     else if (head_dim == 128)
     {
         int8_decode_kernel<128><<<grid, 32, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
-             depth, num_qo_heads, num_kv_heads, num_splits, scale_log2e);
+             depth, num_qo_heads, num_kv_heads, num_splits, scale_log2e, group_size);
     }
     else if (head_dim == 64)
     {
         int8_decode_kernel<64><<<grid, 32, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
-             depth, num_qo_heads, num_kv_heads, num_splits, scale_log2e);
+             depth, num_qo_heads, num_kv_heads, num_splits, scale_log2e, group_size);
     }
     else return;
 
@@ -395,6 +407,7 @@ void int8_verify_cuda
     int num_splits,
     float sm_scale,
     int head_dim,
+    int group_size,
     cudaStream_t stream
 )
 {
@@ -406,7 +419,7 @@ void int8_verify_cuda
     {
         int8_verify_kernel<512><<<grid, 32, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
-             depth, q_len, num_qo_heads, num_kv_heads, num_splits, scale_log2e);
+             depth, q_len, num_qo_heads, num_kv_heads, num_splits, scale_log2e, group_size);
         dim3 mgrid(hr, batch_size);
         int8_decode_merge_kernel<512><<<mgrid, 512, 0, stream>>>(po, pl, o, hr, num_splits);
     }
@@ -414,7 +427,7 @@ void int8_verify_cuda
     {
         int8_verify_kernel<256><<<grid, 32, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
-             depth, q_len, num_qo_heads, num_kv_heads, num_splits, scale_log2e);
+             depth, q_len, num_qo_heads, num_kv_heads, num_splits, scale_log2e, group_size);
         dim3 mgrid(hr, batch_size);
         int8_decode_merge_kernel<256><<<mgrid, 256, 0, stream>>>(po, pl, o, hr, num_splits);
     }
@@ -422,7 +435,7 @@ void int8_verify_cuda
     {
         int8_verify_kernel<128><<<grid, 32, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
-             depth, q_len, num_qo_heads, num_kv_heads, num_splits, scale_log2e);
+             depth, q_len, num_qo_heads, num_kv_heads, num_splits, scale_log2e, group_size);
         dim3 mgrid(hr, batch_size);
         int8_decode_merge_kernel<128><<<mgrid, 128, 0, stream>>>(po, pl, o, hr, num_splits);
     }
@@ -430,7 +443,7 @@ void int8_verify_cuda
     {
         int8_verify_kernel<64><<<grid, 32, 0, stream>>>
             (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map,
-             depth, q_len, num_qo_heads, num_kv_heads, num_splits, scale_log2e);
+             depth, q_len, num_qo_heads, num_kv_heads, num_splits, scale_log2e, group_size);
         dim3 mgrid(hr, batch_size);
         int8_decode_merge_kernel<64><<<mgrid, 64, 0, stream>>>(po, pl, o, hr, num_splits);
     }

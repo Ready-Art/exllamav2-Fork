@@ -215,7 +215,8 @@ __global__ void kv_quant_new_kernel
     int q_len,
     int kv_heads,
     int head_dim,
-    int dst_depth
+    int dst_depth,
+    int group_size
 )
 {
     int idx = blockIdx.x;
@@ -234,6 +235,43 @@ __global__ void kv_quant_new_kernel
     long doff = (((long)cache_b * dst_depth + dst_row) * kv_heads + head) * head_dim;
     const half* kp = src_k + soff;
     const half* vp = src_v + soff;
+
+    // Per-group symmetric INT8 along head_dim (drafter EAGLE KV): one scale per
+    // (token, head, group) instead of per (token, head). Outlier-dominated K/V rows
+    // quantize coarsely under a single 128-wide scale; per-group keeps each slice
+    // accurate. group_size<=0 or >=head_dim -> legacy per-(token,head) path below.
+    if (group_size > 0 && group_size < head_dim)
+    {
+        const int ng = head_dim / group_size;
+        __shared__ int gk[512], gv[512];
+        for (int g = threadIdx.x; g < ng; g += blockDim.x) { gk[g] = 0; gv[g] = 0; }
+        __syncthreads();
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x)
+        {
+            int g = i / group_size;
+            atomicMax(&gk[g], __float_as_int(fabsf(__half2float(kp[i]))));
+            atomicMax(&gv[g], __float_as_int(fabsf(__half2float(vp[i]))));
+        }
+        __syncthreads();
+        long ssbase = (((long)cache_b * dst_depth + dst_row) * kv_heads + head) * ng;
+        for (int g = threadIdx.x; g < ng; g += blockDim.x)
+        {
+            k_scale[ssbase + g] = __float2half(__int_as_float(gk[g]) / 127.0f);
+            v_scale[ssbase + g] = __float2half(__int_as_float(gv[g]) / 127.0f);
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x)
+        {
+            int g = i / group_size;
+            float sk = __half2float(k_scale[ssbase + g]); if (sk == 0.0f) sk = 1e-8f;
+            float sv = __half2float(v_scale[ssbase + g]); if (sv == 0.0f) sv = 1e-8f;
+            int qk = max(-127, min(127, (int)rintf(__half2float(kp[i]) / sk)));
+            int qv = max(-127, min(127, (int)rintf(__half2float(vp[i]) / sv)));
+            k_i8[doff + i] = (int8_t)qk;
+            v_i8[doff + i] = (int8_t)qv;
+        }
+        return;
+    }
 
     float mk = 0.0f, mv = 0.0f;
     for (int i = threadIdx.x; i < head_dim; i += blockDim.x)
@@ -292,7 +330,8 @@ void kv_quant_new_cuda
     int q_len,
     int kv_heads,
     int head_dim,
-    int dst_depth
+    int dst_depth,
+    int group_size
 )
 {
     int blocks = batch_size * q_len * kv_heads;
@@ -300,7 +339,7 @@ void kv_quant_new_cuda
     kv_quant_new_kernel<<<blocks, 256, 0, stream>>>
     (
         src_k, src_v, k_i8, v_i8, k_scale, v_scale,
-        pos, row_map, batch_size, q_len, kv_heads, head_dim, dst_depth
+        pos, row_map, batch_size, q_len, kv_heads, head_dim, dst_depth, group_size
     );
 }
 
@@ -317,7 +356,8 @@ __global__ void kv_dequant_kernel
     int start,
     int n,
     int kv_heads,
-    int head_dim
+    int head_dim,
+    int group_size
 )
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -327,8 +367,11 @@ __global__ void kv_dequant_kernel
     int t = idx / row_elems;
     int rem = idx - t * row_elems;
     int head = rem / head_dim;
-    long soff = ((long)(start + t) * kv_heads + head) * head_dim + (rem - head * head_dim);
-    long ss = (long)(start + t) * kv_heads + head;
+    int d = rem - head * head_dim;
+    long soff = ((long)(start + t) * kv_heads + head) * head_dim + d;
+    int ng = group_size > 0 ? head_dim / group_size : 1;
+    int gidx = group_size > 0 ? d / group_size : 0;
+    long ss = ((long)(start + t) * kv_heads + head) * ng + gidx;
     float sk = __half2float(k_scale[ss]);
     float sv = __half2float(v_scale[ss]);
     dst_k[idx] = __float2half((float)k_i8[soff] * sk);
@@ -347,7 +390,8 @@ void kv_dequant_cuda
     int start,
     int n,
     int kv_heads,
-    int head_dim
+    int head_dim,
+    int group_size
 )
 {
     int total = n * kv_heads * head_dim;
@@ -357,7 +401,7 @@ void kv_dequant_cuda
     kv_dequant_kernel<<<blocks, threads, 0, stream>>>
     (
         k_i8, v_i8, k_scale, v_scale, dst_k, dst_v,
-        start, n, kv_heads, head_dim
+        start, n, kv_heads, head_dim, group_size
     );
 }
 
@@ -376,7 +420,8 @@ __global__ void kv_quant_chunk_kernel
     int n,
     int kv_heads,
     int head_dim,
-    int dst_depth
+    int dst_depth,
+    int group_size
 )
 {
     int idx = blockIdx.x;
@@ -387,6 +432,40 @@ __global__ void kv_quant_chunk_kernel
     long soff = ((long)t * kv_heads + head) * head_dim;
     const half* kp = src_k + soff;
     const half* vp = src_v + soff;
+
+    if (group_size > 0 && group_size < head_dim)
+    {
+        const int ng = head_dim / group_size;
+        __shared__ int gk[512], gv[512];
+        for (int g = threadIdx.x; g < ng; g += blockDim.x) { gk[g] = 0; gv[g] = 0; }
+        __syncthreads();
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x)
+        {
+            int g = i / group_size;
+            atomicMax(&gk[g], __float_as_int(fabsf(__half2float(kp[i]))));
+            atomicMax(&gv[g], __float_as_int(fabsf(__half2float(vp[i]))));
+        }
+        __syncthreads();
+        long ssbase = (((long)dst_row + t) * kv_heads + head) * ng;
+        long doffg = (((long)dst_row + t) * kv_heads + head) * head_dim;
+        for (int g = threadIdx.x; g < ng; g += blockDim.x)
+        {
+            k_scale[ssbase + g] = __float2half(__int_as_float(gk[g]) / 127.0f);
+            v_scale[ssbase + g] = __float2half(__int_as_float(gv[g]) / 127.0f);
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < head_dim; i += blockDim.x)
+        {
+            int g = i / group_size;
+            float sk = __half2float(k_scale[ssbase + g]); if (sk == 0.0f) sk = 1e-8f;
+            float sv = __half2float(v_scale[ssbase + g]); if (sv == 0.0f) sv = 1e-8f;
+            int qk = max(-127, min(127, (int)rintf(__half2float(kp[i]) / sk)));
+            int qv = max(-127, min(127, (int)rintf(__half2float(vp[i]) / sv)));
+            k_i8[doffg + i] = (int8_t)qk;
+            v_i8[doffg + i] = (int8_t)qv;
+        }
+        return;
+    }
 
     float mk = 0.0f, mv = 0.0f;
     for (int i = threadIdx.x; i < head_dim; i += blockDim.x)
@@ -444,7 +523,8 @@ void kv_quant_chunk_cuda
     int n,
     int kv_heads,
     int head_dim,
-    int dst_depth
+    int dst_depth,
+    int group_size
 )
 {
     int blocks = n * kv_heads;
@@ -452,6 +532,6 @@ void kv_quant_chunk_cuda
     kv_quant_chunk_kernel<<<blocks, 256, 0, stream>>>
     (
         src_k, src_v, k_i8, v_i8, k_scale, v_scale,
-        dst_row, n, kv_heads, head_dim, dst_depth
+        dst_row, n, kv_heads, head_dim, dst_depth, group_size
     );
 }

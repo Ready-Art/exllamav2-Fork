@@ -99,7 +99,8 @@ void int8_verify
     int num_splits,
     double sm_scale,
     int head_dim,
-    torch::Tensor row_map
+    torch::Tensor row_map,
+    int group_size
 );
 
 void kv_quant_chunk
@@ -113,7 +114,8 @@ void kv_quant_chunk
     int dst_row,
     int n,
     int kv_heads,
-    int head_dim
+    int head_dim,
+    int group_size
 );
 
 void kv_quant_new
@@ -129,7 +131,8 @@ void kv_quant_new
     int q_len,
     int kv_heads,
     int head_dim,
-    torch::Tensor row_map
+    torch::Tensor row_map,
+    int group_size
 );
 
 void kv_dequant
@@ -143,7 +146,8 @@ void kv_dequant
     int start,
     int n,
     int kv_heads,
-    int head_dim
+    int head_dim,
+    int group_size
 );
 
 void int8_attn_fast
@@ -164,7 +168,8 @@ void int8_attn_fast
     int num_splits,
     double sm_scale,
     int head_dim,
-    torch::Tensor row_map
+    torch::Tensor row_map,
+    int group_size
 );
 
 void int8_attn_hmma
@@ -226,7 +231,8 @@ void int8_decode
     int num_splits,
     double sm_scale,
     int head_dim,
-    torch::Tensor row_map
+    torch::Tensor row_map,
+    int group_size
 );
 
 //void array_fp16_to_fp8_ref(torch::Tensor in_tensor, torch::Tensor out_tensor, int size);
