@@ -421,11 +421,9 @@ class EagleMistralDrafter:
                     w = w[0]
                 emb = w.half().cpu()
             if emb is not None:
-                self._embed8, self._embeds = q(emb)
-                # Keep the fp16 embed source in pinned HOST RAM and look it up directly
-                # (no INT8 embed round-trip). The per-vocab-row INT8 embed dequant was
-                # the suspect for the collapsed drafter hidden (drafts stuck at a common
-                # token); the fp16 source is exact and costs only a tiny per-step H2D.
+                # Embed lookup reads the fp16 HOST table (_embed_fp16) directly — exact,
+                # tiny per-step H2D. The INT8 GPU embed copy (_embed8/_embeds, ~1.6 GB)
+                # is therefore UNUSED: do not allocate it (saves ~1.6 GB drafter VRAM).
                 self._embed_fp16 = emb.half().cpu().pin_memory()
             # fp16 norms were loaded on CPU in INT8 mode -> move to the GPU.
             self.norm_w = self.norm_w.to(self.device)
