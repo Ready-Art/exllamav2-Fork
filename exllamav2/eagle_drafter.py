@@ -548,7 +548,7 @@ class EagleMistralDrafter:
 
     def _i8_attn_decode(self, l: int, q: torch.Tensor, kv_lens: list, row: int = None) -> torch.Tensor:
         B = q.shape[0]
-        if os.environ.get("EXL2_EAGLE_TORCH_ATTN", "1") != "0":
+        if os.environ.get("EXL2_EAGLE_TORCH_ATTN", "0") != "0":
             return self._i8_attn_decode_torch(l, q, kv_lens, row)
         if row is not None:
             k8, v8 = self.k8[l][row:row + 1], self.v8[l][row:row + 1]
