@@ -514,7 +514,8 @@ torch::Tensor mtp_int8_gemm
 (
     torch::Tensor x,
     torch::Tensor w8,
-    torch::Tensor scale
+    torch::Tensor scale,
+    int64_t group_size
 )
 {
     TORCH_CHECK_DTYPE(x, kHalf);
@@ -523,7 +524,6 @@ torch::Tensor mtp_int8_gemm
     TORCH_CHECK(x.dim() == 2 && w8.dim() == 2, "mtp_int8_gemm: x (m,K), w8 (N,K)");
     TORCH_CHECK(x.size(1) == w8.size(1), "mtp_int8_gemm: K mismatch");
     TORCH_CHECK(x.size(0) >= 1 && x.size(0) <= 16, "mtp_int8_gemm: m must be 1..16");
-    TORCH_CHECK(scale.numel() == w8.size(0), "mtp_int8_gemm: scale rows mismatch");
     TORCH_CHECK(x.is_contiguous() && w8.is_contiguous() && scale.is_contiguous(),
                 "mtp_int8_gemm: contiguous inputs required");
 
@@ -532,6 +532,10 @@ torch::Tensor mtp_int8_gemm
     int m = (int) x.size(0);
     int N = (int) w8.size(0);
     int K = (int) w8.size(1);
+    // group_size 0 -> per-output-row (scale (N,)); else per-group (scale (N, K/gs)).
+    int gs = group_size > 0 ? (int) group_size : K;
+    TORCH_CHECK(gs % 4 == 0 && K % gs == 0, "mtp_int8_gemm: group_size must divide K and be a multiple of 4");
+    TORCH_CHECK(scale.numel() == (int64_t) N * (K / gs), "mtp_int8_gemm: scale shape mismatch");
     torch::Tensor out = torch::empty({m, N}, x.options());
     mtp_int8_gemm_cuda
     (
@@ -539,7 +543,7 @@ torch::Tensor mtp_int8_gemm
         (const int8_t*) w8.data_ptr(),
         (const half*) scale.data_ptr(),
         (half*) out.data_ptr(),
-        m, N, K, stream
+        m, N, K, gs, stream
     );
     return out;
 }

@@ -370,12 +370,31 @@ class EagleMistralDrafter:
         id() nor a .cpu() rebind can serve as the lookup key."""
         from exllamav2.mtp_drafter import Gemma4AssistantDrafter
         self._w8k = {}
+        # Per-group INT8 (group along the input dim). Per-OUTPUT-ROW quant was too
+        # coarse for the drafter's outlier-dominated weight rows: the bulk of each row
+        # quantized coarsely and the error was amplified by real activation magnitudes
+        # (h_rms~4.3) into attention saturation -> collapsed hidden -> constant-token
+        # drafts (acc~0). Per-group scales keep each 128-wide slice accurate at INT8
+        # storage (no fp16 VRAM). The GEMV kernel + W8A16 dequant consume (N, K/group).
+        self._w8_group = 128
 
         def q(w):
-            # Quantize on the weight's device (CPU in INT8 load mode) and move
-            # only the INT8 result + scales to the drafter GPU.
             q8, qs = Gemma4AssistantDrafter._quant_rows(w)
             return q8.to(self.device), qs.to(self.device)
+
+        def qg(w):
+            # Per-group symmetric INT8 on the weight's device (CPU in INT8 load mode).
+            grp = self._w8_group
+            N, K = w.shape
+            ng = K // grp
+            q8 = torch.empty((N, K), dtype=torch.int8, device=w.device)
+            sc = torch.empty((N, ng), dtype=torch.half, device=w.device)
+            for i in range(0, N, 4096):
+                blk = w[i:i + 4096].float().view(-1, ng, grp)
+                s = blk.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+                q8[i:i + blk.shape[0]] = torch.round(blk / s).clamp_(-127, 127).to(torch.int8).view(-1, K)
+                sc[i:i + blk.shape[0]] = s.squeeze(-1).half()
+            return q8.to(self.device), sc.to(self.device)
 
         # CPU quantization of ~3B (weights) + 1.6B (head) params is elementwise /
         # reduction-bound; use 8-12 cores instead of torch's default single thread
@@ -384,23 +403,14 @@ class EagleMistralDrafter:
         _qthreads = int(os.environ.get("EXL2_EAGLE_QUANT_THREADS", "0")) or min(12, os.cpu_count() or 8)
         torch.set_num_threads(_qthreads)
         with torch.inference_mode(False):
-            # Keep ONLY q/k in FP16 (the attention-score projections). Per-output-row
-            # INT8 quant is too coarse for their outlier-dominated rows: the error is
-            # amplified by real activation magnitudes (h_rms~4.3) into q@k score
-            # saturation -> collapsed drafter hidden -> drafts stuck at a constant
-            # common token (acc~0). Offline localizers used small random activations and
-            # never exposed this. q/k fp16 ~0.65 GB (vs ~1.9 GB for the whole attention
-            # path, which OOMed GPU0); everything else (fc/v/o/FFN) stays INT8. _lin falls
-            # back to F.linear(x, w_fp16) for any key absent from _w8k.
-            self._w8k["fc"] = q(self.fc_w)
+            # All drafter matrices per-group INT8 (see _w8_group above). Accuracy of
+            # fp16 at INT8 VRAM — no fp16 originals kept (full-fp16 drafter OOMs GPU0).
+            self._w8k["fc"] = qg(self.fc_w)
             for l in range(self.num_layers):
-                for dst in ("v", "o", "w1", "w2", "w3"):
-                    self._w8k[f"{l}.{dst}"] = q(self.layers[l][dst])
-            for L in self.layers:
-                for k in ("q", "k"):
-                    L[k] = L[k].to(self.device)
+                for dst in ("q", "k", "v", "o", "w1", "w2", "w3"):
+                    self._w8k[f"{l}.{dst}"] = qg(self.layers[l][dst])
             if getattr(self, "_full_head", None) is not None:
-                self._w8k["head"] = q(self._full_head)
+                self._w8k["head"] = qg(self._full_head)
             # INT8 embed copy: quantize on CPU (the full fp16 table never sits on
             # the GPU alongside the target), keep only INT8 on the drafter device.
             emb = self._full_embed
@@ -423,11 +433,10 @@ class EagleMistralDrafter:
                 L["attention_norm"] = L["attention_norm"].to(self.device)
                 L["ffn_norm"] = L["ffn_norm"].to(self.device)
         torch.set_num_threads(_prev_threads)
-        # Drop the INT8-quantized fp16 originals (_lin resolves them through _w8k).
-        # q/k stay fp16 (attention-score accuracy, see above).
+        # Drop the fp16 originals (_lin resolves them through the per-group _w8k).
         self.fc_w = None
         for L in self.layers:
-            for k in ("v", "o", "w1", "w2", "w3"):
+            for k in ("q", "k", "v", "o", "w1", "w2", "w3"):
                 L[k] = None
         if getattr(self, "_full_embed", None) is not None:
             self._full_embed = None
@@ -451,12 +460,12 @@ class EagleMistralDrafter:
             if e is not None:
                 x2 = x.reshape(-1, shp[-1])
                 if m <= 16:
-                    return ext_c.mtp_int8_gemm(x2.contiguous(), e[0], e[1]).view(*shp[:-1], e[0].shape[0])
-                return self._w8a16_mm(x2, e[0], e[1]).view(*shp[:-1], e[0].shape[0])
+                    return ext_c.mtp_int8_gemm(x2.contiguous(), e[0], e[1], self._w8_group).view(*shp[:-1], e[0].shape[0])
+                return self._w8a16_mm(x2, e[0], e[1], self._w8_group).view(*shp[:-1], e[0].shape[0])
         return F.linear(x, w)
 
     @staticmethod
-    def _w8a16_mm(x: torch.Tensor, w8: torch.Tensor, ws: torch.Tensor) -> torch.Tensor:
+    def _w8a16_mm(x: torch.Tensor, w8: torch.Tensor, ws: torch.Tensor, group: int) -> torch.Tensor:
         """Weight-only INT8 GEMM with FP16 ACTIVATIONS for prefill-sized m.
 
         W8A8 (per-token symmetric INT8 activations) is catastrophically lossy for
@@ -473,7 +482,8 @@ class EagleMistralDrafter:
         blk = 2048
         for i in range(0, n, blk):
             j = min(i + blk, n)
-            wb = w8[i:j].half() * ws[i:j].unsqueeze(-1)
+            # ws is per-group (n, K/group); expand to per-element for the fp16 GEMM.
+            wb = w8[i:j].half() * ws[i:j].repeat_interleave(group, dim=1)
             out[:, i:j] = x @ wb.t()
             del wb
         return out

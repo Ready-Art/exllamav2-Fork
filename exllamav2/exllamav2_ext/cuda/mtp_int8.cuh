@@ -16,6 +16,7 @@ void mtp_int8_gemm_cuda
     int m,
     int N,
     int K,
+    int group_size,
     cudaStream_t stream
 );
 
