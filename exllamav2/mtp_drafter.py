@@ -179,16 +179,22 @@ class Gemma4AssistantDrafter:
         self.t_last_full = max(i for i, t in enumerate(types) if t == "full_attention")
         self.t_last_swa = max(i for i, t in enumerate(types) if t == "sliding_attention")
 
-        # INT8 opt-ins (default OFF, fp16 path unchanged):
-        #   EXL2_MTP_INT8_W  -- weight-only INT8 GEMVs (per-output-row fp16 scales,
-        #                       custom mtp_int8_gemm kernel; halves the drafter's
-        #                       weight-read bandwidth, the m=1 GEMV floor).
+        # Weight-only quant opt-ins (default OFF, fp16 path unchanged):
+        #   EXL2_MTP_WEIGHTS / legacy EXL2_MTP_INT8_W -- weight-only INT8/INT4 GEMVs
+        #                       (custom mtp_int8_gemm / mtp_int4_gemm kernels; halves
+        #                       the drafter's weight-read bandwidth at INT8, ~72% at
+        #                       INT4 -- the m=1 GEMV floor). INT8 keeps the legacy
+        #                       per-output-row fp16 scales; INT4 is per-group(32).
         #   EXL2_MTP_INT8_KV -- INT8 copy of the gathered FULL-layer target K/V shadow,
         #                       read by the int8 flash-decode kernel (halves the
         #                       long-context cross-attention KV read). SWA stays fp16.
-        self._int8_w = os.environ.get("EXL2_MTP_INT8_W", "0") != "0"
+        from exllamav2.weight_quant import resolve_weight_mode
+        self._w_mode = resolve_weight_mode("EXL2_MTP_WEIGHTS", "EXL2_MTP_INT8_W")
+        self._int8_w = self._w_mode == "int8"
+        self._int4_w = self._w_mode == "int4"
         self._int8_kv = os.environ.get("EXL2_MTP_INT8_KV", "0") != "0"
         self._w8 = {}          # id(fp16 weight) -> (int8 (N,K), fp16 scale (N,))
+        self._w4 = {}          # id(fp16 weight) -> (packed uint8 (N,K/2), fp16 scale (N,K/grp), grp)
         self._i8bufs = {}      # (B, nq, splits) -> (po, pl) persistent partials
         self._e_kvl = None     # eager scalar's persistent (1,) int32 kv_len
         self._g_kvl = None     # scalar graph's persistent (1,) int32 kv_len
@@ -201,7 +207,7 @@ class Gemma4AssistantDrafter:
 
         # Drafter weights (fp16 on self.device).
         self._load_weights(draft_dir)
-        if self._int8_w:
+        if self._int8_w or self._int4_w:
             self._quantize_weights()
 
         # Sparse draft head (opt-in): frequency-subset vocab columns for the draft
@@ -213,13 +219,13 @@ class Gemma4AssistantDrafter:
                 self.sparse = SparseHead(
                     None, self.sparse_head_columns,
                     stats_key_for(getattr(self.tcfg, "model_dir", "model"), self.vocab_size),
-                    self.vocab_size, self.dev, int8 = self._int8_w,
+                    self.vocab_size, self.dev, int8 = self._int8_w, int4 = self._int4_w,
                     full_logits_fn = self._tp_head_logits, full_rows_fn = self._tp_head_rows)
             else:
                 self.sparse = SparseHead(
                     self.head, self.sparse_head_columns,
                     stats_key_for(getattr(self.tcfg, "model_dir", "model"), self.head.shape[0]),
-                    self.vocab_size, self.dev, int8 = self._int8_w)
+                    self.vocab_size, self.dev, int8 = self._int8_w, int4 = self._int4_w)
 
         # Per-round gathered target K/V (None until gather_target runs).
         self.kv_full = None   # (1, L, num_global_kv_heads, global_head_dim)
@@ -389,10 +395,25 @@ class Gemma4AssistantDrafter:
 
     def _quantize_weights(self):
         """Quantize every drafter GEMV weight (fp16 originals kept: the sparse head
-        rebuilds its subset from the full head, and the fp16 path stays the fallback)."""
+        rebuilds its subset from the full head, and the fp16 path stays the fallback).
+        INT8 = legacy per-output-row; INT4 = per-group(32) packed nibbles."""
         ws = [w for w in [self.pre_projection, self.post_projection, self.head] if w is not None]
         for L in self.layers:
             ws += [L.q_proj, L.o_proj, L.gate, L.up, L.down]
+        if self._int4_w:
+            from exllamav2.weight_quant import quantize_int4, int4_group_for
+            with torch.inference_mode(False):
+                for w in ws:
+                    grp = int4_group_for(w.shape[1])
+                    if grp == 0:
+                        print(f"[mtp-drafter] INT4 needs K % 8 == 0 (got {w.shape[1]}); "
+                              f"staying fp16", flush = True)
+                        self._int4_w = False
+                        return
+                    self._w4[id(w)] = (*quantize_int4(w, grp), grp)
+            print(f"[mtp-drafter] INT4 weight-only GEMVs enabled ({len(ws)} matrices, "
+                  f"per-group(32))", flush = True)
+            return
         with torch.inference_mode(False):
             for w in ws:
                 self._w8[id(w)] = self._quant_rows(w)
@@ -400,13 +421,21 @@ class Gemma4AssistantDrafter:
               flush = True)
 
     def _lin(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-        """x @ w.t() with the INT8 weight-only kernel when quantized (m <= 8)."""
-        e = self._w8.get(id(w)) if self._int8_w else None
+        """x @ w.t() with the INT8/INT4 weight-only kernel when quantized (m <= 8)."""
         shp = x.shape
-        if e is None or x.numel() // shp[-1] > 8:
-            return x @ w.t()
-        return ext_c.mtp_int8_gemm(
-            x.reshape(-1, shp[-1]).contiguous(), e[0], e[1]).view(*shp[:-1], w.shape[0])
+        if x.numel() // shp[-1] <= 8:
+            if self._int4_w:
+                e = self._w4.get(id(w))
+                if e is not None:
+                    return ext_c.mtp_int4_gemm(
+                        x.reshape(-1, shp[-1]).contiguous(), e[0], e[1],
+                        e[2]).view(*shp[:-1], w.shape[0])
+            elif self._int8_w:
+                e = self._w8.get(id(w))
+                if e is not None:
+                    return ext_c.mtp_int8_gemm(
+                        x.reshape(-1, shp[-1]).contiguous(), e[0], e[1]).view(*shp[:-1], w.shape[0])
+        return x @ w.t()
 
     def _i8_partials(self, B: int, nq: int, hd: int, depth: int):
         splits = max(8, min(256, depth // 512))

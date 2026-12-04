@@ -1,0 +1,120 @@
+#include "mtp_int4.cuh"
+
+// Weight-only INT4 GEMV: out(m, N) = x(m, K) fp16 @ w4(N, K)^T * scale(N, K/gs).
+// w4 packs two signed 4-bit weights per byte (low nibble = even k): (N, K/2)
+// uint8. One WARP per output row (8 rows per 256-thread CTA); each lane owns
+// 8-weight stripes (one 4-byte load, 32 lanes x 8 = 256 weights per pass).
+// Because group_size % 8 == 0, an 8-aligned 8-wide stripe never crosses a group
+// boundary, so the group scale applies LANE-LOCALLY and a single shfl reduction
+// at the end suffices (no per-group cross-lane reduce). fp32 accumulate; the
+// weight matrix streams exactly once, x stays L2-resident across rows.
+// Bandwidth-bound by design (drafter m=1..B GEMVs, INT4 lm_head logits).
+
+template <int M>
+__global__ void __launch_bounds__(256)
+mtp_int4_gemm_kernel
+(
+    const half* __restrict__ x,
+    const uint8_t* __restrict__ w4,
+    const half* __restrict__ scale,
+    half* __restrict__ out,
+    int N,
+    int K,
+    int group_size
+)
+{
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 8 + warp;
+    if (n >= N) return;
+
+    // Per-group symmetric INT4 (range -7..7): scale is (N, K/group_size).
+    // Requires group_size % 8 == 0 and K % group_size == 0 (4-byte loads stay
+    // aligned and stripes stay inside one group).
+    const uint8_t* wrow = w4 + (long)n * (K >> 1);
+    const int ng = K / group_size;
+    float total[M];
+    #pragma unroll
+    for (int m = 0; m < M; m++) total[m] = 0.0f;
+
+    for (int k = lane * 8; k < K; k += 256)
+    {
+        const uint32_t wv = *(const uint32_t*)(wrow + (k >> 1));
+        const float gs = __half2float(scale[(long)n * ng + (k / group_size)]);
+        float w[8];
+        #pragma unroll
+        for (int b = 0; b < 4; b++)
+        {
+            const uint32_t byte = (wv >> (8 * b)) & 0xffu;
+            const int lo = (int)(byte & 0xfu);
+            const int hi = (int)(byte >> 4);
+            // Sign-extend the 4-bit two's-complement nibble.
+            w[2 * b]     = (float)((lo << 28) >> 28);
+            w[2 * b + 1] = (float)((hi << 28) >> 28);
+        }
+        #pragma unroll
+        for (int m = 0; m < M; m++)
+        {
+            // half2 loads + paired conversion: 4 loads / 4 cvt per row instead of
+            // 8 scalar loads / 8 cvt (the unpack + FMA chain is compute-bound at
+            // m=1, and x traffic dominates at verify m=4..16).
+            const half2* xh = (const half2*)(x + (long)m * K + k);
+            float acc = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; j++)
+            {
+                const float2 xf = __half22float2(xh[j]);
+                acc = fmaf(xf.x, w[2 * j], acc);
+                acc = fmaf(xf.y, w[2 * j + 1], acc);
+            }
+            total[m] += acc * gs;
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M; m++)
+    {
+        float s = total[m];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            s += __shfl_xor_sync(0xffffffffu, s, off);
+        if (lane == 0)
+            out[(long)m * N + n] = __float2half(s);
+    }
+}
+
+void mtp_int4_gemm_cuda
+(
+    const half* x,
+    const uint8_t* w4,
+    const half* scale,
+    half* out,
+    int m,
+    int N,
+    int K,
+    int group_size,
+    cudaStream_t stream
+)
+{
+    dim3 grid((N + 7) / 8);
+    switch (m)
+    {
+        case 1: mtp_int4_gemm_kernel<1><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 2: mtp_int4_gemm_kernel<2><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 3: mtp_int4_gemm_kernel<3><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 4: mtp_int4_gemm_kernel<4><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 5: mtp_int4_gemm_kernel<5><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 6: mtp_int4_gemm_kernel<6><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 7: mtp_int4_gemm_kernel<7><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 8: mtp_int4_gemm_kernel<8><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 9: mtp_int4_gemm_kernel<9><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 10: mtp_int4_gemm_kernel<10><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 11: mtp_int4_gemm_kernel<11><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 12: mtp_int4_gemm_kernel<12><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 13: mtp_int4_gemm_kernel<13><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 14: mtp_int4_gemm_kernel<14><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 15: mtp_int4_gemm_kernel<15><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 16: mtp_int4_gemm_kernel<16><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        default: break;
+    }
+}

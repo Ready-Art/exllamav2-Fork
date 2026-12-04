@@ -141,19 +141,25 @@ class Qwen35MTPDrafter:
                 self._full_head = st.get_tensor(key, device=self.device).half()
         self._vram_stage("full embed/head copies")
 
-        # INT8 opt-ins (default OFF, fp16 path unchanged), same env flags as the
-        # assistant drafter:
-        #   EXL2_MTP_INT8_W  -- weight-only INT8 GEMVs (mtp_int8_gemm, m <= 8);
-        #                       fp16 originals kept for prefill (m > 8) + sparse
-        #                       head rebuild/probe.
+        # Weight-only quant opt-ins (default OFF, fp16 path unchanged), same env
+        # flags as the assistant drafter:
+        #   EXL2_MTP_WEIGHTS / legacy EXL2_MTP_INT8_W -- weight-only INT8/INT4 GEMVs
+        #                       (mtp_int8_gemm / mtp_int4_gemm, m <= 8); fp16
+        #                       originals kept for prefill (m > 8) + sparse
+        #                       head rebuild/probe. INT8 = legacy per-output-row;
+        #                       INT4 = per-group(32) packed nibbles.
         #   EXL2_MTP_INT8_KV -- INT8 copy of the drafter's OWN K/V, read by the
         #                       int8_decode kernel on the T=1 draft steps (halves
         #                       the long-context own-KV read). fp16 stays the
         #                       write path + the T>1 prefill/commit attention
         #                       source; adds ~50% of the own-KV VRAM.
-        self._int8_w = os.environ.get("EXL2_MTP_INT8_W", "0") != "0"
+        from exllamav2.weight_quant import resolve_weight_mode
+        self._w_mode = resolve_weight_mode("EXL2_MTP_WEIGHTS", "EXL2_MTP_INT8_W")
+        self._int8_w = self._w_mode == "int8"
+        self._int4_w = self._w_mode == "int4"
         self._int8_kv = os.environ.get("EXL2_MTP_INT8_KV", "0") != "0"
         self._w8 = {}
+        self._w4 = {}
 
         # Sparse draft head (opt-in): frequency-subset vocab columns for the draft
         # argmax; verification keeps the target's full head. Needs a full fp16 head
@@ -167,7 +173,7 @@ class Qwen35MTPDrafter:
                 # workers' vocab shards (no full copy on master).
                 self.sparse = SparseHead(
                     None, sparse_head_columns, _skey, self.cfg.vocab_size,
-                    self.device, int8=self._int8_w,
+                    self.device, int8=self._int8_w, int4=self._int4_w,
                     full_logits_fn=self._tp_full_logits, full_rows_fn=self._tp_full_rows)
             else:
                 if self._full_head is None:
@@ -181,14 +187,15 @@ class Qwen35MTPDrafter:
                         self._full_head, sparse_head_columns,
                         stats_key_for(getattr(self.cfg, "model_dir", "model"),
                                       self._full_head.shape[0]),
-                        self.cfg.vocab_size, self.device, int8=self._int8_w)
+                        self.cfg.vocab_size, self.device, int8=self._int8_w,
+                        int4=self._int4_w)
                 else:
                     print("[mtp-builtin] sparse_draft_head needs an fp16 lm_head in the "
                           "checkpoint; staying full head", flush=True)
 
         self._vram_stage("sparse head")
 
-        if self._int8_w:
+        if self._int8_w or self._int4_w:
             self._quantize_weights()
         self._vram_stage("int8 weight copies")
 
@@ -341,9 +348,10 @@ class Qwen35MTPDrafter:
     # -------------------------------------------------------------- INT8 / sparse
 
     def _quantize_weights(self):
-        """Per-output-row symmetric INT8 + fp16 scale for every drafter GEMV
-        weight (assistant-drafter scheme). fp16 originals stay: prefill/commit
-        run m > 8 through them, and the sparse head rebuilds from the full head."""
+        """Weight-only quant for every drafter GEMV weight. INT8 = per-output-row
+        symmetric + fp16 scale (assistant-drafter scheme); INT4 = per-group(32)
+        packed nibbles. fp16 originals stay: prefill/commit run m > 8 through
+        them, and the sparse head rebuilds from the full head."""
         from exllamav2.mtp_drafter import Gemma4AssistantDrafter
         ws = [self.weights[k] for k in (
             "mtp.fc.weight",
@@ -357,6 +365,20 @@ class Qwen35MTPDrafter:
         )]
         if getattr(self, "_full_head", None) is not None:
             ws.append(self._full_head)
+        if self._int4_w:
+            from exllamav2.weight_quant import quantize_int4, int4_group_for
+            with torch.inference_mode(False):
+                for w in ws:
+                    grp = int4_group_for(w.shape[1])
+                    if grp == 0:
+                        print(f"[mtp-builtin] INT4 needs K % 8 == 0 (got {w.shape[1]}); "
+                              f"staying fp16", flush=True)
+                        self._int4_w = False
+                        return
+                    self._w4[id(w)] = (*quantize_int4(w, grp), grp)
+            print(f"[mtp-builtin] INT4 weight-only GEMVs enabled ({len(ws)} matrices, "
+                  f"per-group(32))", flush=True)
+            return
         with torch.inference_mode(False):
             for w in ws:
                 self._w8[id(w)] = Gemma4AssistantDrafter._quant_rows(w)
@@ -364,13 +386,21 @@ class Qwen35MTPDrafter:
               flush=True)
 
     def _lin(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-        """x @ w.t() with the INT8 weight-only kernel when quantized (m <= 8)."""
-        e = self._w8.get(id(w)) if self._int8_w else None
+        """x @ w.t() with the INT8/INT4 weight-only kernel when quantized (m <= 8)."""
         shp = x.shape
-        if e is None or x.numel() // shp[-1] > 8:
-            return F.linear(x, w)
-        return ext_c.mtp_int8_gemm(
-            x.reshape(-1, shp[-1]).contiguous(), e[0], e[1]).view(*shp[:-1], w.shape[0])
+        if x.numel() // shp[-1] <= 8:
+            if self._int4_w:
+                e = self._w4.get(id(w))
+                if e is not None:
+                    return ext_c.mtp_int4_gemm(
+                        x.reshape(-1, shp[-1]).contiguous(), e[0], e[1],
+                        e[2]).view(*shp[:-1], w.shape[0])
+            elif self._int8_w:
+                e = self._w8.get(id(w))
+                if e is not None:
+                    return ext_c.mtp_int8_gemm(
+                        x.reshape(-1, shp[-1]).contiguous(), e[0], e[1]).view(*shp[:-1], w.shape[0])
+        return F.linear(x, w)
 
     def _draft_logits(self, h: torch.Tensor) -> torch.Tensor:
         """Draft-head logits: the sparse subset when active, else the full head.

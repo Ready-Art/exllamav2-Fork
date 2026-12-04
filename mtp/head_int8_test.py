@@ -14,6 +14,7 @@ Run: venv/bin/python mtp/head_int8_test.py [device]
 """
 import os, sys, time, torch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ.pop("EXL2_HEAD_WEIGHTS", None)   # string gate would override the legacy bool
 
 from exllamav2.ext import exllamav2_ext as ext_c
 from exllamav2.mtp_drafter import Gemma4AssistantDrafter
@@ -77,7 +78,8 @@ def gating(w):
     os.environ["EXL2_HEAD_INT8"] = "1"
     h._maybe_quant_head_int8()
     assert h._head_int8 and h.linear.weight.dtype == torch.int8
-    assert h._w8_scale.dtype == torch.half and h._w8_scale.numel() == N
+    # Per-group(128) since e07e39f: scales are (N, K/128), not per-row (N,).
+    assert h._w8_scale.dtype == torch.half and h._w8_scale.numel() == N * (K // 128)
     # non-head key and quantized module are no-ops
     h2 = bare_head(w); h2.key = "model.layers.0.mlp.down_proj"
     h2._maybe_quant_head_int8(); assert not h2._head_int8
@@ -91,7 +93,7 @@ def gating(w):
 def chunk_and_dequant(h, w):
     x = torch.randn(20, K, device=DEV, dtype=torch.half) * 0.1
     got = h.head_int8_matmul(x)
-    deq = h.linear.weight.half() * h._w8_scale.unsqueeze(1)
+    deq = h.linear.weight.half() * h._w8_scale.repeat_interleave(h._head_int8_group, dim=1)
     rk = rel_l2(got, x @ deq.t())
     assert got.shape == (20, N) and rk < 2e-3, f"chunk m=20 FAIL {rk}"
     dq = h.head_int8_dequant()

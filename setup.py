@@ -83,6 +83,7 @@ setup_kwargs = (
                     "exllamav2/exllamav2_ext/cuda/int8_hmma.cu",
                     "exllamav2/exllamav2_ext/cuda/int8_fa2.cu",
                     "exllamav2/exllamav2_ext/cuda/mtp_int8.cu",
+                    "exllamav2/exllamav2_ext/cuda/mtp_int4.cu",
                     "exllamav2/exllamav2_ext/cuda/util.cu",
                     "exllamav2/exllamav2_ext/cuda/softcap.cu",
                     "exllamav2/exllamav2_ext/cuda/tp.cu",

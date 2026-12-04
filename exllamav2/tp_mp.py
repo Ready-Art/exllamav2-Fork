@@ -736,10 +736,15 @@ def _worker_head_rows(ctx, ids):
             # head_int8 is PER-GROUP(128) (e07e39f): _w8_scale is (N, K/group), so
             # each scale must be expanded across its 128-wide input slice. The old
             # per-row unsqueeze(1) broadcast group-0's scale over the whole row,
-            # corrupting the sparse subset under TP + head_int8.
+            # corrupting the sparse subset under TP + head_int8. INT4 heads store
+            # packed nibbles (N, K/2) -> unpack via the shared dequant.
             g = head._head_int8_group
-            rows = (w[idx].half()
-                    * head._w8_scale[idx].repeat_interleave(g, dim=1)).detach().cpu()
+            if getattr(head, "_head_bits", 8) == 4:
+                from exllamav2.weight_quant import dequant_int4
+                rows = dequant_int4(w[idx], head._w8_scale[idx], g).detach().cpu()
+            else:
+                rows = (w[idx].half()
+                        * head._w8_scale[idx].repeat_interleave(g, dim=1)).detach().cpu()
         else:
             rows = w[idx].detach().cpu()
     return (gids, rows)

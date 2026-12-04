@@ -476,8 +476,8 @@ structurally different from Gemma-4:
   rewind. Greedy draft chain (sampled acceptance resamples from verified target logits).
   **Batch 1–4**: per-row draft KV, per-row GDN staging/rewind, and one batched FlashInfer
   decode per draft step across all rows. The drafter honors `draft_model.sparse_draft_head`
-  (frequency-subset vocab columns; scalar + batch), `draft_model.mtp_int8_weights` (INT8 GEMVs,
-  m≤8) and `draft_model.mtp_int8_kv` (INT8 copy of its own KV read by the int8 flash-decode
+  (frequency-subset vocab columns; scalar + batch), `draft_model.mtp_weights` (INT8/INT4 GEMVs,
+  m≤8; legacy `mtp_int8_weights: true` = int8) and `draft_model.mtp_int8_kv` (INT8 copy of its own KV read by the int8 flash-decode
   kernel on T=1 steps). The converter copies `mtp.*` through unquantized (fp16).
 - **Converter**: `convert_exl2.py` handles the delta-net projections (`in_proj_q/k/v/z`, `out_proj`
   quantized; `in_proj_b/a` fp16), the raw conv/`A_log`/`dt_bias`/norm tensors, and the `mtp.*`
@@ -678,29 +678,40 @@ the pipe bytes). Batch-safe (per-row kv_lens + row_map); clone/offload/restore m
 Full layers with head_dim 256/512; logit-softcap models stay fp16.
 Through TabbyAPI: `model.kv_cache_int8: true` (sets `EXL2_KV_INT8`). Default off.
 
-### INT8 weight-only lm_head (opt-in, default fp16)
+### INT8/INT4 weight-only lm_head (opt-in, default fp16)
 
-`EXL2_HEAD_INT8=1` (TabbyAPI `model.head_int8: true`) quantizes the **fp16 (HB16)
-lm_head** at load to per-vocab-row symmetric INT8 + fp16 scales (the drafter INT8
-scheme) and **drops the fp16 copy** — INT8 is primary, no shadow. Halves head VRAM
-(vocab-parallel Gemma-4-31B: 672 → 336 MB/rank) and halves the logits GEMV weight
-traffic: decode, MTP verify (B×(W+1) rows, kernel m≤16) and prefill last-token
-logits run the weight-only INT8 kernel (`mtp_int8_gemm`, fp32 accumulate,
-graph-capturable). Built-in MTP draft-head logits read the same INT8 shard; the
-sparse-head rebuild and DFlash head assembly dequantize only on those cold paths.
-LoRA replacement heads stay fp16. HB8/HB6 quantized heads are untouched (still
-unsupported on MP — use `-hb 16`). Harness: `mtp/head_int8_test.py`. Default off.
+`EXL2_HEAD_WEIGHTS=int8|int4` (TabbyAPI `model.head_weights: int8|int4`; legacy
+`EXL2_HEAD_INT8=1` / `model.head_int8: true` = int8) quantizes the **fp16 (HB16)
+lm_head** at load to symmetric per-group weight-only quant + fp16 scales and
+**drops the fp16 copy** — the quantized copy is primary, no shadow. INT8 uses
+group 128 (~50% head VRAM; vocab-parallel Gemma-4-31B: 672 → 336 MB/rank); INT4
+uses group 32, packed two nibbles/byte (~72% head VRAM: 672 → ~189 MB/rank).
+The logits GEMV weight traffic drops accordingly: decode, MTP verify (B×(W+1)
+rows, kernel m≤16) and prefill last-token logits run the weight-only kernel
+(`mtp_int8_gemm` / `mtp_int4_gemm`, fp32 accumulate, graph-capturable). Built-in
+MTP draft-head logits read the same shard; the sparse-head rebuild and DFlash
+head assembly dequantize only on those cold paths. LoRA replacement heads stay
+fp16. HB8/HB6 quantized heads are untouched (still unsupported on MP — use
+`-hb 16`). INT4 logits are coarser than INT8 — MTP/EAGLE acceptance can drop
+more; A/B against int8 on your workload. Harnesses: `mtp/head_int8_test.py`,
+`mtp/int4_weight_test.py`. Default fp16.
 
-### INT8 MTP drafter (opt-in, default fp16)
+### INT8/INT4 MTP drafter (opt-in, default fp16)
 
-Two independent gates for the MTP drafter — the assistant drafter **and the built-in
-Qwen3.5/Qwen3.8 drafter** (`mtp_qwen35.py`):
+Two independent gates for the MTP drafter — the assistant drafter, **the built-in
+Qwen3.5/Qwen3.8 drafter** (`mtp_qwen35.py`) and the EAGLE drafter:
 
-- **`EXL2_MTP_INT8_W`** — weight-only INT8 GEMVs (per-output-row symmetric INT8 + fp16
-  scales, custom warp-per-row CUDA kernel; no Triton). Halves the drafter's weight-read
-  bandwidth. Kernel parity rel_L2 ≈ 4e-4 vs the dequantized reference; greedy draft ids
-  unchanged in parity tests. Measured at 25k ctx (4×3090, 200 W, temp 1, W=3): head GEMV
-  1.66× faster, draft phase −31%, acceptance-normalized generation **+12%**.
+- **`EXL2_MTP_WEIGHTS=int8|int4`** (legacy `EXL2_MTP_INT8_W=1` = int8) — weight-only
+  quantized GEMVs (custom warp-per-row CUDA kernels; no Triton). INT8: per-output-row
+  symmetric + fp16 scales on the assistant/built-in drafters, per-group(128) on EAGLE;
+  halves the drafter's weight-read bandwidth. INT4: per-group(32) symmetric, packed
+  nibbles (~72% weight VRAM, ~4× less weight traffic than fp16); the finer groups keep
+  outlier-dominated rows accurate (per-row quant collapsed EAGLE drafts at serving
+  activation magnitudes). Kernel parity rel_L2 ≈ 4e-4 (INT8) / ~2e-3 (INT4) vs the
+  dequantized reference. Measured INT8 at 25k ctx (4×3090, 200 W, temp 1, W=3): head
+  GEMV 1.66× faster, draft phase −31%, acceptance-normalized generation **+12%**.
+  INT4 draft tokens shift more (coarser weights) — speculative acceptance keeps the
+  OUTPUT distribution exact; only the acceptance rate can move. A/B against int8.
 - **`EXL2_MTP_INT8_KV`** — **INT8-primary** gathered K/V shadow for the full-attention
   layers: the full-depth fp16 shadow is *replaced* by INT8 + fp16 scales (**~−40% shadow
   VRAM**), gather deltas quantize through a small staging buffer, and clone / RAM-offload
@@ -711,15 +722,20 @@ Qwen3.5/Qwen3.8 drafter** (`mtp_qwen35.py`):
   the long-context payoff is the halved KV read. **Both gates together: +9.5%**
   acceptance-normalized at 25k.
 
-**Built-in drafter semantics:** `mtp_int8_weights` quantizes the `mtp.*` matrices + the
+**Built-in drafter semantics:** `mtp_weights` quantizes the `mtp.*` matrices + the
 full head (prefill passes with >8 rows stay fp16); `mtp_int8_kv` keeps an INT8 copy of the
 drafter's **own** KV (quantized on every write, read by `int8_decode` on the T=1 draft
 steps; multi-token prefill/commit attention stays fp16) — it *adds* ~50% of the own-KV
 VRAM, unlike the assistant's gathered-shadow replacement. Both work scalar and batched,
-and compose with `sparse_draft_head` (the subset GEMM goes INT8 too).
+and compose with `sparse_draft_head` (the subset GEMM goes INT8/INT4 too).
 
-Through TabbyAPI: `draft_model.mtp_int8_weights: true` / `draft_model.mtp_int8_kv: true`.
-Both default off; fp16 paths are unchanged when disabled.
+**EAGLE drafter semantics:** the fp16 layer originals are DROPPED (the 128B target
+leaves no GPU room for both); quantization runs on CPU at load. m≤16 runs the
+weight-only kernel; prefill (m>16) block-dequantizes to fp16 + cuBLAS GEMM (W8A16).
+
+Through TabbyAPI: `draft_model.mtp_weights: int8|int4` (legacy
+`draft_model.mtp_int8_weights: true` = int8) / `draft_model.mtp_int8_kv: true`.
+All default fp16/off; fp16 paths are unchanged when disabled.
 
 ### MoE expert CPU/RAM offload (opt-in, by expert count)
 
@@ -765,8 +781,10 @@ when disabled. Each is independent — enable any combination.
 | Feature | TabbyAPI option | Env var | Effect | VRAM |
 |---|---|---|---|---|
 | Target KV INT8 **primary** | `model.kv_cache_int8: true` | `EXL2_KV_INT8=1` | decode + verify read INT8 (full layers) | **−~50% KV** (no fp16 shadow) |
-| INT8 weight-only **lm_head** (HB16) | `model.head_int8: true` | `EXL2_HEAD_INT8=1` | ~2× logits GEMV (decode + verify) | **−~50% head** (fp16 dropped) |
-| MTP drafter INT8 **weights** | `draft_model.mtp_int8_weights: true` | `EXL2_MTP_INT8_W=1` | +12% gen @25k | ~neutral |
+| INT8 weight-only **lm_head** (HB16) | `model.head_weights: int8` (legacy `head_int8: true`) | `EXL2_HEAD_WEIGHTS=int8` | ~2× logits GEMV (decode + verify) | **−~50% head** (fp16 dropped) |
+| INT4 weight-only **lm_head** (HB16) | `model.head_weights: int4` | `EXL2_HEAD_WEIGHTS=int4` | ~4× logits GEMV; coarser logits — A/B acceptance | **−~72% head** (fp16 dropped) |
+| MTP drafter INT8 **weights** | `draft_model.mtp_weights: int8` (legacy `mtp_int8_weights: true`) | `EXL2_MTP_WEIGHTS=int8` | +12% gen @25k | ~neutral |
+| MTP drafter INT4 **weights** | `draft_model.mtp_weights: int4` | `EXL2_MTP_WEIGHTS=int4` | ~4× less draft weight traffic; A/B acceptance | **−~72% drafter weights** (EAGLE) |
 | MTP KV INT8 **primary** | `draft_model.mtp_int8_kv: true` | `EXL2_MTP_INT8_KV=1` | halved long-ctx draft KV read | **−~40% MTP shadow** |
 | MoE expert offload | `model.moe_offload_experts: N` | `EXL2_MOE_OFFLOAD=N` | fit big MoE on small cards | experts → host RAM |
 | MoE expert TP sharding (experimental) | — | `EXL2_MOE_TP_SHARD=1` | split experts across ranks | ~world× less expert VRAM/RAM |
@@ -888,7 +906,8 @@ The same reference lives in
 | `EXL2_MTP_BONUS_ELIM` | 1 | Eliminate the separate 1-token bonus forward; 0 = old protocol |
 | `EXL2_MTP_TARGET_NORM` | 1 | Built-in drafter: apply the target's final norm to piped states |
 | `EXL2_MTP_WARMUP` | 1 | Pre-compile FlashInfer kernels at load (dummy prefill + draft step) |
-| `EXL2_MTP_INT8_W` | 0 (tabby `mtp_int8_weights`) | INT8 drafter GEMV weights |
+| `EXL2_MTP_WEIGHTS` | fp16 (tabby `mtp_weights`) | Drafter weight precision: fp16/int8/int4 (overrides `EXL2_MTP_INT8_W`) |
+| `EXL2_MTP_INT8_W` | 0 (tabby `mtp_int8_weights`) | Legacy INT8 drafter GEMV weights (= `EXL2_MTP_WEIGHTS=int8`) |
 | `EXL2_MTP_INT8_KV` | 0 (tabby `mtp_int8_kv`) | INT8-primary gathered shadow / built-in own-KV |
 | `EXL2_VERIFY_PREFILL` | 1 | hd512 verify via single-pass paged prefill; 0 = per-row split-KV decode (slower at long ctx) |
 | `EXL2_VERIFY_HD512_SPLIT` | 0 | Custom hd512 split-KV verify kernel (A/B; measured slower than FI) |
@@ -909,7 +928,8 @@ The same reference lives in
 | Variable | Default | Purpose |
 |---|---|---|
 | `EXL2_KV_INT8` | 0 (tabby `kv_cache_int8`) | INT8-primary target KV cache |
-| `EXL2_HEAD_INT8` | 0 (tabby `head_int8`) | INT8 weight-only lm_head (HB16; load-time quantize, fp16 dropped) |
+| `EXL2_HEAD_WEIGHTS` | fp16 (tabby `head_weights`) | lm_head weight precision: fp16/int8/int4 (HB16; overrides `EXL2_HEAD_INT8`) |
+| `EXL2_HEAD_INT8` | 0 (tabby `head_int8`) | Legacy INT8 weight-only lm_head (= `EXL2_HEAD_WEIGHTS=int8`; load-time quantize, fp16 dropped) |
 | `EXL2_INT8_FA2` | 1 | FA2-style INT8 verify kernel dispatch gate (shape-gated); 0 disables the stage |
 | `EXL2_INT8_HMMA` | 1 | HMMA INT8 verify kernel dispatch gate; 0 disables the stage |
 | `EXL2_FI_GUARD` | 0 | FlashInfer buffer-integrity guard (only active at kv > 20000 when enabled) |

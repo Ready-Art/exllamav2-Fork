@@ -81,6 +81,14 @@ torch::Tensor mtp_int8_gemm
     int64_t group_size = 0
 );
 
+torch::Tensor mtp_int4_gemm
+(
+    torch::Tensor x,
+    torch::Tensor w4,
+    torch::Tensor scale,
+    int64_t group_size = 32
+);
+
 void int8_verify
 (
     torch::Tensor q,

@@ -96,11 +96,14 @@ class EagleMistralDrafter:
         self._vram_trace = os.environ.get("EXL2_VRAM_TRACE", "1") != "0"
         self._vram_stage("init start (target loaded, drafter empty)")
 
-        # INT8 weight mode loads + quantizes on CPU and moves only the INT8 result
-        # to the GPU. Holding the fp16 originals (6.1 GB) + embed (3.2 GB) on GPU0
-        # alongside the 128B target shard (~16.6 GB) OOMs before quantization can
-        # drop them; the INT8 steady state is only ~5 GB.
-        self._int8_w = os.environ.get("EXL2_MTP_INT8_W", "0") != "0"
+        # INT8/INT4 weight mode loads + quantizes on CPU and moves only the quantized
+        # result to the GPU. Holding the fp16 originals (6.1 GB) + embed (3.2 GB) on
+        # GPU0 alongside the 128B target shard (~16.6 GB) OOMs before quantization can
+        # drop them; the INT8 steady state is only ~5 GB (INT4 less).
+        from exllamav2.weight_quant import resolve_weight_mode
+        self._w_mode = resolve_weight_mode("EXL2_MTP_WEIGHTS", "EXL2_MTP_INT8_W")
+        self._w_bits = 4 if self._w_mode == "int4" else 8
+        self._int8_w = self._w_mode != "fp16"
         self._load_device = torch.device("cpu") if self._int8_w else self.device
 
         # ---- checkpoint geometry (params.json) + cross-check vs the target
@@ -163,13 +166,16 @@ class EagleMistralDrafter:
                 self._full_head = st.get_tensor(key, device=self._load_device).half()
         self._vram_stage("full embed/head copies")
 
-        # ---- INT8 opt-ins (same env flags as the other drafters)
-        #   EXL2_MTP_INT8_W  -- weight-only INT8 GEMVs (m <= 16) + W8A8 _int_mm
-        #                       prefill (m > 16); fp16 layer originals DROPPED
-        #                       (the 128B target leaves no GPU room for both).
+        # ---- weight-only quant opt-ins (same env flags as the other drafters)
+        #   EXL2_MTP_WEIGHTS / legacy EXL2_MTP_INT8_W -- weight-only INT8/INT4 GEMVs
+        #                       (m <= 16) + W8A16 block-dequant prefill (m > 16);
+        #                       fp16 layer originals DROPPED (the 128B target leaves
+        #                       no GPU room for both).
         #   EXL2_MTP_INT8_KV -- INT8-primary own KV (no fp16 shadow), transient
         #                       fp16 prefill staging only.
-        self._int8_w = os.environ.get("EXL2_MTP_INT8_W", "0") != "0"
+        self._w_mode = resolve_weight_mode("EXL2_MTP_WEIGHTS", "EXL2_MTP_INT8_W")
+        self._w_bits = 4 if self._w_mode == "int4" else 8
+        self._int8_w = self._w_mode != "fp16"
         self._int8_kv = os.environ.get("EXL2_MTP_INT8_KV", "0") != "0"
         # Per-group INT8 KV along head_dim (EXL2_EAGLE_KV_GROUP, default 32). EAGLE's
         # fc_in amplifies activation outliers (h_rms~4.3 serving), so a single
@@ -193,7 +199,7 @@ class EagleMistralDrafter:
             if self._tp_head:
                 self.sparse = SparseHead(
                     None, sparse_head_columns, _skey, self.cfg.vocab_size,
-                    self.device, int8=self._int8_w,
+                    self.device, int8=self._int8_w, int4=(self._w_bits == 4),
                     full_logits_fn=self._tp_full_logits, full_rows_fn=self._tp_full_rows)
             else:
                 if self._full_head is None:
@@ -207,7 +213,8 @@ class EagleMistralDrafter:
                         self._full_head, sparse_head_columns,
                         stats_key_for(getattr(self.cfg, "model_dir", "model"),
                                       self._full_head.shape[0]),
-                        self.cfg.vocab_size, self.device, int8=self._int8_w)
+                        self.cfg.vocab_size, self.device, int8=self._int8_w,
+                        int4=(self._w_bits == 4))
                 else:
                     print("[eagle] sparse_draft_head needs an fp16 lm_head in the "
                           "checkpoint; staying full head", flush=True)
@@ -385,35 +392,42 @@ class EagleMistralDrafter:
     # -------------------------------------------------------------- INT8 / sparse
 
     def _quantize_weights(self):
-        """Per-output-row symmetric INT8 + fp16 scale for every drafter weight.
-        Unlike the built-in MTP drafter, the fp16 layer originals are DROPPED:
-        a 128B target leaves no GPU room for both copies. m <= 16 runs the
-        weight-only kernel; prefill (m > 16) runs W8A8 via torch._int_mm with
-        dynamic per-token activation scales (draft-quality only -- verification
-        always uses the target). The embed copy goes INT8 too (row-dequant on
-        lookup). A local fp16 full head (non-TP-head mode) is kept for the sparse
-        rebuild; the TP-head mode never holds one.
+        """Per-group symmetric INT8 (group 128) or INT4 (group 32) + fp16 scales
+        for every drafter weight. Unlike the built-in MTP drafter, the fp16 layer
+        originals are DROPPED: a 128B target leaves no GPU room for both copies.
+        m <= 16 runs the weight-only kernel; prefill (m > 16) runs W8A16
+        (block-dequant to fp16 + cuBLAS GEMM; draft-quality only -- verification
+        always uses the target). A local fp16 full head (non-TP-head mode) is
+        kept for the sparse rebuild; the TP-head mode never holds one.
 
         _w8k uses STABLE STRING keys: the fp16 originals are dropped, so neither
         id() nor a .cpu() rebind can serve as the lookup key."""
         from exllamav2.mtp_drafter import Gemma4AssistantDrafter
         self._w8k = {}
-        # Per-group INT8 (group along the input dim). Per-OUTPUT-ROW quant was too
+        # Per-group quant (group along the input dim). Per-OUTPUT-ROW quant was too
         # coarse for the drafter's outlier-dominated weight rows: the bulk of each row
         # quantized coarsely and the error was amplified by real activation magnitudes
         # (h_rms~4.3) into attention saturation -> collapsed hidden -> constant-token
-        # drafts (acc~0). Per-group scales keep each 128-wide slice accurate at INT8
-        # storage (no fp16 VRAM). The GEMV kernel + W8A16 dequant consume (N, K/group).
-        self._w8_group = 128
+        # drafts (acc~0). Per-group scales keep each slice accurate at quantized
+        # storage (no fp16 VRAM). INT8: group 128; INT4: group 32 (the 4-bit range is
+        # 16x coarser per step, so it needs tighter outlier slices). The GEMV kernel
+        # + W8A16 dequant consume (N, K/group); INT4 entries carry their group as a
+        # third element (packed uint8 (N, K/2)).
+        self._w8_group = 128 if self._w_bits == 8 else 32
 
         def q(w):
             q8, qs = Gemma4AssistantDrafter._quant_rows(w)
             return q8.to(self.device), qs.to(self.device)
 
         def qg(w):
-            # Per-group symmetric INT8 on the weight's device (CPU in INT8 load mode).
+            # Per-group symmetric quant on the weight's device (CPU in quant load mode).
             grp = self._w8_group
             N, K = w.shape
+            if self._w_bits == 4:
+                from exllamav2.weight_quant import quantize_int4, int4_group_for
+                g4 = int4_group_for(K)
+                q4, sc = quantize_int4(w, g4)
+                return q4.to(self.device), sc.to(self.device), g4
             ng = K // grp
             q8 = torch.empty((N, K), dtype=torch.int8, device=w.device)
             sc = torch.empty((N, ng), dtype=torch.half, device=w.device)
@@ -474,13 +488,14 @@ class EagleMistralDrafter:
         if self.sparse is None and getattr(self, "_full_head", None) is not None:
             self._full_head = None
         torch.cuda.empty_cache()
-        print(f"[eagle] INT8 weight-only GEMVs + W8A8 prefill enabled "
+        print(f"[eagle] INT{self._w_bits} weight-only GEMVs + W8A16 prefill enabled "
               f"({len(self._w8k)} matrices, fp16 originals dropped)", flush=True)
 
     def _lin(self, x: torch.Tensor, w: torch.Tensor, key: str | None = None) -> torch.Tensor:
-        """x @ w.t(). INT8 mode: weight-only kernel at m <= 16, W8A8 _int_mm above.
-        `key` resolves the quantized weight in _w8k (the fp16 original `w` is None
-        after the drop); without a key, id-based lookup serves kept tensors."""
+        """x @ w.t(). Quantized mode: weight-only INT8/INT4 kernel at m <= 16,
+        W8A16 block-dequant GEMM above. `key` resolves the quantized weight in
+        _w8k (the fp16 original `w` is None after the drop); without a key,
+        id-based lookup serves kept tensors."""
         shp = x.shape
         m = x.numel() // shp[-1]
         if self._int8_w:
@@ -488,14 +503,18 @@ class EagleMistralDrafter:
                 (self._w8.get(id(w)) if w is not None else None)
             if e is not None:
                 x2 = x.reshape(-1, shp[-1])
+                grp = e[2] if len(e) > 2 else self._w8_group
                 if m <= 16:
-                    return ext_c.mtp_int8_gemm(x2.contiguous(), e[0], e[1], self._w8_group).view(*shp[:-1], e[0].shape[0])
-                return self._w8a16_mm(x2, e[0], e[1], self._w8_group).view(*shp[:-1], e[0].shape[0])
+                    if self._w_bits == 4:
+                        return ext_c.mtp_int4_gemm(x2.contiguous(), e[0], e[1], grp).view(*shp[:-1], e[0].shape[0])
+                    return ext_c.mtp_int8_gemm(x2.contiguous(), e[0], e[1], grp).view(*shp[:-1], e[0].shape[0])
+                return self._w8a16_mm(x2, e[0], e[1], grp, self._w_bits).view(*shp[:-1], e[0].shape[0])
         return F.linear(x, w)
 
     @staticmethod
-    def _w8a16_mm(x: torch.Tensor, w8: torch.Tensor, ws: torch.Tensor, group: int) -> torch.Tensor:
-        """Weight-only INT8 GEMM with FP16 ACTIVATIONS for prefill-sized m.
+    def _w8a16_mm(x: torch.Tensor, w8: torch.Tensor, ws: torch.Tensor, group: int,
+                  bits: int = 8) -> torch.Tensor:
+        """Weight-only INT8/INT4 GEMM with FP16 ACTIVATIONS for prefill-sized m.
 
         W8A8 (per-token symmetric INT8 activations) is catastrophically lossy for
         EAGLE's outlier activations: prefill KV cos fell to ~0.68 and compounded
@@ -512,7 +531,12 @@ class EagleMistralDrafter:
         for i in range(0, n, blk):
             j = min(i + blk, n)
             # ws is per-group (n, K/group); expand to per-element for the fp16 GEMM.
-            wb = w8[i:j].half() * ws[i:j].repeat_interleave(group, dim=1)
+            # INT4 weights are packed nibbles (n, K/2) -> unpack first.
+            if bits == 4:
+                from exllamav2.weight_quant import dequant_int4
+                wb = dequant_int4(w8[i:j], ws[i:j], group)
+            else:
+                wb = w8[i:j].half() * ws[i:j].repeat_interleave(group, dim=1)
             out[:, i:j] = x @ wb.t()
             del wb
         return out

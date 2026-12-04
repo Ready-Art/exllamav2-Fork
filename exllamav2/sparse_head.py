@@ -64,6 +64,7 @@ class SparseHead:
 
     def __init__(self, full_head: torch.Tensor, columns: int, stats_key: str,
                  vocab_size: int, device: torch.device, int8: bool = False,
+                 int4: bool = False,
                  full_logits_fn=None, full_rows_fn=None):
         # full_head may be None when the full head is DISTRIBUTED across TP ranks
         # (multi-GPU drafter): full_logits_fn(hidden)->(B,vocab) and
@@ -76,9 +77,11 @@ class SparseHead:
         self.device = device
         self.vocab_size = int(vocab_size)
         self.stats_key = stats_key
-        # INT8 weight-only subset GEMV (opt-in, drafter EXL2_MTP_INT8_W): the subset
-        # is re-quantized on every rebuild; the full head stays fp16 for the probe.
+        # INT8/INT4 weight-only subset GEMV (opt-in, drafter EXL2_MTP_WEIGHTS /
+        # EXL2_MTP_INT8_W): the subset is re-quantized on every rebuild; the full
+        # head stays fp16 for the probe.
         self.int8 = bool(int8)
+        self.int4 = bool(int4)
         self.subset8 = None
         self.subset_s = None
         # NORMAL tensor: constructed under the loader's InferenceMode, but observe()
@@ -195,24 +198,38 @@ class SparseHead:
                 self.subset = self.full_rows_fn(top).contiguous()
             self.ids = top.to(self.device)
             if self.int8:
-                # Per-group(128) symmetric INT8, NOT per-output-row: the head rows are
-                # outlier-dominated, so per-row scales collapse the subset logits to a
-                # constant common token once the sparse head activates (acc~0). Same
-                # defect/fix as the drafter weights + INT8 lm_head. Falls back to per-row
-                # if K isn't a multiple of 128.
                 w = self.subset
                 N, K = w.shape
-                grp = 128 if K % 128 == 0 else K
-                self._group = grp
-                ng = K // grp
-                q = torch.empty((N, K), dtype=torch.int8, device=w.device)
-                s = torch.empty((N, ng), dtype=torch.half, device=w.device)
-                for i in range(0, N, 4096):
-                    blk = w[i:i + 4096].float().view(-1, ng, grp)
-                    sc = blk.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
-                    q[i:i + blk.shape[0]] = torch.round(blk / sc).clamp_(-127, 127).to(torch.int8).view(-1, K)
-                    s[i:i + blk.shape[0]] = sc.squeeze(-1).half()
-                self.subset8, self.subset_s = q, s
+                if self.int4:
+                    # Per-group(32) symmetric INT4, packed two nibbles/byte. Finer
+                    # groups than INT8's 128 (the 4-bit range is 16x coarser per
+                    # step); same outlier-row rationale as the INT8 subset fix.
+                    from exllamav2.weight_quant import quantize_int4, int4_group_for
+                    grp = int4_group_for(K)
+                    if grp == 0:
+                        print(f"[sparse-head] INT4 needs K % 8 == 0 (got {K}); "
+                              f"subset stays fp16", flush = True)
+                        self.subset8 = self.subset_s = None
+                    else:
+                        self._group = grp
+                        self.subset8, self.subset_s = quantize_int4(w, grp)
+                else:
+                    # Per-group(128) symmetric INT8, NOT per-output-row: the head rows are
+                    # outlier-dominated, so per-row scales collapse the subset logits to a
+                    # constant common token once the sparse head activates (acc~0). Same
+                    # defect/fix as the drafter weights + INT8 lm_head. Falls back to per-row
+                    # if K isn't a multiple of 128.
+                    grp = 128 if K % 128 == 0 else K
+                    self._group = grp
+                    ng = K // grp
+                    q = torch.empty((N, K), dtype=torch.int8, device=w.device)
+                    s = torch.empty((N, ng), dtype=torch.half, device=w.device)
+                    for i in range(0, N, 4096):
+                        blk = w[i:i + 4096].float().view(-1, ng, grp)
+                        sc = blk.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+                        q[i:i + blk.shape[0]] = torch.round(blk / sc).clamp_(-127, 127).to(torch.int8).view(-1, K)
+                        s[i:i + blk.shape[0]] = sc.squeeze(-1).half()
+                    self.subset8, self.subset_s = q, s
         self.probes = 0
         self.misses = 0
         self.disabled = False
@@ -229,6 +246,10 @@ class SparseHead:
         shp = x.shape
         if self.subset8 is not None and x.numel() // shp[-1] <= 8:
             from exllamav2.ext import exllamav2_ext as ext_c
+            if self.int4:
+                return ext_c.mtp_int4_gemm(
+                    x.reshape(-1, shp[-1]).contiguous(),
+                    self.subset8, self.subset_s, self._group).view(*shp[:-1], self.subset.shape[0])
             return ext_c.mtp_int8_gemm(
                 x.reshape(-1, shp[-1]).contiguous(),
                 self.subset8, self.subset_s, self._group).view(*shp[:-1], self.subset.shape[0])
