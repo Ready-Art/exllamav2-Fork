@@ -384,21 +384,20 @@ class EagleMistralDrafter:
         _qthreads = int(os.environ.get("EXL2_EAGLE_QUANT_THREADS", "0")) or min(12, os.cpu_count() or 8)
         torch.set_num_threads(_qthreads)
         with torch.inference_mode(False):
-            # Keep the attention-path weights (fc, q, k, v, o) in FP16. Per-output-row
-            # INT8 quant is too coarse for their outlier-dominated rows: the bulk of
-            # each row quantizes coarsely and the error is amplified by real activation
-            # magnitudes (h_rms~4.3) into attention saturation -> collapsed drafter
-            # hidden -> drafts stuck at a constant common token (acc~0). Offline
-            # localizers used small random activations and never exposed this. Only the
-            # FFN (w1/w2/w3) is INT8. fp16 attention path ~1.9 GB + INT8 FFN ~2.1 GB fits
-            # GPU0 beside the shard (the embed now lives in pinned host RAM). _lin falls
+            # Keep ONLY q/k in FP16 (the attention-score projections). Per-output-row
+            # INT8 quant is too coarse for their outlier-dominated rows: the error is
+            # amplified by real activation magnitudes (h_rms~4.3) into q@k score
+            # saturation -> collapsed drafter hidden -> drafts stuck at a constant
+            # common token (acc~0). Offline localizers used small random activations and
+            # never exposed this. q/k fp16 ~0.65 GB (vs ~1.9 GB for the whole attention
+            # path, which OOMed GPU0); everything else (fc/v/o/FFN) stays INT8. _lin falls
             # back to F.linear(x, w_fp16) for any key absent from _w8k.
+            self._w8k["fc"] = q(self.fc_w)
             for l in range(self.num_layers):
-                for dst in ("w1", "w2", "w3"):
+                for dst in ("v", "o", "w1", "w2", "w3"):
                     self._w8k[f"{l}.{dst}"] = q(self.layers[l][dst])
-            self.fc_w = self.fc_w.to(self.device)
             for L in self.layers:
-                for k in ("q", "k", "v", "o"):
+                for k in ("q", "k"):
                     L[k] = L[k].to(self.device)
             if getattr(self, "_full_head", None) is not None:
                 self._w8k["head"] = q(self._full_head)
@@ -424,10 +423,11 @@ class EagleMistralDrafter:
                 L["attention_norm"] = L["attention_norm"].to(self.device)
                 L["ffn_norm"] = L["ffn_norm"].to(self.device)
         torch.set_num_threads(_prev_threads)
-        # Drop only the INT8-quantized FFN fp16 originals (_lin resolves them through
-        # _w8k). fc/q/k/v/o stay fp16 (attention-path accuracy, see above).
+        # Drop the INT8-quantized fp16 originals (_lin resolves them through _w8k).
+        # q/k stay fp16 (attention-score accuracy, see above).
+        self.fc_w = None
         for L in self.layers:
-            for k in ("w1", "w2", "w3"):
+            for k in ("v", "o", "w1", "w2", "w3"):
                 L[k] = None
         if getattr(self, "_full_embed", None) is not None:
             self._full_embed = None
