@@ -3267,11 +3267,16 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         #   EXL2_INT8_FA2=0 + EXL2_INT8_HMMA=1 -- the older HD-split HMMA kernel.
         #   both 0 -- the CUDA-core warp kernel.
         _nq_rt = (nq // nkv) * q_len if nkv > 0 and nq % nkv == 0 else 0
-        _tc = hd == 512 and _nq_rt in (16, 32)
+        # hd512 (Gemma-4 W=1/W=3) and hd128 (Behemoth Mistral nq96/nkv8 group12,
+        # W=3 -> NQ48) get the FA2 tensor-core kernel; hd128 previously had ONLY the
+        # compute-bound warp kernel, making INT8 verify slow on the 128B model.
+        _tc512 = hd == 512 and _nq_rt in (16, 32)
+        _tc128 = hd == 128 and _nq_rt in (16, 32, 48)
+        _tc = _tc512 or _tc128
         if _tc and os.environ.get("EXL2_INT8_FA2", "1") != "0":
             ext_c.int8_attn_fa2(_qc, ki, vi, ks, vs, o, po, pl, kv_len_dev,
                                 batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm)
-        elif _tc and os.environ.get("EXL2_INT8_HMMA", "1") != "0":
+        elif _tc512 and os.environ.get("EXL2_INT8_HMMA", "1") != "0":
             ext_c.int8_attn_hmma(_qc, ki, vi, ks, vs, o, po, pl, kv_len_dev,
                                  batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm)
         else:
