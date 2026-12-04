@@ -195,8 +195,24 @@ class SparseHead:
                 self.subset = self.full_rows_fn(top).contiguous()
             self.ids = top.to(self.device)
             if self.int8:
-                from exllamav2.mtp_drafter import Gemma4AssistantDrafter
-                self.subset8, self.subset_s = Gemma4AssistantDrafter._quant_rows(self.subset)
+                # Per-group(128) symmetric INT8, NOT per-output-row: the head rows are
+                # outlier-dominated, so per-row scales collapse the subset logits to a
+                # constant common token once the sparse head activates (acc~0). Same
+                # defect/fix as the drafter weights + INT8 lm_head. Falls back to per-row
+                # if K isn't a multiple of 128.
+                w = self.subset
+                N, K = w.shape
+                grp = 128 if K % 128 == 0 else K
+                self._group = grp
+                ng = K // grp
+                q = torch.empty((N, K), dtype=torch.int8, device=w.device)
+                s = torch.empty((N, ng), dtype=torch.half, device=w.device)
+                for i in range(0, N, 4096):
+                    blk = w[i:i + 4096].float().view(-1, ng, grp)
+                    sc = blk.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+                    q[i:i + blk.shape[0]] = torch.round(blk / sc).clamp_(-127, 127).to(torch.int8).view(-1, K)
+                    s[i:i + blk.shape[0]] = sc.squeeze(-1).half()
+                self.subset8, self.subset_s = q, s
         self.probes = 0
         self.misses = 0
         self.disabled = False
@@ -215,7 +231,7 @@ class SparseHead:
             from exllamav2.ext import exllamav2_ext as ext_c
             return ext_c.mtp_int8_gemm(
                 x.reshape(-1, shp[-1]).contiguous(),
-                self.subset8, self.subset_s).view(*shp[:-1], self.subset.shape[0])
+                self.subset8, self.subset_s, self._group).view(*shp[:-1], self.subset.shape[0])
         return x @ self.subset.t()
 
     def map_ids(self, subset_ids: torch.Tensor) -> torch.Tensor:
