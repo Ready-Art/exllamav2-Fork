@@ -250,7 +250,8 @@ class MTPMPDriver:
         return tok
 
     @staticmethod
-    def _dense_probs(logits_row, settings, tokenizer, sequence_ids, ban_tokens):
+    def _dense_probs(logits_row, settings, tokenizer, sequence_ids, ban_tokens,
+                     allow_mask=None):
         """Full processed target distribution (vocab,) via the sampler's own pipeline.
 
         BUG 105 perf: ext_c.sample_probs runs the exact softmax/top_k/top_p/top_a/min_p/
@@ -287,6 +288,11 @@ class MTPMPDriver:
                 settings.token_frequency_penalty, settings.token_presence_penalty, lg)
         if ban_tokens:
             lg[:, :, ban_tokens] = -1e30
+        if allow_mask is not None:
+            # Grammar/schema constraint for this row: a bool mask over the vocab.
+            # Applied AFTER the penalty/bias passes so it always wins -- a filter
+            # must never be overridden by a repetition or DRY boost.
+            lg[:, :, ~allow_mask] = -1e30
         vs = tokenizer.get_vocab_size()
         if vs < vocab:
             lg[:, :, vs:] = float("-inf")
@@ -576,7 +582,7 @@ def _get_accept_pool():
 _accept_tls = threading.local()
 
 
-def _accept_precompute(vl, settings, tokenizer, seq, ban, d, W):
+def _accept_precompute(vl, settings, tokenizer, seq, ban, d, W, allow_mask=None):
     """Dense target probs + CDFs for one row's whole verify window, for the
     penalty-free fast path (probs at row k then do not depend on which earlier
     drafts were accepted, so all W+1 rows can be computed up front -- and in
@@ -617,6 +623,8 @@ def _accept_precompute(vl, settings, tokenizer, seq, ban, d, W):
         lg.copy_(vl[k])
         if ban:
             lg[ban] = -1e30
+        if allow_mask is not None:
+            lg[~allow_mask] = -1e30
         if vs < V:
             lg[vs:] = float("-inf")
         ext_c.sample_probs(
@@ -687,7 +695,7 @@ class MTPMPBatchDriver:
 
     def begin_row(self, r: int, prompt_ids: torch.Tensor, logits, state,
                   settings=None, tokenizer=None, seq_ids=None, ban_tokens=None,
-                  full_states=None, prefill_start: int = 0):
+                  full_states=None, prefill_start: int = 0, filters=None):
         """Arm row r after its prefill. ``logits``/``state`` are the prefill's last-row
         outputs (None forces the heal recommit). The first bonus is decided here and
         queued for emission; its KV is committed by the first verify round (mode B).
@@ -726,7 +734,20 @@ class MTPMPBatchDriver:
             # different lifecycle stages, so every stored state must be CPU float.
             logits = logits.float().cpu()
             state = state.float().cpu()
-        bonus = self._first_bonus(logits, settings, tokenizer, seq_ids, ban_tokens)
+        # Grammar/schema filters for this row (may be None). They are stateful: each
+        # accepted token must be fed back before the next mask is computed, so a row
+        # carrying filters always takes the serial acceptance walk (never the
+        # parallel precompute, which assumes probs are independent of the outcome).
+        if filters:
+            for f in filters:
+                f.begin("")
+        bonus = self._first_bonus(logits, settings, tokenizer, seq_ids, ban_tokens,
+                                  filters=filters)
+        # The bonus is the FIRST token this row emits, so the filter must consume it
+        # now -- the next round's mask is computed from the state after it.
+        if filters:
+            for f in filters:
+                f.feed(bonus)
         self.rows[r] = {
             "tokens": tokens,
             "pending": [bonus],
@@ -735,6 +756,7 @@ class MTPMPBatchDriver:
             "expected_pos": n_prompt,
             "base_logits": logits,
             "base_tok": last_tok,
+            "filters": filters or None,
         }
         if os.environ.get("EXL2_BATCH_THINK_DBG", "0") == "1":
             _sl = self.pg.cache.seq_lens[r]
@@ -746,17 +768,67 @@ class MTPMPBatchDriver:
     def finish_row(self, r: int):
         self.rows.pop(r, None)
 
-    def _first_bonus(self, logits, settings, tokenizer, seq_ids, ban_tokens=None):
+    @staticmethod
+    def _filter_allow_mask(filters, vocab):
+        """Union the allowed-token sets of every filter into one bool vocab mask.
+
+        Filters expose either a precomputed logit mask (can_mask_logits) or an
+        allowed-token list (next()/get_next()). Both are supported here so a row can
+        carry the same grammar filters the sequential path uses. Returns None when
+        there is nothing to constrain (no filters, or every filter is inert), which
+        keeps the unconstrained fast path byte-identical.
+        """
+        if not filters:
+            return None
+        mask = None
+        for f in filters:
+            try:
+                if f.can_mask_logits():
+                    # get_next(mask=True) primes the mask; mask_logits then returns a
+                    # vocab-sized tensor with -inf on the excluded tokens.
+                    f.get_next(mask=True)
+                    probe = torch.zeros(vocab, dtype=torch.float32)
+                    out = f.mask_logits(probe)
+                    allow = out > -1e30
+                else:
+                    pt, _et = f.get_next()
+                    if pt is None:
+                        continue          # filter is inert (e.g. already satisfied)
+                    allow = torch.zeros(vocab, dtype=torch.bool)
+                    idx = torch.as_tensor(list(pt), dtype=torch.long)
+                    idx = idx[(idx >= 0) & (idx < vocab)]
+                    allow[idx] = True
+            except Exception:
+                # A filter that cannot produce a mask must not wedge the row: fall
+                # back to unconstrained for this step rather than raising mid-round.
+                continue
+            mask = allow if mask is None else (mask & allow)
+        if mask is not None and not bool(mask.any()):
+            # Empty intersection would make every logit -inf; drop the constraint
+            # instead of emitting NaN probabilities.
+            return None
+        return mask
+
+    def _first_bonus(self, logits, settings, tokenizer, seq_ids, ban_tokens=None,
+                     filters=None):
         import random as _random
         # settings is None -> greedy, exactly the scalar driver's contract. Any real
         # settings object goes through the full sampler pipeline (_dense_probs handles
         # temp/top_k/exotic modifiers/bans), so low-temperature + bias/DRY/etc. requests
         # keep their exact semantics.
+        allow = None
+        if filters:
+            allow = MTPMPBatchDriver._filter_allow_mask(filters, logits.shape[-1])
         if settings is None:
+            if allow is not None:
+                lg = logits.clone()
+                lg[:, :, ~allow] = -1e30
+                return int(lg.argmax(dim=-1).item())
             return int(logits.argmax(dim=-1).item())
         if seq_ids is None:
             seq_ids = torch.zeros((1, 0), dtype=torch.long)
-        probs = MTPMPDriver._dense_probs(logits, settings, tokenizer, seq_ids, ban_tokens)
+        probs = MTPMPDriver._dense_probs(logits, settings, tokenizer, seq_ids,
+                                         ban_tokens, allow_mask=allow)
         return MTPMPDriver._sample_from(probs, _random.random())
 
     def _recommit_row(self, r, p, row, settings, tokenizer, seq_ids):
@@ -780,7 +852,8 @@ class MTPMPBatchDriver:
 
     # -- round orchestration -----------------------------------------------
 
-    def step_batch(self, active, settings_map, tokenizer, seq_ids_map, ban_map=None):
+    def step_batch(self, active, settings_map, tokenizer, seq_ids_map, ban_map=None,
+                   filter_map=None):
         """One scheduler step: run a shared verify round for the rows whose pending
         queue ran dry, then DRAIN every active row's decided tokens. Returns
         {row: [tokens]} (a burst of m_acc+1 per refreshed row).
@@ -797,7 +870,7 @@ class MTPMPBatchDriver:
         burst tail exactly as the old mid-round stops did (overshoot <= W)."""
         need = [r for r in active if not self.rows[r]["pending"]]
         if need:
-            self._round(need, settings_map, tokenizer, seq_ids_map, ban_map)
+            self._round(need, settings_map, tokenizer, seq_ids_map, ban_map, filter_map)
         out = {}
         for r in active:
             row = self.rows[r]
@@ -808,7 +881,8 @@ class MTPMPBatchDriver:
                 out[r] = ts
         return out
 
-    def _round(self, rows, settings_map, tokenizer, seq_ids_map, ban_map):
+    def _round(self, rows, settings_map, tokenizer, seq_ids_map, ban_map,
+               filter_map=None):
         pg = self.pg
         cache = pg.cache
         W = self.W
@@ -955,6 +1029,11 @@ class MTPMPBatchDriver:
                     or st_.cfg_scale is not None or st_.temperature_last
                     or st_.smoothing_factor > 0.0):
                 continue
+            # A row carrying grammar filters is STATEFUL: the allowed set at draft k
+            # depends on which drafts were accepted before it, so the whole window
+            # cannot be precomputed. Those rows take the serial walk below.
+            if filter_map and filter_map.get(r):
+                continue
             seq_ = seq_ids_map.get(r)
             if seq_ is None:
                 seq_ = torch.zeros((1, 0), dtype=torch.long)
@@ -1023,23 +1102,36 @@ class MTPMPBatchDriver:
                 # mass q_k on d[k]): accept with p_target_k(d[k]); on rejection resample
                 # the residual normalize(max(0, p - q_k)). Emitted distribution is exactly
                 # target-autoregressive; draft quality only affects the acceptance RATE.
-                # Serial fallback for penalty/exotic rows: probs at row k depend on the
-                # accepted drafts appended to the penalty history.
+                # Serial fallback for penalty/exotic/filtered rows: probs at row k depend
+                # on the accepted drafts appended to the penalty history, and (with a
+                # grammar filter) on the filter state advanced by each accepted token.
                 import random as _random
                 m_acc = 0
                 bonus_id = None
                 last_state = None
                 seq = seq_ids if seq_ids is not None else torch.zeros((1, 0), dtype=torch.long)
+                row_filters = filter_map.get(r) if filter_map else None
+
+                def _mask_for(filters):
+                    if not filters:
+                        return None
+                    return MTPMPBatchDriver._filter_allow_mask(filters, vl.shape[-1])
+
                 for k in range(W):
                     # (1,1,V) slice shape the sampler pipeline requires. NB: locals here
                     # must NOT be named `row` (the per-slot state dict) or `p` (the row's
                     # cache position) -- shadowing either corrupts the post-loop updates.
                     lg_row = vl[k:k + 1].unsqueeze(0)
-                    probs = MTPMPDriver._dense_probs(lg_row, settings, tokenizer, seq, ban)
+                    allow = _mask_for(row_filters)
+                    probs = MTPMPDriver._dense_probs(lg_row, settings, tokenizer, seq, ban,
+                                                     allow_mask=allow)
                     dk = d[k]
                     if _random.random() < float(probs[dk]):
                         m_acc = k + 1
                         seq = torch.cat([seq, torch.tensor([[dk]], dtype=torch.long)], dim=-1)
+                        if row_filters:
+                            for f in row_filters:
+                                f.feed(dk)
                         continue
                     resid = probs.clone()
                     resid[dk] = 0.0
@@ -1049,10 +1141,16 @@ class MTPMPBatchDriver:
                     last_state = vstates[bi:bi + 1, k:k + 1].float().cpu()
                     break
                 if bonus_id is None:
+                    allow = _mask_for(row_filters)
                     pW = MTPMPDriver._dense_probs(vl[W:W + 1].unsqueeze(0), settings,
-                                                  tokenizer, seq, ban)
+                                                  tokenizer, seq, ban, allow_mask=allow)
                     bonus_id = MTPMPDriver._sample_from(pW, _random.random())
                     last_state = vstates[bi:bi + 1, W:W + 1].float().cpu()
+                # The new bonus is emitted next; advance the filter over it so the
+                # following round starts from the correct state.
+                if row_filters:
+                    for f in row_filters:
+                        f.feed(bonus_id)
 
             rewind = p + m_acc + 1
             new_lens[r] = rewind
