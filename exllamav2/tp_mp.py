@@ -2139,6 +2139,20 @@ class TPProcessGroup:
         """Built-in MTP wiring: no target-KV shadow, no aux taps. Just a load-time
         warmup of the target's eager hybrid forward + one drafter window, then a
         full cache reset. Failure is non-fatal (first request pays the cost)."""
+        # EAGLE verification warmup (EXL2_EAGLE_VERIFY=1): on the loaded server,
+        # distinguish an implementation fault from finetune incompatibility using
+        # the target's OWN output as the reference. Independent of the JIT warmup.
+        if os.environ.get("EXL2_EAGLE_VERIFY", "0") != "0":
+            _d = getattr(drafter, "d", drafter)
+            if hasattr(_d, "verify_warmup"):
+                try:
+                    _d.verify_warmup(self)
+                except Exception as e:
+                    print(f"[eagle-verify] skipped ({type(e).__name__}: {e})", flush=True)
+                    try:
+                        self.mtp_reset_cache()
+                    except Exception:
+                        pass
         if os.environ.get("EXL2_MTP_WARMUP", "1") == "0":
             return
         try:

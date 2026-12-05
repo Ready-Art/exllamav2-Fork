@@ -1158,6 +1158,67 @@ class EagleMistralDrafter:
     def rewind_row(self, row: int, n: int):
         self.kv_lens[row] = min(self.kv_lens[row], n)
 
+    def verify_warmup(self, pg):
+        """Load-time verification (EXL2_EAGLE_VERIFY=1): distinguish an EAGLE
+        IMPLEMENTATION fault from FINETUNE incompatibility, on the loaded server.
+
+        Runs a fixed prompt through the serving prefill extraction and checks:
+          (1) implementation -- drafter.head(target_norm(row_states)) reproduces
+              the target's own logits (cosine ~1 / argmax match). This is
+              finetune-INDEPENDENT: it only verifies the state plumbing + norm +
+              head are correct, whatever the target's weights are.
+          (2) finetune compatibility -- drafter drafts vs the target's OWN greedy
+              continuation. High match = the drafter predicts this target; zero
+              match with (1) passing = the drafter was trained on a different
+              target (e.g. base model vs a finetune).
+        Uses fixed token ids (no tokenizer / natural text needed). Non-fatal."""
+        import torch.nn.functional as F
+        r = 0
+        n = 48
+        ids = torch.arange(2, 2 + n, dtype=torch.long).unsqueeze(0)
+        pg.mtp_set_seq_len_row(r, 0)
+        self.reset_row(r)
+        logits, states = pg.forward_row_states(r, ids)   # (1,1,V), (1,n,H)
+        logits = logits.float().cpu()
+        normed = self._target_hidden(states.to(self.device)[:, -1:])
+        recon = self._head_logits(normed).float().cpu()
+        pc = F.cosine_similarity(recon.flatten(), logits[:, -1].flatten(), 0).item()
+        am = int(recon.argmax(-1).item()) == int(logits[:, -1].argmax(-1).item())
+        # drafter prefill from the piped states (serving path) + a draft window
+        self.prefill_row(r, ids, states.float().cpu(), 0)
+        pos = self.kv_lens[r]
+        base_tok = logits[:, -1].argmax(-1).view(1, 1)
+        base_state = states[:, -1:].float().cpu()
+        drafts, _ = self.draft_window_batch(base_tok, base_state, [pos], 3)
+        drafts = drafts[0].tolist()
+        # target's OWN greedy continuation (the "expected output", finetune-specific)
+        pg.mtp_set_seq_len_row(r, pos)
+        exp = []
+        cur = base_tok
+        for _k in range(3):
+            lg, _st = pg.forward_state_row(r, cur, last_id_only=True)
+            nxt = int(lg.float().argmax(-1).item())
+            exp.append(nxt)
+            cur = torch.tensor([[nxt]], dtype=torch.long)
+        match = sum(a == b for a, b in zip(drafts, exp))
+        impl_ok = pc > 0.99 and am
+        print(f"[eagle-verify] plumbing cos={pc:.4f} argmax_match={am} -> "
+              f"implementation {'OK' if impl_ok else 'FAULT'}", flush=True)
+        print(f"[eagle-verify] drafts={drafts} target_greedy={exp} match={match}/3",
+              flush=True)
+        if not impl_ok:
+            print("[eagle-verify] VERDICT: EAGLE implementation plumbing FAULT "
+                  "(piped states / norm / head mismatch)", flush=True)
+        elif match == 0:
+            print("[eagle-verify] VERDICT: implementation OK; 0 draft acceptance = "
+                  "FINETUNE incompatibility (drafter trained on a different target)",
+                  flush=True)
+        else:
+            print(f"[eagle-verify] VERDICT: implementation OK; draft acceptance "
+                  f"{match}/3 on the target's greedy output", flush=True)
+        pg.mtp_set_seq_len_row(r, 0)
+        self.reset_row(r)
+
     # ---------------------------------------------------- whole-window draft graph
 
     def _ensure_draft_graph(self, B: int):

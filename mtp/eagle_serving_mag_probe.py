@@ -46,7 +46,12 @@ def trial(T, mag, seed=3):
             ref.step(ids[0, j + 1], h_all[j], j)
         kvworst = 1.0
         for li in range(EL):
-            fk = (d.k8[li][0, :T - 1].float() * d.ks[li][0, :T - 1].float().unsqueeze(-1)).cpu()
+            # Per-group(32) scales (serving default): expand to per-element before
+            # dequant, matching the drafter's own KV read path.
+            ksl = d.ks[li][0, :T - 1].float()
+            if getattr(d, "_kv_group", 0):
+                ksl = ksl.repeat_interleave(d._kv_group, dim=-1)
+            fk = (d.k8[li][0, :T - 1].float() * ksl).cpu()
             rk = torch.stack(ref.kv[li][0][:T - 1])
             kvworst = min(kvworst, cos(fk, rk))
         bonus = torch.tensor([[int(ids[0, -1]) + 1]])
