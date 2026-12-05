@@ -1189,7 +1189,7 @@ class EagleMistralDrafter:
         pos = self.kv_lens[r]
         base_tok = logits[:, -1].argmax(-1).view(1, 1)
         base_state = states[:, -1:].float().cpu()
-        drafts, _ = self.draft_window_batch(base_tok, base_state, [pos], 3)
+        drafts = self.draft_window_batch(base_tok, base_state, [pos], 3)
         drafts = drafts[0].tolist()
         # target's OWN greedy continuation (the "expected output", finetune-specific)
         pg.mtp_set_seq_len_row(r, pos)
