@@ -784,12 +784,37 @@ class MTPMPBatchDriver:
         for f in filters:
             try:
                 if f.can_mask_logits():
-                    # get_next(mask=True) primes the mask; mask_logits then returns a
-                    # vocab-sized tensor with -inf on the excluded tokens.
-                    f.get_next(mask=True)
-                    probe = torch.zeros(vocab, dtype=torch.float32)
-                    out = f.mask_logits(probe)
-                    allow = out > -1e30
+                    # Do NOT call f.mask_logits() here. formatron's FormatterFilter
+                    # routes mask_logits through kbnf's TRITON kernel when triton is
+                    # importable, and this runs on the scheduler thread on a CPU
+                    # tensor -- that is a cross-thread CUDA launch from a thread that
+                    # does not own the device context, and it hangs the process while
+                    # the other TP ranks block in the next NCCL collective until the
+                    # 120 s watchdog aborts the job (observed as "Fatal Python error:
+                    # Aborted" with ranks 1-3 reporting WorkNCCL timeout).
+                    #
+                    # Instead take the CPU-side allowed-token set: get_next(mask=True)
+                    # primes the formatter's own mask, and the engine's allowed-token
+                    # enumeration is pure CPU. Fall back to the non-mask path if the
+                    # filter does not expose it.
+                    allow = None
+                    eng = getattr(getattr(f, "_formatter", None), "_engine", None)
+                    if eng is not None and hasattr(
+                            eng, "get_allowed_token_ids_from_last_computation"):
+                        f.get_next(mask=True)
+                        toks = eng.get_allowed_token_ids_from_last_computation()
+                        allow = torch.zeros(vocab, dtype=torch.bool)
+                        idx = torch.as_tensor(list(toks), dtype=torch.long)
+                        idx = idx[(idx >= 0) & (idx < vocab)]
+                        allow[idx] = True
+                    if allow is None:
+                        pt, _et = f.get_next()
+                        if pt is None:
+                            continue
+                        allow = torch.zeros(vocab, dtype=torch.bool)
+                        idx = torch.as_tensor(list(pt), dtype=torch.long)
+                        idx = idx[(idx >= 0) & (idx < vocab)]
+                        allow[idx] = True
                 else:
                     pt, _et = f.get_next()
                     if pt is None:
