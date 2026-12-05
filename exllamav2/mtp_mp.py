@@ -581,6 +581,9 @@ def _get_accept_pool():
 
 _accept_tls = threading.local()
 
+# One-shot latch for the filter-mask fallback warnings (per process).
+_FILTER_MASK_WARNED = False
+
 
 def _accept_precompute(vl, settings, tokenizer, seq, ban, d, W, allow_mask=None):
     """Dense target probs + CDFs for one row's whole verify window, for the
@@ -754,6 +757,7 @@ class MTPMPBatchDriver:
             "pending_bonus": bonus,
             "last_state": state,
             "expected_pos": n_prompt,
+            "n_prompt": n_prompt,
             "base_logits": logits,
             "base_tok": last_tok,
             "filters": filters or None,
@@ -780,10 +784,22 @@ class MTPMPBatchDriver:
         """
         if not filters:
             return None
+        global _FILTER_MASK_WARNED
         mask = None
         for f in filters:
             try:
-                if f.can_mask_logits():
+                allow = None
+                # A COMPLETED formatter allows only EOS (FormatterFilter.next()
+                # semantics). The raw engine enumeration can be empty in that
+                # state, which would silently drop the constraint and let the row
+                # run on unconstrained after its JSON document finished.
+                _is_completed = getattr(f, "is_completed", None)
+                if callable(_is_completed) and _is_completed():
+                    allow = torch.zeros(vocab, dtype=torch.bool)
+                    eos = getattr(getattr(f, "tokenizer", None), "eos_token_id", None)
+                    if eos is not None and 0 <= int(eos) < vocab:
+                        allow[int(eos)] = True
+                else:
                     # Do NOT call f.mask_logits() here. formatron's FormatterFilter
                     # routes mask_logits through kbnf's TRITON kernel when triton is
                     # importable, and this runs on the scheduler thread on a CPU
@@ -794,43 +810,47 @@ class MTPMPBatchDriver:
                     # Aborted" with ranks 1-3 reporting WorkNCCL timeout).
                     #
                     # Instead take the CPU-side allowed-token set: get_next(mask=True)
-                    # primes the formatter's own mask, and the engine's allowed-token
-                    # enumeration is pure CPU. Fall back to the non-mask path if the
-                    # filter does not expose it.
-                    allow = None
+                    # primes compute_allowed_tokens (pure CPU), then the engine writes
+                    # the ids straight into an int64 buffer. No Python list round-trip:
+                    # inside a JSON string the allowed set is ~100k ids, and
+                    # list()->as_tensor cost ~10 ms per draft step; the buffer write +
+                    # vectorized index fill is a fraction of that.
                     eng = getattr(getattr(f, "_formatter", None), "_engine", None)
-                    if eng is not None and hasattr(
-                            eng, "get_allowed_token_ids_from_last_computation"):
+                    if eng is not None and hasattr(eng, "write_allowed_token_ids_to_buffer"):
                         f.get_next(mask=True)
-                        toks = eng.get_allowed_token_ids_from_last_computation()
+                        n = int(eng.get_number_of_allowed_token_ids())
                         allow = torch.zeros(vocab, dtype=torch.bool)
-                        idx = torch.as_tensor(list(toks), dtype=torch.long)
-                        idx = idx[(idx >= 0) & (idx < vocab)]
-                        allow[idx] = True
+                        if n > 0:
+                            buf = torch.empty(n, dtype=torch.int64)
+                            eng.write_allowed_token_ids_to_buffer(buf.data_ptr(), n)
+                            idx = buf[(buf >= 0) & (buf < vocab)]
+                            allow[idx] = True
                     if allow is None:
                         pt, _et = f.get_next()
                         if pt is None:
-                            continue
+                            continue      # filter is inert (e.g. already satisfied)
                         allow = torch.zeros(vocab, dtype=torch.bool)
                         idx = torch.as_tensor(list(pt), dtype=torch.long)
                         idx = idx[(idx >= 0) & (idx < vocab)]
                         allow[idx] = True
-                else:
-                    pt, _et = f.get_next()
-                    if pt is None:
-                        continue          # filter is inert (e.g. already satisfied)
-                    allow = torch.zeros(vocab, dtype=torch.bool)
-                    idx = torch.as_tensor(list(pt), dtype=torch.long)
-                    idx = idx[(idx >= 0) & (idx < vocab)]
-                    allow[idx] = True
             except Exception:
                 # A filter that cannot produce a mask must not wedge the row: fall
                 # back to unconstrained for this step rather than raising mid-round.
+                if not _FILTER_MASK_WARNED:
+                    _FILTER_MASK_WARNED = True
+                    print("[mtp-mp-batch] WARNING: a grammar filter raised while "
+                          "building its allowed-token mask; constraint dropped for "
+                          "this step (further occurrences silent)", flush=True)
                 continue
             mask = allow if mask is None else (mask & allow)
         if mask is not None and not bool(mask.any()):
             # Empty intersection would make every logit -inf; drop the constraint
             # instead of emitting NaN probabilities.
+            if not _FILTER_MASK_WARNED:
+                _FILTER_MASK_WARNED = True
+                print("[mtp-mp-batch] WARNING: grammar filter allowed-set "
+                      "intersection is empty; constraint dropped for this step "
+                      "(further occurrences silent)", flush=True)
             return None
         return mask
 
@@ -866,7 +886,25 @@ class MTPMPBatchDriver:
             r, torch.tensor([[base]], dtype=torch.long), last_id_only=True)
         bl = bl.float().cpu()
         st = st.float().cpu()
-        bonus = self._first_bonus(bl, settings, tokenizer, seq_ids, None)
+        filters = row.get("filters")
+        if filters:
+            # The trim discards emitted tokens the filters already consumed, and
+            # kbnf has no rollback: reset each filter and re-feed the surviving
+            # emission history so its state matches tokens[n_prompt:p] exactly.
+            # Recommit runs at round entry with pending drained, so filter state
+            # == emitted history is the invariant here. Sampling the replacement
+            # bonus WITHOUT the filters (the old behavior) both emitted an
+            # unconstrained token and left the filter state a token behind.
+            hist = row["tokens"][row["n_prompt"]:p]
+            for f in filters:
+                f.reset()
+                for t in hist:
+                    f.feed(int(t))
+        bonus = self._first_bonus(bl, settings, tokenizer, seq_ids, None,
+                                  filters=filters)
+        if filters:
+            for f in filters:
+                f.feed(bonus)
         row["tokens"] = row["tokens"][:p]
         row["last_state"] = st
         row["base_logits"] = bl
@@ -1086,11 +1124,22 @@ class MTPMPBatchDriver:
             vl = vlogits[bi]                                    # (W+1, V)
 
             if settings is None:
-                va = vl.argmax(dim=-1)
+                # Greedy rows still honor grammar filters: mask the verify logits
+                # before the argmax match, and advance the filter state over the
+                # accepted drafts + bonus exactly like the serial walk.
+                row_filters = filter_map.get(r) if filter_map else None
+                allow = (MTPMPBatchDriver._filter_allow_mask(row_filters, vl.shape[-1])
+                         if row_filters else None)
+                va = (vl.argmax(dim=-1) if allow is None
+                      else vl.masked_fill(~allow.unsqueeze(0), float("-inf")).argmax(dim=-1))
                 m_acc = 0
                 while m_acc < W and int(va[m_acc]) == d[m_acc]:
                     m_acc += 1
                 bonus_id = int(va[m_acc])
+                if row_filters:
+                    for t in d[:m_acc] + [bonus_id]:
+                        for f in row_filters:
+                            f.feed(t)
                 # (1,1,H) -- EVERY stored last_state must be 3-dim: begin_row seeds
                 # (1,1,H), and rounds cat states across rows at different lifecycle
                 # stages. vstates[bi, k:k+1] would drop a dim ((1,H)); homogeneous

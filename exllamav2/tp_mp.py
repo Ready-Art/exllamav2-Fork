@@ -3843,8 +3843,26 @@ class TPProcessGroup:
             f"offload_row: bad position {pos} / window origin {wb}"
         if entry_id is None:
             entry_id = uuid.uuid4().hex
+        # Phase instrumentation: a stall in this call wedges the whole scheduler
+        # thread (2026-12-05 11:19 freeze: eviction logged, "lineage -> RAM" never
+        # did). EXL2_OFFLOAD_DEBUG=1 prints every phase boundary so a hang shows
+        # the last phase reached; without it, phases >5 s still warn on completion.
+        import time
+        _dbg = os.environ.get("EXL2_OFFLOAD_DEBUG", "0") == "1"
+        _t0 = time.perf_counter()
+
+        def _phase(name):
+            _dt = time.perf_counter() - _t0
+            if _dbg:
+                print(f"[offload-dbg] row {row} pos {pos}: {name} (+{_dt:.2f}s)",
+                      flush=True)
+            elif _dt > 5.0:
+                print(f"[offload-slow] row {row} pos {pos}: {name} took {_dt:.2f}s",
+                      flush=True)
+
         for device, w in sorted(self.workers.items()):
             w.send("offload-row", (row, pos, wb, entry_id))
+        _phase("sent to workers")
         try:
             flat, meta = _pack_row_offload(self.master_ctx, row, pos, wb)
             # Pageable, not a pinned clone: eviction must return RAM to the OS
@@ -3854,6 +3872,7 @@ class TPProcessGroup:
             del flat
         except Exception:
             master_flat = None
+        _phase("master packed")
         metas = {}
         nbytes = 0
         snap_bytes = 0
@@ -3867,6 +3886,7 @@ class TPProcessGroup:
             metas[device] = wmeta
             nbytes += wn
             snap_bytes += wsn
+        _phase("workers replied")
         if failed:
             self.drop_offload_bundle({"entry_id": entry_id})
             return None
@@ -3904,6 +3924,7 @@ class TPProcessGroup:
         if shadow is not None:
             shadow_bytes = sum(t.numel() * t.element_size()
                                for t in shadow.values() if torch.is_tensor(t))
+        _phase("shadow saved")
         # Built-in MTP: the drafter's own KV row travels with the lineage (master-
         # local, like the ring snapshot -- the drafter runs on the master alone).
         builtin = None
