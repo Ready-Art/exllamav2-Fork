@@ -78,8 +78,9 @@ class SparseHead:
         self.vocab_size = int(vocab_size)
         self.stats_key = stats_key
         # INT8/INT4 weight-only subset GEMV (opt-in, drafter EXL2_MTP_WEIGHTS /
-        # EXL2_MTP_INT8_W): the subset is re-quantized on every rebuild; the full
-        # head stays fp16 for the probe.
+        # EXL2_MTP_INT8_W): the subset is re-quantized on every rebuild. The probe
+        # uses full_logits_fn when provided (serving head, correct device); the
+        # raw fp16 `full` is only the rebuild source and may be host-resident.
         self.int8 = bool(int8)
         self.int4 = bool(int4)
         self.subset8 = None
@@ -193,7 +194,11 @@ class SparseHead:
         self._observed_at_rebuild = self.observed
         with torch.inference_mode(False):
             if self.full is not None:
-                self.subset = self.full[top.to(self.full.device)].contiguous()
+                # full may be HOST-resident (EAGLE's CPU quant-load keeps the fp16
+                # head off GPU0): gather rows there, then move the small subset to
+                # the compute device BEFORE quantizing -- subset/subset8/subset_s
+                # must share the device of the activations the GEMV kernel gets.
+                self.subset = self.full[top.to(self.full.device)].to(self.device).contiguous()
             else:
                 self.subset = self.full_rows_fn(top).contiguous()
             self.ids = top.to(self.device)
@@ -271,10 +276,13 @@ class SparseHead:
         """Full-vs-sparse argmax on the same hidden state (the exl3 'probe' flag)."""
         if not self.active:
             return
-        if self.full is not None:
-            full_id = (x @ self.full.t()).argmax(dim = -1)
-        else:
+        # Prefer the provider's full-logits fn: it computes on the serving device
+        # with the serving (quantized) head. The raw fp16 `full` may be HOST-resident
+        # (EAGLE CPU quant-load), and x @ full.t() would be a GPUxCPU matmul.
+        if self.full_logits_fn is not None:
             full_id = self.full_logits_fn(x).argmax(dim = -1)
+        else:
+            full_id = (x @ self.full.t()).argmax(dim = -1)
         sparse_id = self.argmax(x)
         self.probes += int(full_id.numel())
         self.misses += int((full_id != sparse_id).sum())

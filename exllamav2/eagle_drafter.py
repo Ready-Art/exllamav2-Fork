@@ -214,7 +214,11 @@ class EagleMistralDrafter:
                         stats_key_for(getattr(self.cfg, "model_dir", "model"),
                                       self._full_head.shape[0]),
                         self.cfg.vocab_size, self.device, int8=self._int8_w,
-                        int4=(self._w_bits == 4))
+                        int4=(self._w_bits == 4),
+                        # Probe through the serving head path: _full_head may stay
+                        # on CPU (quant-load mode), so the raw x @ full.t() probe
+                        # would be a GPUxCPU matmul.
+                        full_logits_fn=self._head_logits)
                 else:
                     print("[eagle] sparse_draft_head needs an fp16 lm_head in the "
                           "checkpoint; staying full head", flush=True)
@@ -375,6 +379,17 @@ class EagleMistralDrafter:
     def _head_logits(self, h: torch.Tensor) -> torch.Tensor:
         if self._tp_head:
             return self._tp_full_logits(h)
+        # INT8/INT4 mode: the quantized head entry lives on the drafter device even
+        # when the fp16 original is HOST-resident (CPU quant-load mode keeps it off
+        # GPU0 for the sparse rebuild) or was dropped entirely (no sparse head).
+        # Resolve it FIRST: keying off _full_head.device moved the activations to
+        # CPU and fed the CUDA GEMM a CPU tensor (CUDAGuardImpl crash, mtp_tp:false),
+        # and the dropped-head case fell through to the vocab-SHARDED target head
+        # module below (partial-vocab draft logits).
+        if self._int8_w:
+            e = self._w8k.get("head")
+            if e is not None:
+                return self._lin(h.to(e[0].device), None, key="head").to(self.device)
         if getattr(self, "_full_head", None) is not None:
             return self._lin(h.to(self._full_head.device), self._full_head, key="head").to(self.device)
         head = self.model.modules[self.model.head_layer_idx]
