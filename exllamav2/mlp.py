@@ -568,12 +568,20 @@ class ExLlamaV2MLP(ExLlamaV2Module):
             context = self.model.get_device_context(dev)
             torch.cuda.set_stream(context.stream)
 
+            # fp32 intermediate: real Mistral/Gemma-4 massive-activation channels
+            # (~3000 magnitude) make silu(gate)*up overflow / lose precision in fp16,
+            # attenuating the residual's outlier channels -- the MP-vs-fused-TP cos 0.63
+            # divergence the benign-magnitude (rms 0.21) MLP probe could not see. The
+            # target's argmax survives it (coherent text) but EAGLE's free-run feature
+            # recurrence seeds OOD and collapses to a whitespace attractor. Compute in
+            # fp32 (the torch-reference math the probe validated), clamp to the fp16
+            # range, then narrow for the down GEMM. Mirrors forward_torch's clamp.
+            g32 = gate[idx].float()
             if self.archparams.mlp_act_func == "silu":
-                output = F.silu(gate[idx])
+                output = F.silu(g32)
             elif self.archparams.mlp_act_func == "gelu":
-                output = F.gelu(gate[idx], approximate = "tanh")
-            output *= up[idx]
-            # output.clamp_(min = -65504.0, max = 65504.0)
+                output = F.gelu(g32, approximate = "tanh")
+            output = (output * up[idx].float()).clamp_(-65504.0, 65504.0).to(gate[idx].dtype)
             outputs.append(output)
 
         if ctx.seqpar and ctx.decode_repl and q_len <= 32 \
