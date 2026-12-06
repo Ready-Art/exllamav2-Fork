@@ -20,6 +20,7 @@
 #include "cuda/mtp_int8.cuh"
 #include "cuda/mtp_int4.cuh"
 #include "cuda/mtp_q6.cuh"
+#include "cuda/kvq.cuh"
 
 #include "cpp/util.h"
 
@@ -960,6 +961,210 @@ void q_to_fp16_kv
 //    TORCH_CHECK_DTYPE(out_tensor, kHalf);
 //    array_fp8_to_fp16_ref_cuda(NULL, (const unsigned char*)(in_tensor.data_ptr()), (half*)(out_tensor.data_ptr()), size);
 //}
+
+// ------------------------------------------------------------------ kvq
+// Generic quantized KV with INDEPENDENT per-side precision (fp16/int8/q6/int4).
+// Precision and scale granularity are derived from the tensors themselves, so
+// clone / offload / IPC / gather paths carry the layout with the data and no
+// separate mode flag can drift out of sync (same contract as kv_i8_group).
+
+static inline bool kvq_defined(const torch::Tensor& t)
+{
+    return t.defined() && !t.device().is_meta() && t.numel() > 0;
+}
+
+static inline int kvq_bits_of(const torch::Tensor& t, int head_dim)
+{
+    if (t.scalar_type() == at::kHalf) return 16;
+    if (t.scalar_type() == at::kChar) return 8;
+    TORCH_CHECK(t.scalar_type() == at::kByte, "kvq: packed KV must be uint8");
+    const int last = (int) t.size(-1);
+    if (last * 2 == head_dim) return 4;
+    if (last * 4 == head_dim * 3) return 6;
+    TORCH_CHECK(false, "kvq: unrecognized packed KV width ", last, " for head_dim ", head_dim);
+    return 0;
+}
+
+static inline int kvq_group_of(const torch::Tensor& s, int head_dim)
+{
+    if (!kvq_defined(s)) return 0;
+    if (s.dim() == 4)
+    {
+        const int ng = (int) s.size(3);
+        if (ng > 1 && head_dim % ng == 0) return head_dim / ng;
+    }
+    return 0;
+}
+
+static inline half* kvq_scale_ptr(const torch::Tensor& s)
+{
+    if (!kvq_defined(s)) return NULL;
+    TORCH_CHECK_DTYPE(s, kHalf);
+    return (half*) s.data_ptr();
+}
+
+void kvq_quant_new
+(
+    torch::Tensor src_k,
+    torch::Tensor src_v,
+    torch::Tensor kq,
+    torch::Tensor vq,
+    torch::Tensor k_scale,
+    torch::Tensor v_scale,
+    torch::Tensor pos,
+    int batch_size,
+    int q_len,
+    int kv_heads,
+    int head_dim,
+    torch::Tensor row_map
+)
+{
+    TORCH_CHECK_DTYPE(src_k, kHalf);
+    TORCH_CHECK_DTYPE(src_v, kHalf);
+    TORCH_CHECK_DTYPE(pos, kInt);
+    TORCH_CHECK(kvq_defined(kq) && kvq_defined(vq), "kvq_quant_new: missing KV storage");
+
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(src_k));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int32_t* row_map_ptr = NULL;
+    if (kvq_defined(row_map))
+    {
+        TORCH_CHECK_DTYPE(row_map, kInt);
+        row_map_ptr = (const int32_t*) row_map.data_ptr();
+    }
+    kvq_quant_new_cuda
+    (
+        stream,
+        (const half*) src_k.data_ptr(),
+        (const half*) src_v.data_ptr(),
+        kq.data_ptr(), vq.data_ptr(),
+        kvq_scale_ptr(k_scale), kvq_scale_ptr(v_scale),
+        (const int32_t*) pos.data_ptr(), row_map_ptr,
+        batch_size, q_len, kv_heads, head_dim, (int) kq.size(1),
+        kvq_bits_of(kq, head_dim), kvq_bits_of(vq, head_dim),
+        kvq_group_of(k_scale, head_dim), kvq_group_of(v_scale, head_dim)
+    );
+}
+
+void kvq_quant_chunk
+(
+    torch::Tensor src_k,
+    torch::Tensor src_v,
+    torch::Tensor kq,
+    torch::Tensor vq,
+    torch::Tensor k_scale,
+    torch::Tensor v_scale,
+    int dst_row,
+    int n,
+    int kv_heads,
+    int head_dim
+)
+{
+    TORCH_CHECK_DTYPE(src_k, kHalf);
+    TORCH_CHECK_DTYPE(src_v, kHalf);
+    TORCH_CHECK(kvq_defined(kq) && kvq_defined(vq), "kvq_quant_chunk: missing KV storage");
+
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(src_k));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    kvq_quant_chunk_cuda
+    (
+        stream,
+        (const half*) src_k.data_ptr(),
+        (const half*) src_v.data_ptr(),
+        kq.data_ptr(), vq.data_ptr(),
+        kvq_scale_ptr(k_scale), kvq_scale_ptr(v_scale),
+        dst_row, n, kv_heads, head_dim, (int) kq.size(1),
+        kvq_bits_of(kq, head_dim), kvq_bits_of(vq, head_dim),
+        kvq_group_of(k_scale, head_dim), kvq_group_of(v_scale, head_dim)
+    );
+}
+
+void kvq_dequant
+(
+    torch::Tensor kq,
+    torch::Tensor vq,
+    torch::Tensor k_scale,
+    torch::Tensor v_scale,
+    torch::Tensor dst_k,
+    torch::Tensor dst_v,
+    int start,
+    int n,
+    int kv_heads,
+    int head_dim
+)
+{
+    TORCH_CHECK_DTYPE(dst_k, kHalf);
+    TORCH_CHECK_DTYPE(dst_v, kHalf);
+    TORCH_CHECK(kvq_defined(kq) && kvq_defined(vq), "kvq_dequant: missing KV storage");
+
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(kq));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    kvq_dequant_cuda
+    (
+        stream,
+        kq.data_ptr(), vq.data_ptr(),
+        kvq_scale_ptr(k_scale), kvq_scale_ptr(v_scale),
+        (half*) dst_k.data_ptr(), (half*) dst_v.data_ptr(),
+        start, n, kv_heads, head_dim,
+        kvq_bits_of(kq, head_dim), kvq_bits_of(vq, head_dim),
+        kvq_group_of(k_scale, head_dim), kvq_group_of(v_scale, head_dim)
+    );
+}
+
+void kvq_attn
+(
+    torch::Tensor q,
+    torch::Tensor kq,
+    torch::Tensor vq,
+    torch::Tensor k_scale,
+    torch::Tensor v_scale,
+    torch::Tensor o,
+    torch::Tensor po,
+    torch::Tensor pl,
+    torch::Tensor kv_len_dev,
+    int batch_size,
+    int q_len,
+    int num_qo_heads,
+    int num_kv_heads,
+    int num_splits,
+    double sm_scale,
+    int head_dim,
+    torch::Tensor row_map,
+    int window
+)
+{
+    TORCH_CHECK_DTYPE(q, kHalf);
+    TORCH_CHECK_DTYPE(o, kHalf);
+    TORCH_CHECK_DTYPE(po, kFloat);
+    TORCH_CHECK_DTYPE(pl, kFloat);
+    TORCH_CHECK_DTYPE(kv_len_dev, kInt);
+    TORCH_CHECK(kv_len_dev.numel() == 1 || kv_len_dev.numel() == batch_size,
+                "kvq_attn: kv_len_dev must be scalar or per-batch-row");
+    TORCH_CHECK(kvq_defined(kq) && kvq_defined(vq), "kvq_attn: missing KV storage");
+
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int32_t* row_map_ptr = NULL;
+    if (kvq_defined(row_map))
+    {
+        TORCH_CHECK_DTYPE(row_map, kInt);
+        TORCH_CHECK(row_map.numel() >= batch_size, "kvq_attn: row_map too short");
+        row_map_ptr = (const int32_t*) row_map.data_ptr();
+    }
+    kvq_attn_cuda
+    (
+        (const half*) q.data_ptr(),
+        kq.data_ptr(), vq.data_ptr(),
+        kvq_scale_ptr(k_scale), kvq_scale_ptr(v_scale),
+        (half*) o.data_ptr(), (float*) po.data_ptr(), (float*) pl.data_ptr(),
+        (const int*) kv_len_dev.data_ptr(), row_map_ptr,
+        (int) kq.size(1), batch_size, q_len, num_qo_heads, num_kv_heads, num_splits,
+        (float) sm_scale, head_dim,
+        kvq_bits_of(kq, head_dim), kvq_bits_of(vq, head_dim),
+        kvq_group_of(k_scale, head_dim), kvq_group_of(v_scale, head_dim),
+        window, stream
+    );
+}
 
 int count_match
 (

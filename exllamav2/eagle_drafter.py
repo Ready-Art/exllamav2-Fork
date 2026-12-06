@@ -187,6 +187,27 @@ class EagleMistralDrafter:
         if self._kv_group <= 0 or self._kv_group >= self.hd or self.hd % self._kv_group:
             self._kv_group = 0
         self._kv_ng = self.hd // self._kv_group if self._kv_group else 1
+        # Per-side own-KV precision: EXL2_EAGLE_KV sets both, EXL2_EAGLE_KV_K /
+        # EXL2_EAGLE_KV_V override one side (fp16 / int8 / q6 / int4). The legacy
+        # EXL2_MTP_INT8_KV=1 still means int8/int8 when nothing explicit is set.
+        from exllamav2.cache import kv_resolve_modes
+        self._kv_bits, _ = kv_resolve_modes("EXL2_EAGLE_KV", "EXL2_EAGLE_KV_SWA",
+                                            self._int8_kv)
+        self._int8_kv = self._kv_bits != (16, 16)
+        # q6/int4 sides get their own per-group granularity (default 32); int8
+        # keeps EXL2_EAGLE_KV_GROUP above. A fp16 side has no scales.
+        _gq = int(os.environ.get("EXL2_EAGLE_KV_Q_GROUP", "32"))
+        _stripe = max(1, self.hd // 32)
+        if _gq <= 0 or _gq >= self.hd or self.hd % _gq or _gq % _stripe:
+            _gq = 0
+        self._kv_group_q = _gq
+        self._kvg = [self._kv_group if b == 8 else (_gq if b in (4, 6) else 0)
+                     for b in self._kv_bits]
+        self._kvng = [self.hd // g if g else 1 for g in self._kvg]
+        if self._int8_kv and self._kv_bits != (8, 8):
+            _nm = {16: "fp16", 8: "int8", 6: "q6", 4: "int4"}
+            print(f"[eagle] own KV K={_nm[self._kv_bits[0]]} "
+                  f"V={_nm[self._kv_bits[1]]}", flush=True)
         self._w8 = {}
         self._embed8 = None
         self._embeds = None
@@ -243,11 +264,20 @@ class EagleMistralDrafter:
             self._pf_k = [None] * self.num_layers
             self._pf_v = [None] * self.num_layers
             if self._int8_kv:
+                from exllamav2.cache import kv_storage_shape, kv_storage_dtype
                 for _ in range(self.num_layers):
-                    self.k8.append(torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.int8, device=self.device))
-                    self.v8.append(torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.int8, device=self.device))
-                    self.ks.append(torch.zeros((max_batch, self.max_seq_len, self.nkv, self._kv_ng), dtype=torch.half, device=self.device))
-                    self.vs.append(torch.zeros((max_batch, self.max_seq_len, self.nkv, self._kv_ng), dtype=torch.half, device=self.device))
+                    self.k8.append(torch.zeros(
+                        kv_storage_shape(max_batch, self.max_seq_len, self.nkv, self.hd, self._kv_bits[0]),
+                        dtype=kv_storage_dtype(self._kv_bits[0]), device=self.device))
+                    self.v8.append(torch.zeros(
+                        kv_storage_shape(max_batch, self.max_seq_len, self.nkv, self.hd, self._kv_bits[1]),
+                        dtype=kv_storage_dtype(self._kv_bits[1]), device=self.device))
+                    self.ks.append(torch.zeros((max_batch, self.max_seq_len, self.nkv, self._kvng[0]),
+                                                 dtype=torch.half, device=self.device)
+                                   if self._kv_bits[0] != 16 else None)
+                    self.vs.append(torch.zeros((max_batch, self.max_seq_len, self.nkv, self._kvng[1]),
+                                                 dtype=torch.half, device=self.device)
+                                   if self._kv_bits[1] != 16 else None)
                 self._i8_kvl = torch.zeros((max_batch,), dtype=torch.int32, device=self.device)
                 splits = max(8, min(256, self.max_seq_len // 512))
                 self._i8_splits = splits
@@ -627,13 +657,9 @@ class EagleMistralDrafter:
         for bi in range(B):
             r = bi if row is None else row
             n = int(kv_lens[bi])
-            ksl = self.ks[l][r, :n].float()
-            vsl = self.vs[l][r, :n].float()
-            if self._kv_group:
-                ksl = ksl.repeat_interleave(self._kv_group, dim=-1)
-                vsl = vsl.repeat_interleave(self._kv_group, dim=-1)
-            k = self.k8[l][r, :n].float() * ksl
-            v = self.v8[l][r, :n].float() * vsl
+            k, v = self._own_kv_fp16(l, r, n)
+            k = k.float()
+            v = v.float()
             kk = k.repeat_interleave(g, dim=1)
             vv = v.repeat_interleave(g, dim=1)
             sc = torch.einsum("qd,sqd->qs", q[bi].float(), kk) * (self.hd ** -0.5)
@@ -641,21 +667,39 @@ class EagleMistralDrafter:
             outs.append(ao.half())
         return torch.stack(outs, dim=0)
 
+    def _own_kv_fp16(self, l: int, r: int, n: int):
+        """fp16 view of this row's own KV rows [0, n) -- used by the torch-reference
+        attention and the diagnostic fingerprints. Works at any per-side precision:
+        the kernel unpacks q6/int4, dequantizes int8 and copies a fp16 side."""
+        if not self._int8_kv:
+            return self.k_cache[l][r, :n], self.v_cache[l][r, :n]
+        from exllamav2.cache import kvq_dequant
+        tk = torch.empty(n, self.nkv, self.hd, dtype=torch.half, device=self.device)
+        tv = torch.empty(n, self.nkv, self.hd, dtype=torch.half, device=self.device)
+        if n > 0:
+            kvq_dequant(self.k8[l][r], self.v8[l][r],
+                        self.ks[l][r] if self.ks[l] is not None else None,
+                        self.vs[l][r] if self.vs[l] is not None else None,
+                        tk, tv, 0, n, self.nkv, self.hd)
+        return tk, tv
+
     def _i8_attn_decode(self, l: int, q: torch.Tensor, kv_lens: list, row: int = None) -> torch.Tensor:
         B = q.shape[0]
         if os.environ.get("EXL2_EAGLE_TORCH_ATTN", "0") != "0":
             return self._i8_attn_decode_torch(l, q, kv_lens, row)
+        from exllamav2.cache import kvq_decode
         if row is not None:
             k8, v8 = self.k8[l][row:row + 1], self.v8[l][row:row + 1]
-            ks, vs = self.ks[l][row:row + 1], self.vs[l][row:row + 1]
+            ks = self.ks[l][row:row + 1] if self.ks[l] is not None else None
+            vs = self.vs[l][row:row + 1] if self.vs[l] is not None else None
         else:
             k8, v8, ks, vs = self.k8[l], self.v8[l], self.ks[l], self.vs[l]
         self._i8_kvl[:B].copy_(torch.tensor(kv_lens, dtype=torch.int32, device=self.device))
         o = torch.empty(B, self.nq, self.hd, device=self.device, dtype=torch.half)
-        ext_c.int8_decode(q.contiguous(), k8, v8, ks, vs, o,
-                          self._i8_po[:B], self._i8_pl[:B], self._i8_kvl[:B],
-                          B, self.nq, self.nkv, self._i8_splits,
-                          self.hd ** -0.5, self.hd, none_tensor, self._kv_group)
+        kvq_decode(q.contiguous(), k8, v8, ks, vs, o,
+                   self._i8_po[:B], self._i8_pl[:B], self._i8_kvl[:B],
+                   B, self.nq, self.nkv, self._i8_splits,
+                   self.hd ** -0.5, self.hd, none_tensor)
         return o
 
     def _i8_attn_verify(self, l: int, q: torch.Tensor, kv_len: int, row: int) -> torch.Tensor:
@@ -670,10 +714,12 @@ class EagleMistralDrafter:
             self._i8_ver_bufs[(l, T)] = b
         po, pl, o = b
         kvl = torch.tensor([kv_len], dtype=torch.int32, device=self.device)
-        ext_c.int8_attn_fast(q.contiguous(), self.k8[l][row:row + 1], self.v8[l][row:row + 1],
-                             self.ks[l][row:row + 1], self.vs[l][row:row + 1], o, po, pl, kvl,
-                             1, T, self.nq, self.nkv, self._i8_splits,
-                             self.hd ** -0.5, self.hd, none_tensor, self._kv_group)
+        from exllamav2.cache import kvq_attn
+        kvq_attn(q.contiguous(), self.k8[l][row:row + 1], self.v8[l][row:row + 1],
+                 self.ks[l][row:row + 1] if self.ks[l] is not None else None,
+                 self.vs[l][row:row + 1] if self.vs[l] is not None else None,
+                 o, po, pl, kvl, 1, T, self.nq, self.nkv, self._i8_splits,
+                 self.hd ** -0.5, self.hd, none_tensor)
         return o
 
     def _pf_begin(self, needed: int):
@@ -692,9 +738,12 @@ class EagleMistralDrafter:
                     r = self._row
                     n = min(self.kv_lens[r] - 1, depth)   # pair slots committed
                     if n > 0:
-                        ext_c.kv_dequant(self.k8[l][r], self.v8[l][r], self.ks[l][r], self.vs[l][r],
-                                         self._pf_k[l][r, :n], self._pf_v[l][r, :n],
-                                         0, n, self.nkv, self.hd, self._kv_group)
+                        from exllamav2.cache import kvq_dequant
+                        kvq_dequant(self.k8[l][r], self.v8[l][r],
+                                    self.ks[l][r] if self.ks[l] is not None else None,
+                                    self.vs[l][r] if self.vs[l] is not None else None,
+                                    self._pf_k[l][r, :n], self._pf_v[l][r, :n],
+                                    0, n, self.nkv, self.hd)
         torch.cuda.synchronize(self.device)
 
     def _pf_end(self):
@@ -832,9 +881,11 @@ class EagleMistralDrafter:
         ext_c.rope_(k, self.sin, self.cos, slot, self.nkv, self.hd, none_tensor, True)
         r = self._row
         if self._int8_kv:
-            ext_c.kv_quant_chunk(k[0], v[0], self.k8[l][r:r + 1], self.v8[l][r:r + 1],
-                                 self.ks[l][r:r + 1], self.vs[l][r:r + 1],
-                                 slot, T, self.nkv, self.hd, self._kv_group)
+            from exllamav2.cache import kvq_quant_chunk
+            kvq_quant_chunk(k[0], v[0], self.k8[l][r:r + 1], self.v8[l][r:r + 1],
+                            self.ks[l][r:r + 1] if self.ks[l] is not None else None,
+                            self.vs[l][r:r + 1] if self.vs[l] is not None else None,
+                            slot, T, self.nkv, self.hd)
             if self._pf_k[l] is not None:
                 self._pf_k[l][r, slot:slot + T] = k[0]
                 self._pf_v[l][r, slot:slot + T] = v[0]
@@ -878,8 +929,9 @@ class EagleMistralDrafter:
                 self.v_cache[l][bi, s] = v[bi, 0]
             kv_lens.append(s + 1)
         if self._int8_kv:
-            ext_c.kv_quant_new(k, v, self.k8[l], self.v8[l], self.ks[l], self.vs[l],
-                               pos_t, B, 1, self.nkv, self.hd, none_tensor, self._kv_group)
+            from exllamav2.cache import kvq_quant_new
+            kvq_quant_new(k, v, self.k8[l], self.v8[l], self.ks[l], self.vs[l],
+                          pos_t, B, 1, self.nkv, self.hd, none_tensor)
             ao = self._i8_attn_decode(l, q.view(B, self.nq, self.hd), kv_lens)
         else:
             ao = self._attn_own_kv_batch_decode(l, q.view(B, self.nq, self.hd), kv_lens)
@@ -992,13 +1044,7 @@ class EagleMistralDrafter:
             _n = min(self.kv_len, self.max_seq_len)
             _kvr = []
             for _l in range(self.num_layers):
-                if self._int8_kv:
-                    _ks = self.ks[_l][r, :_n].float()
-                    if self._kv_group:
-                        _ks = _ks.repeat_interleave(self._kv_group, dim=-1)
-                    _kk = self.k8[_l][r, :_n].float() * _ks
-                else:
-                    _kk = self.k_cache[_l][r, :_n].float()
+                _kk = self._own_kv_fp16(_l, r, _n)[0].float()
                 _kvr.append(round(_kk.pow(2).mean().sqrt().item(), 4))
             print(f"[eagle-prefill-dbg] row={r} own-KV rms per layer={_kvr} kv_len={self.kv_len}",
                   flush=True)
@@ -1205,10 +1251,7 @@ class EagleMistralDrafter:
                 kvr = "na"
                 if self._int8_kv:
                     _kn = min(self.kv_lens[0], self.max_seq_len)
-                    _ksl = self.ks[0][0, :_kn].float()
-                    if self._kv_group:
-                        _ksl = _ksl.repeat_interleave(self._kv_group, dim=-1)
-                    _kk = self.k8[0][0, :_kn].float() * _ksl
+                    _kk = self._own_kv_fp16(0, 0, _kn)[0].float()
                     kvr = f"{_kk.pow(2).mean().sqrt().item():.4f}"
                 print(f"[draft-dump] n={_n} drafts={d0} top5={tk} kv0_rms={kvr}",
                       flush=True)

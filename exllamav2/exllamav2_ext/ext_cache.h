@@ -252,5 +252,74 @@ void int8_decode
     int group_size
 );
 
+// Generic quantized KV, independent per-side precision (fp16/int8/q6/int4).
+// Bits + scale granularity are derived from the tensors (dtype / last dim /
+// scale rank), so no mode flag is plumbed alongside the data.
+void kvq_quant_new
+(
+    torch::Tensor src_k,
+    torch::Tensor src_v,
+    torch::Tensor kq,
+    torch::Tensor vq,
+    torch::Tensor k_scale,
+    torch::Tensor v_scale,
+    torch::Tensor pos,
+    int batch_size,
+    int q_len,
+    int kv_heads,
+    int head_dim,
+    torch::Tensor row_map
+);
+
+void kvq_quant_chunk
+(
+    torch::Tensor src_k,
+    torch::Tensor src_v,
+    torch::Tensor kq,
+    torch::Tensor vq,
+    torch::Tensor k_scale,
+    torch::Tensor v_scale,
+    int dst_row,
+    int n,
+    int kv_heads,
+    int head_dim
+);
+
+void kvq_dequant
+(
+    torch::Tensor kq,
+    torch::Tensor vq,
+    torch::Tensor k_scale,
+    torch::Tensor v_scale,
+    torch::Tensor dst_k,
+    torch::Tensor dst_v,
+    int start,
+    int n,
+    int kv_heads,
+    int head_dim
+);
+
+void kvq_attn
+(
+    torch::Tensor q,
+    torch::Tensor kq,
+    torch::Tensor vq,
+    torch::Tensor k_scale,
+    torch::Tensor v_scale,
+    torch::Tensor o,
+    torch::Tensor po,
+    torch::Tensor pl,
+    torch::Tensor kv_len_dev,
+    int batch_size,
+    int q_len,
+    int num_qo_heads,
+    int num_kv_heads,
+    int num_splits,
+    double sm_scale,
+    int head_dim,
+    torch::Tensor row_map,
+    int window
+);
+
 //void array_fp16_to_fp8_ref(torch::Tensor in_tensor, torch::Tensor out_tensor, int size);
 //void array_fp8_to_fp16_ref(torch::Tensor in_tensor, torch::Tensor out_tensor, int size);

@@ -8,7 +8,8 @@ from exllamav2.rmsnorm import ExLlamaV2RMSNorm
 from exllamav2.layernorm import ExLlamaV2LayerNorm
 from exllamav2.headnorm import ExLlamaV2HeadNorm
 from exllamav2.linear import ExLlamaV2Linear
-from exllamav2.cache import ExLlamaV2CacheBase, ExLlamaV2Cache_SWA, kv_i8_group
+from exllamav2.cache import ExLlamaV2CacheBase, ExLlamaV2Cache_SWA, kv_i8_group, \
+    kvq_quant_new, kvq_dequant, kvq_attn, kv_pair_bits
 from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
 from exllamav2.lora import ExLlamaV2Lora
 from exllamav2.architecture import RopeStyle
@@ -2239,7 +2240,7 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                 if has_flash_attn_with_paged and not cfg.no_flash_attn and self.head_dim <= 256 \
                         and not self.model.tp_context.graph_mode \
                         and getattr(attn_params, "batch_seq_lens", None) is None \
-                        and not (getattr(cache, "int8_primary", False)
+                        and not (hasattr(cache, "get_kv_i8")
                                  and cache.get_kv_i8(self.layer_idx)[idx] is not None):
                     # (Multi-batch capture warmup bypasses FA2: its cache_seqlens KV write
                     # addresses batch rows 0..B-1 at one scalar position, which is wrong
@@ -2330,20 +2331,20 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                             )
                         )
                         _i8pair = cache.get_kv_i8(self.layer_idx)[idx] \
-                            if getattr(cache, "int8_primary", False) else None
+                            if hasattr(cache, "get_kv_i8") else None
                         if _i8pair is not None:
-                            # INT8 PRIMARY: quantize the new projection rows straight
-                            # into the INT8 cache -- no full-depth fp16 copy exists.
-                            # Same device-side position/row_map -> graph-safe.
+                            # QUANTIZED PRIMARY: quantize the new projection rows
+                            # straight into the primary cache -- no full-depth fp16
+                            # copy exists for a quantized side. K and V carry their
+                            # own precision. Device-side position/row_map -> graph-safe.
                             _ki, _vi, _ks, _vs = _i8pair
-                            ext_c.kv_quant_new(
+                            kvq_quant_new(
                                 k[idx], v[idx], _ki, _vi, _ks, _vs,
                                 _write_pos, batch_size, q_len,
                                 k[idx].shape[2], self.head_dim,
                                 self.model.tp_context.row_map_tp.get(
                                     dev, self.model.tp_context.row_map
-                                ),
-                                kv_i8_group(_ks, self.head_dim)
+                                )
                             )
                         else:
                             ext_c.kv_write(
@@ -2367,60 +2368,50 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                             (self.sliding_window - 1) if self.sliding_window else -1
                         )
                         _ctx = self.model.tp_context
-                        if (_i8pair is not None and q_len == 1
-                                and not self.sliding_window):
-                            # INT8 PRIMARY decode: half the KV bytes of the fp16 FI path.
+                        if _i8pair is not None:
+                            # QUANTIZED PRIMARY decode (q_len=1) / verify (q_len>1):
+                            # reads the packed KV directly, no full-depth fp16 copy.
                             # Batch-safe: per-row kv_lens (kernel reads kv_len_dev[row]).
+                            # Sliding-window rings use the RING-RELATIVE write position
+                            # and clamp each row to its last `sliding_window` keys.
                             # The add MUST write a PERSISTENT buffer: a temporary result is
                             # freed after the call and the graph-private allocator reuses its
                             # address during capture, so the baked kernel pointer would alias
                             # another buffer on replay (frozen kv_len -> degenerate output).
-                            _pl = _ctx.get_past_len_tp(_ctx.geometry_key_active)
-                            if _pl is not None and _pl[idx].numel() >= batch_size:
-                                _src = _pl[idx][:batch_size]
-                            elif torch.is_tensor(_write_pos):
-                                _src = _write_pos.expand(batch_size)
+                            if self.sliding_window:
+                                _src = None
                             else:
-                                _src = torch.full((batch_size,), int(_write_pos),
-                                                  dtype = torch.int32, device = dev)
-                            _kvl_bufs = _ctx.__dict__.setdefault("_int8_kvl", {})
-                            _kvl = _kvl_bufs.get((dev, idx, batch_size, 1))
-                            if _kvl is None:
-                                _kvl = torch.zeros(batch_size, dtype = torch.int32, device = dev)
-                                _kvl_bufs[(dev, idx, batch_size, 1)] = _kvl
-                            torch.add(_src, 1, out = _kvl)
-                            attn_output = self._attn_int8_decode(
-                                q[idx], dev, batch_size, _kvl, _i8pair,
-                                self.model.tp_context.row_map_tp.get(
-                                    dev, self.model.tp_context.row_map
-                                )
-                            )
-                        elif (_i8pair is not None and q_len > 1
-                                and not self.sliding_window):
-                            # INT8 PRIMARY verify (MTP window, q_len rows): the fast
-                            # multi-warp kernel reads the INT8 prefix once per kv-head
-                            # with per-row causal frontiers. Same persistent-kv_len
-                            # contract as decode (frontier = past + q_len here).
-                            _pl = _ctx.get_past_len_tp(_ctx.geometry_key_active)
-                            if _pl is not None and _pl[idx].numel() >= batch_size:
-                                _src = _pl[idx][:batch_size]
-                            elif torch.is_tensor(_write_pos):
-                                _src = _write_pos.expand(batch_size)
-                            else:
-                                _src = torch.full((batch_size,), int(_write_pos),
-                                                  dtype = torch.int32, device = dev)
+                                _pl = _ctx.get_past_len_tp(_ctx.geometry_key_active)
+                                if _pl is not None and _pl[idx].numel() >= batch_size:
+                                    _src = _pl[idx][:batch_size]
+                            if _src is None:
+                                if torch.is_tensor(_write_pos):
+                                    _src = (_write_pos[:batch_size]
+                                            if _write_pos.numel() >= batch_size
+                                            else _write_pos.expand(batch_size))
+                                else:
+                                    _src = torch.full((batch_size,), int(_write_pos),
+                                                      dtype = torch.int32, device = dev)
                             _kvl_bufs = _ctx.__dict__.setdefault("_int8_kvl", {})
                             _kvl = _kvl_bufs.get((dev, idx, batch_size, q_len))
                             if _kvl is None:
                                 _kvl = torch.zeros(batch_size, dtype = torch.int32, device = dev)
                                 _kvl_bufs[(dev, idx, batch_size, q_len)] = _kvl
                             torch.add(_src, q_len, out = _kvl)
-                            attn_output = self._attn_int8_verify(
-                                q[idx], dev, batch_size, q_len, _kvl, _i8pair,
-                                self.model.tp_context.row_map_tp.get(
-                                    dev, self.model.tp_context.row_map
-                                )
+                            _rm = self.model.tp_context.row_map_tp.get(
+                                dev, self.model.tp_context.row_map
                             )
+                            _win = self.sliding_window or 0
+                            if q_len == 1:
+                                attn_output = self._attn_int8_decode(
+                                    q[idx], dev, batch_size, _kvl, _i8pair, _rm,
+                                    window = _win
+                                )
+                            else:
+                                attn_output = self._attn_int8_verify(
+                                    q[idx], dev, batch_size, q_len, _kvl, _i8pair, _rm,
+                                    window = _win
+                                )
                         elif (_fi_hd and q_len == 1
                                 and (_fi_key + (batch_size,)) in _ctx.fi_decode):
                             # Graph-safe hd512 decode: the paged wrapper was planned for
@@ -2558,7 +2549,7 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                         _swa_win = self.sliding_window if self.sliding_window else 0
                         _bsl = getattr(attn_params, "batch_seq_lens", None)
                         _i8pair_e = cache.get_kv_i8(self.layer_idx)[idx] \
-                            if getattr(cache, "int8_primary", False) else None
+                            if hasattr(cache, "get_kv_i8") else None
                         if _bsl is not None:
                             # Multi-batch capture WARMUP (eager): write each batch row's
                             # K/V to its OWN cache row at its OWN position (ring-relative
@@ -2591,12 +2582,11 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                                 _max_end = max(_max_end, _cb_b)
                             if _i8pair_e is not None:
                                 _ki, _vi, _ks, _vs = _i8pair_e
-                                ext_c.kv_quant_new(
+                                kvq_quant_new(
                                     k[idx], v[idx], _ki, _vi, _ks, _vs,
                                     torch.tensor(_pos_list, dtype = torch.int32, device = dev),
                                     batch_size, q_len, k[idx].shape[2], self.head_dim,
-                                    torch.tensor(_r_list, dtype = torch.int32, device = dev),
-                                    kv_i8_group(_ks, self.head_dim)
+                                    torch.tensor(_r_list, dtype = torch.int32, device = dev)
                                 )
                             _drop = 0
                             cache_a = max(0, _max_end - q_len)
@@ -2611,20 +2601,19 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                                 cache_a = attn_params.past_len
                             cache_b = cache_a + q_len - _drop
                             if _i8pair_e is not None:
-                                # INT8 PRIMARY: quantize the new rows straight into the
-                                # INT8 cache. During prefill the fp16 staging ALSO gets
-                                # the rows (the fp16 prefill attention reads it); the
-                                # per-chunk quantize keeps INT8 consistent at every chunk
-                                # boundary, so end_prefill_staging is a pure free.
+                                # QUANTIZED PRIMARY: quantize the new rows straight into
+                                # the primary cache. During prefill the fp16 staging ALSO
+                                # gets the rows (the fp16 prefill attention reads it); the
+                                # per-chunk quantize keeps the primary consistent at every
+                                # chunk boundary, so end_prefill_staging is a pure free.
                                 _ki, _vi, _ks, _vs = _i8pair_e
-                                ext_c.kv_quant_new(
+                                kvq_quant_new(
                                     k[idx][:, _drop:, :, :].contiguous(),
                                     v[idx][:, _drop:, :, :].contiguous(),
                                     _ki, _vi, _ks, _vs,
                                     torch.tensor([cache_a], dtype = torch.int32, device = dev),
                                     batch_size, q_len - _drop, k[idx].shape[2], self.head_dim,
-                                    none_tensor,
-                                    kv_i8_group(_ks, self.head_dim)
+                                    none_tensor
                                 )
                                 if cache.i8_staging_active():
                                     k_cache[idx][:batch_size, cache_a:cache_b, :, :].copy_(
@@ -2648,12 +2637,13 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                                                 for _r in attn_params.batch_row_map[:batch_size])
                         else:
                             _stage_active = cache.i8_staging_active()
-                        if (_i8pair_e is not None and not _swa_win
+                        if (_i8pair_e is not None
                                 and (q_len == 1 or not _stage_active)):
-                            # INT8 PRIMARY eager attention: decode (q_len=1) and
+                            # QUANTIZED PRIMARY eager attention: decode (q_len=1) and
                             # verify (q_len>1, no fp16 staging for THESE rows) read the
-                            # INT8 cache directly. Prefill chunks (staging active for
-                            # their rows) fall through to the fp16 paths below.
+                            # packed cache directly. Prefill chunks (staging active for
+                            # their rows) fall through to the fp16 paths below. SWA rings
+                            # pass the ring-relative frontier (cache_b) + window clamp.
                             _rmap_e = torch.tensor(attn_params.batch_row_map,
                                                    dtype = torch.int32, device = dev) \
                                 if _bsl is not None else None
@@ -2661,17 +2651,21 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                                 _kvl = torch.full((batch_size,), cache_b,
                                                   dtype = torch.int32, device = dev)
                                 attn_output = self._attn_int8_decode(
-                                    q[idx], dev, batch_size, _kvl, _i8pair_e, _rmap_e)
+                                    q[idx], dev, batch_size, _kvl, _i8pair_e, _rmap_e,
+                                    window = _swa_win)
                             else:
                                 if _bsl is not None:
+                                    _wbs_e = attn_params.batch_window_begs
                                     _kvl = torch.tensor(
-                                        [_bsl[_bi] + q_len for _bi in range(batch_size)],
+                                        [(_bsl[_bi] - _wbs_e[_bi] if _swa_win else _bsl[_bi])
+                                         + q_len for _bi in range(batch_size)],
                                         dtype = torch.int32, device = dev)
                                 else:
                                     _kvl = torch.full((batch_size,), cache_b,
                                                       dtype = torch.int32, device = dev)
                                 attn_output = self._attn_int8_verify(
-                                    q[idx], dev, batch_size, q_len, _kvl, _i8pair_e, _rmap_e)
+                                    q[idx], dev, batch_size, q_len, _kvl, _i8pair_e, _rmap_e,
+                                    window = _swa_win)
                         elif _swa_win:
                             _ql = q_len - _drop
                             _fi_swa = (
@@ -3193,14 +3187,16 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             return hidden_states
 
 
-    def _attn_int8_decode(self, q, dev, batch_size, kv_len_dev, i8pair, row_map = None):
+    def _attn_int8_decode(self, q, dev, batch_size, kv_len_dev, i8pair, row_map = None,
+                          window = 0):
         """
-        INT8 PRIMARY flash-decode (q_len=1, full layers, EXL2_KV_INT8=1). Reads the
-        INT8 primary cache (half the KV bytes of fp16) with per-(token,head) fp16
-        scales via the fast multi-warp kernel. Graph-safe: device-side kv_len,
-        persistent per-device partial buffers. row_map: logical batch row ->
-        physical cache row (batched graphs over an active slot subset); None =
-        identity (scalar / row-narrowed eager paths).
+        QUANTIZED PRIMARY flash-decode (q_len=1). Reads the packed primary cache
+        (fewer KV bytes than fp16) with per-group fp16 scales via the fast
+        multi-warp kernel. K and V may carry different precisions; `window` > 0
+        serves a sliding-window ring. Graph-safe: device-side kv_len, persistent
+        per-device partial buffers. row_map: logical batch row -> physical cache
+        row (batched graphs over an active slot subset); None = identity (scalar /
+        row-narrowed eager paths).
         """
         ctx = self.model.tp_context
         ki, vi, ks, vs = i8pair
@@ -3224,20 +3220,22 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                  torch.empty(batch_size, nq, hd, device = dev, dtype = torch.half))
             bufs[(dev, batch_size, nq, splits)] = b
         po, pl, o = b
-        ext_c.int8_attn_fast(q.view(batch_size, nq, hd).contiguous(), ki, vi, ks, vs,
-                             o, po, pl, kv_len_dev, batch_size, 1, nq, nkv, splits,
-                             self.scaling, hd,
-                             row_map if row_map is not None else none_tensor,
-                             kv_i8_group(ks, hd))
+        kvq_attn(q.view(batch_size, nq, hd).contiguous(), ki, vi, ks, vs,
+                 o, po, pl, kv_len_dev, batch_size, 1, nq, nkv, splits,
+                 self.scaling, hd,
+                 row_map if row_map is not None else none_tensor,
+                 window = window)
         return o.view(batch_size, 1, nq * hd)
 
-    def _attn_int8_verify(self, q, dev, batch_size, q_len, kv_len_dev, i8pair, row_map = None):
+    def _attn_int8_verify(self, q, dev, batch_size, q_len, kv_len_dev, i8pair, row_map = None,
+                          window = 0):
         """
-        INT8 PRIMARY verify attention (q_len MTP window rows, full layers). Row r's
-        causal frontier is kv_len_dev[b] - q_len + r + 1 (kv_len_dev = past + q_len,
-        the frontier AFTER the window's K/V was quantized into the primary cache).
+        QUANTIZED PRIMARY verify attention (q_len MTP window rows). Row r's causal
+        frontier is kv_len_dev[b] - q_len + r + 1 (kv_len_dev = past + q_len, the
+        frontier AFTER the window's K/V was quantized into the primary cache).
         Fast multi-warp kernel; graph-safe persistent partials, same contract as
-        _attn_int8_decode. q: (B, q_len, nq, hd).
+        _attn_int8_decode. `window` > 0 serves a sliding-window ring.
+        q: (B, q_len, nq, hd).
         """
         ctx = self.model.tp_context
         ki, vi, ks, vs = i8pair
@@ -3280,17 +3278,22 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         # Per-group KV scales: FA2 dequantizes whole 16-dim k-steps with one scale,
         # so it serves group_size 0 or a multiple of 16; the HMMA kernel is per-head
         # only. Any other granularity falls to the warp kernel (per-lane group index).
-        _g = kv_i8_group(ks, hd)
+        _g = kv_i8_group(ks, hd) if ks is not None else 0
         _fa2_ok = (_g == 0 or _g % 16 == 0)
-        if _tc and _fa2_ok and os.environ.get("EXL2_INT8_FA2", "1") != "0":
+        # The tensor-core verify kernels are symmetric-INT8 only. Any other
+        # precision combination (q6, int4, mixed K/V) or a sliding-window ring
+        # takes the generic quantized warp kernel.
+        _legacy_i8 = (not window) and kv_pair_bits(i8pair, hd) == (8, 8)
+        if _legacy_i8 and _tc and _fa2_ok and os.environ.get("EXL2_INT8_FA2", "1") != "0":
             ext_c.int8_attn_fa2(_qc, ki, vi, ks, vs, o, po, pl, kv_len_dev,
                                 batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm, _g)
-        elif _tc512 and _g == 0 and os.environ.get("EXL2_INT8_HMMA", "1") != "0":
+        elif _legacy_i8 and _tc512 and _g == 0 and os.environ.get("EXL2_INT8_HMMA", "1") != "0":
             ext_c.int8_attn_hmma(_qc, ki, vi, ks, vs, o, po, pl, kv_len_dev,
                                  batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm)
         else:
-            ext_c.int8_attn_fast(_qc, ki, vi, ks, vs, o, po, pl, kv_len_dev,
-                                 batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm, _g)
+            kvq_attn(_qc, ki, vi, ks, vs, o, po, pl, kv_len_dev,
+                     batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm,
+                     window = window)
         return o.view(batch_size, q_len, nq * hd)
 
     def _attn_verify_split(self, q, k_cache, v_cache, q_len, dev):

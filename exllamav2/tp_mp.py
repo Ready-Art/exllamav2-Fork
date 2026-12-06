@@ -269,7 +269,7 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 for li in args[0]:
                     ks = cache.key_states[li] if cache.key_states[li] is not None else None
                     vs = cache.value_states[li] if cache.value_states[li] is not None else None
-                    i8 = cache.kv_i8.get(li) if getattr(cache, "int8_primary", False) else None
+                    i8 = cache.kv_i8.get(li)
                     ent = {"shape": tuple(ks.shape) if ks is not None else (tuple(i8[0].shape) if i8 else None)}
                     if ks is not None:
                         ent["k"] = ext_c.p2p_ipc_handle(ks).hex()
@@ -277,12 +277,18 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                     if i8 is not None:
                         ent["k8"] = ext_c.p2p_ipc_handle(i8[0]).hex()
                         ent["v8"] = ext_c.p2p_ipc_handle(i8[1]).hex()
-                        ent["ks"] = ext_c.p2p_ipc_handle(i8[2]).hex()
-                        ent["vs"] = ext_c.p2p_ipc_handle(i8[3]).hex()
-                        # Scale layout travels with the handles: per-group scales are
-                        # 4-D (B, depth, kvh, ng), per-head 3-D. The master wraps the
-                        # peer scale pointers with THIS shape, not the K/V shape.
-                        ent["sshape"] = tuple(i8[2].shape)
+                        ent["ks"] = ext_c.p2p_ipc_handle(i8[2]).hex() if i8[2] is not None else None
+                        ent["vs"] = ext_c.p2p_ipc_handle(i8[3]).hex() if i8[3] is not None else None
+                        # Layout travels with the handles: each side carries its own
+                        # precision (packed width + dtype) and scale granularity
+                        # (per-group 4-D vs per-head 3-D). The master wraps the peer
+                        # pointers with THESE shapes, not the fp16 K/V shape.
+                        ent["kshape"] = tuple(i8[0].shape)
+                        ent["vshape"] = tuple(i8[1].shape)
+                        ent["kdtype"] = str(i8[0].dtype)
+                        ent["vdtype"] = str(i8[1].dtype)
+                        ent["sshape"] = tuple(i8[2].shape) if i8[2] is not None else None
+                        ent["vsshape"] = tuple(i8[3].shape) if i8[3] is not None else None
                     out[li] = ent
                 conn.send(("ok", out))
             elif cmd == "rope-tables":
@@ -441,8 +447,12 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 cache = ctx["cache"]
                 wb = cache.window_begs[src]
                 n = p - wb
+                _i8c = getattr(cache, "kv_i8", {})
+                _is_swa_c = getattr(cache, "is_swa_layer", None)
                 with torch.inference_mode():
                     for l in range(len(cache.key_states)):
+                        if l in _i8c:
+                            continue
                         kc, vc = cache.key_states[l], cache.value_states[l]
                         if kc is None:
                             continue
@@ -452,13 +462,14 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                         else:
                             kc[dst, :p].copy_(kc[src, :p])
                             vc[dst, :p].copy_(vc[src, :p])
-                    # INT8 primary full layers: the INT8 tensors ARE the KV --
-                    # copy them (and their scales) directly; no fp16 exists.
-                    for l, (ki, vi, ks, vs) in getattr(cache, "kv_i8", {}).items():
-                        ki[dst, :p].copy_(ki[src, :p])
-                        vi[dst, :p].copy_(vi[src, :p])
-                        ks[dst, :p].copy_(ks[src, :p])
-                        vs[dst, :p].copy_(vs[src, :p])
+                    # Quantized primary: the packed tensors ARE the KV -- copy them
+                    # (and their scales) directly at each side's own precision. SWA
+                    # rings copy their valid ring prefix, full layers [0, p).
+                    for l, pair in _i8c.items():
+                        rows = n if (_is_swa_c is not None and _is_swa_c[l]) else p
+                        for t in pair:
+                            if t is not None:
+                                t[dst, :rows].copy_(t[src, :rows])
                 cache.seq_lens[dst] = p
                 cache.window_begs[dst] = wb
                 if getattr(cache, "gdn_conv_states", None):
@@ -868,7 +879,7 @@ def _worker_draft_xattn(ctx, q, layer_idx, kv_lens, window_left, nq_global, tota
     cache = ctx["cache"]; rank = ctx["rank"]; dev = ctx["device"]
     q = q.to(dev)
     B, _, hd = q.shape
-    i8 = getattr(cache, "int8_primary", False) and layer_idx in getattr(cache, "kv_i8", {})
+    i8 = layer_idx in getattr(cache, "kv_i8", {})
     if i8:
         ki, vi, ks, vs = cache.kv_i8[layer_idx]
         kvh_local = ki.shape[2]; depth = ki.shape[1]
@@ -889,9 +900,11 @@ def _worker_draft_xattn(ctx, q, layer_idx, kv_lens, window_left, nq_global, tota
                 kvl = torch.tensor([kl], dtype=torch.int32, device=dev)
                 po = torch.empty(1, splits, nq_loc, hd, device=dev, dtype=torch.float32)
                 pl = torch.empty(1, splits, nq_loc, 2, device=dev, dtype=torch.float32)
-                ext_c.int8_decode(q_loc[b:b + 1], ki[r:r + 1], vi[r:r + 1], ks[r:r + 1], vs[r:r + 1],
-                                  o, po, pl, kvl, 1, nq_loc, kvh_local, splits, 1.0, hd, none_tensor,
-                                  kv_i8_group(ks, hd))
+                _kv_attn_slice(q_loc[b:b + 1], ki[r:r + 1], vi[r:r + 1],
+                               ks[r:r + 1] if ks is not None else None,
+                               vs[r:r + 1] if vs is not None else None,
+                               o, po, pl, kvl, 1, nq_loc, kvh_local, splits, hd,
+                               window=max(0, window_left))
                 outs.append(o[0])
             else:
                 k = cache.key_states[layer_idx][r, :kl]
@@ -947,7 +960,7 @@ def _worker_draft_xattn_dist(ctx, q, layer_idx, kv_lens, window_left, row_map,
     g = nq_global // total_kvh
     out = torch.zeros(Bq, nq_global, hd, device=dev, dtype=torch.half)
     if kvh_local > 0:
-        i8 = getattr(cache, "int8_primary", False) and layer_idx in getattr(cache, "kv_i8", {})
+        i8 = layer_idx in getattr(cache, "kv_i8", {})
         if i8:
             ki, vi, ks, vs = cache.kv_i8[layer_idx]
             depth = ki.shape[1]
@@ -965,10 +978,11 @@ def _worker_draft_xattn_dist(ctx, q, layer_idx, kv_lens, window_left, row_map,
                     kvl = torch.tensor([kl], dtype=torch.int32, device=dev)
                     po = torch.empty(1, splits, nq_loc, hd, device=dev, dtype=torch.float32)
                     pl = torch.empty(1, splits, nq_loc, 2, device=dev, dtype=torch.float32)
-                    ext_c.int8_decode(q_loc[bb2:bb2 + 1], ki[r:r + 1], vi[r:r + 1],
-                                      ks[r:r + 1], vs[r:r + 1], o, po, pl, kvl,
-                                      1, nq_loc, kvh_local, splits, 1.0, hd, none_tensor,
-                                      kv_i8_group(ks, hd))
+                    _kv_attn_slice(q_loc[bb2:bb2 + 1], ki[r:r + 1], vi[r:r + 1],
+                                   ks[r:r + 1] if ks is not None else None,
+                                   vs[r:r + 1] if vs is not None else None,
+                                   o, po, pl, kvl, 1, nq_loc, kvh_local, splits, hd,
+                                   window=max(0, window_left))
                     out[bb2, a * g:b * g] = o[0]
                 else:
                     k = cache.key_states[layer_idx][r, :kl]
@@ -1047,9 +1061,9 @@ def _worker_draft_xattn_graph(ctx, mode, specs, full_lens, swa_lens, row_map, W,
             kvh_local = b - a
             g = nq // tk if tk else 1
             nq_loc = (b - a) * g
-            i8 = getattr(cache, "int8_primary", False) and source_li in getattr(cache, "kv_i8", {})
+            i8 = source_li in getattr(cache, "kv_i8", {})
             ent = {"a": a, "b": b, "g": g, "nq_loc": nq_loc, "i8": i8, "hd": hd,
-                   "kvh_local": kvh_local, "window": window}
+                   "kvh_local": kvh_local, "window": window, "is_full": is_full}
             if kvh_local > 0 and i8:
                 ki, vi, ks, vs = cache.kv_i8[source_li]
                 ent["depth"] = ki.shape[1]
@@ -1089,9 +1103,13 @@ def _worker_draft_xattn_graph(ctx, mode, specs, full_lens, swa_lens, row_map, W,
                             o = torch.empty(B, nq_loc, hd, device=dev, dtype=torch.half)
                             po = torch.empty(B, splits, nq_loc, hd, device=dev, dtype=torch.float32)
                             pl = torch.empty(B, splits, nq_loc, 2, device=dev, dtype=torch.float32)
-                            ext_c.int8_decode(q_loc, ki, vi, ks, vs, o, po, pl, kvl_full,
-                                              B, nq_loc, e["kvh_local"], splits, 1.0, hd, rmap,
-                                              kv_i8_group(ks, hd))
+                            # A quantized SWA ring reads the RING-RELATIVE length
+                            # buffer and clamps to the sliding window; a full layer
+                            # reads the absolute frontier.
+                            _kvl = kvl_full if e["is_full"] else kvl_swa
+                            _kv_attn_slice(q_loc, ki, vi, ks, vs, o, po, pl, _kvl,
+                                           B, nq_loc, e["kvh_local"], splits, hd, rmap,
+                                           window=0 if e["is_full"] else max(0, e["window"]))
                             pb[:, a * g:b * g] = o
                         else:
                             out = e["wrap"].run(q_loc.view(B, nq_loc, hd), (e["kpages"], e["vpages"]))
@@ -1142,10 +1160,11 @@ def _worker_kv_slice(ctx, layer_idx, start, end):
     Returns 3-D ``(S, kvh, hd)`` tensors -- the same layout the single-process
     drafter path builds (``key_states[layer][0, :len]``) -- so the parent can join
     the four ranks along the kv-head axis (dim 1) and feed FlashInfer directly.
-    INT8-primary full layers have no fp16 buffer: dequantize the requested slice.
+    Quantized-primary layers have no (complete) fp16 buffer: dequantize the
+    requested slice at whatever precision each side carries.
     """
     cache = ctx["cache"]
-    if cache.key_states[layer_idx] is None and layer_idx in getattr(cache, "kv_i8", {}):
+    if layer_idx in getattr(cache, "kv_i8", {}):
         width = cache.kv_i8[layer_idx][0].shape[1]
         start = max(0, min(start, width))
         end = max(start, min(end, width))
@@ -1167,7 +1186,7 @@ def _requant_shadow_row(cache, row, n):
     INT8-PRIMARY mode: clone/restore copy the INT8 tensors themselves -- nothing
     to re-quantize (and no fp16 source exists).
     """
-    if getattr(cache, "int8_primary", False):
+    if getattr(cache, "kv_i8", None):
         return
     sh = getattr(cache, "kv_i8", None)
     if not sh or n <= 0:
@@ -1204,15 +1223,28 @@ def _clone_swa_ring(cache):
         return {}
     with torch.inference_mode():
         out = {}
+        _is_swa = getattr(cache, "is_swa_layer", None)
+        _i8 = getattr(cache, "kv_i8", {})
         for l in range(len(cache.key_states)):
-            if cache.key_states[l] is None or cache.key_states[l].shape[1] != ring:
+            if _is_swa is not None:
+                if not _is_swa[l]:
+                    continue
+            elif cache.key_states[l] is None or cache.key_states[l].shape[1] != ring:
                 continue
-            kc, vc = cache.key_states[l], cache.value_states[l]
-            k = torch.empty(kc.shape, dtype = kc.dtype, pin_memory = True)
-            v = torch.empty(vc.shape, dtype = vc.dtype, pin_memory = True)
-            k.copy_(kc, non_blocking = True)
-            v.copy_(vc, non_blocking = True)
-            out[l] = (k, v)
+            # Snapshot the PRIMARY storage only (packed stripes + scales, or the
+            # fp16 ring). Transient prefill staging is derived state -- it is
+            # re-dequantized from the primary on the next begin_prefill_staging,
+            # so it must not be part of the snapshot (its presence varies).
+            if l in _i8:
+                ts = [t for t in _i8[l] if t is not None]
+            else:
+                ts = [cache.key_states[l], cache.value_states[l]]
+            snaps = []
+            for t in ts:
+                s = torch.empty(t.shape, dtype = t.dtype, pin_memory = True)
+                s.copy_(t, non_blocking = True)
+                snaps.append(s)
+            out[l] = tuple(snaps)
         # The caller may overwrite the rings (next prefill) as soon as this returns;
         # every async D2H above must have landed first. One sync for the whole batch.
         torch.cuda.synchronize()
@@ -1220,10 +1252,15 @@ def _clone_swa_ring(cache):
 
 
 def _restore_swa_ring(cache, backup, seq, wb):
+    _i8 = getattr(cache, "kv_i8", {})
     with torch.inference_mode():
-        for l, (k, v) in backup.items():
-            cache.key_states[l].copy_(k, non_blocking = True)
-            cache.value_states[l].copy_(v, non_blocking = True)
+        for l, snaps in backup.items():
+            if l in _i8:
+                ts = [t for t in _i8[l] if t is not None]
+            else:
+                ts = [cache.key_states[l], cache.value_states[l]]
+            for t, s in zip(ts, snaps):
+                t.copy_(s, non_blocking = True)
         torch.cuda.synchronize()
     cache.current_seq_len = seq
     cache.window_beg = wb
@@ -1305,18 +1342,23 @@ def _pack_row_offload(ctx, row, pos, wb):
     blocks = []
     total = 0
     i8 = getattr(cache, "kv_i8", {})
+    _is_swa = getattr(cache, "is_swa_layer", None)
     for l in range(len(cache.key_states)):
         if l in i8:
-            # INT8 primary: pack the INT8 K/V + fp16 scales (half the bytes of
-            # fp16 -- the offload tier shrinks with the cache).
-            ki = i8[l][0]
-            rows = pos
+            # Quantized primary: pack each side's packed stripes + fp16 scales at
+            # its OWN precision (the offload tier shrinks with the cache). A fp16
+            # side of a mixed-precision layer is packed as fp16. SWA rings pack
+            # their valid ring prefix, full layers [0, pos).
+            _swa_l = bool(_is_swa[l]) if _is_swa is not None else False
+            rows = n if _swa_l else pos
             if rows <= 0:
                 continue
-            kh, hd = ki.shape[2], ki.shape[3]
-            ng = i8[l][2].shape[3] if i8[l][2].dim() == 4 else 1
-            blocks.append((l, rows, kh, hd, "i8"))
-            total += 2 * rows * kh * hd + 4 * rows * kh * ng
+            nb = 0
+            for t in i8[l]:
+                if t is not None:
+                    nb += rows * t.shape[1] * t.shape[2] * t.element_size()
+            blocks.append((l, rows, 0, 0, "q"))
+            total += nb
             continue
         kc = cache.key_states[l]
         if kc is None:
@@ -1349,10 +1391,8 @@ def _pack_row_offload(ctx, row, pos, wb):
     stag = torch.empty(max(total, 1), dtype = torch.uint8, pin_memory = True)
     o = 0
     for (l, rows, kh, hd, kind) in blocks:
-        if kind == "i8":
-            ki, vi, ks, vs = i8[l]
-            srcs = (ki[row, :rows].view(torch.uint8), vi[row, :rows].view(torch.uint8),
-                    ks[row, :rows].view(torch.uint8), vs[row, :rows].view(torch.uint8))
+        if kind == "q":
+            srcs = tuple(t[row, :rows].view(torch.uint8) for t in i8[l] if t is not None)
         elif kind == "gc":
             srcs = (cache.gdn_conv_states[l][row].view(torch.uint8),)
         elif kind == "gs":
@@ -1380,25 +1420,20 @@ def _restore_row_offload(cache, row, flat, meta, p, wb):
     o = 0
     with torch.inference_mode():
         for (l, rows, kh, hd, kind) in blocks:
-            if kind == "i8":
-                ki, vi, ks, vs = cache.kv_i8[l]
+            if kind == "q":
+                # Layout (dtype, packed width, scale granularity) comes from the
+                # LIVE tensors: the bundle was packed by this same deployment, so
+                # a byte-exact per-side copy restores any precision combination.
                 take = min(p, rows)
-                nb = rows * kh * hd
-                k = flat[o:o + nb].view(torch.int8).view(rows, kh, hd); o += nb
-                v = flat[o:o + nb].view(torch.int8).view(rows, kh, hd); o += nb
-                # Scale layout from the LIVE tensor (per-group 4-D vs per-head 3-D);
-                # the bundle was packed with this same deployment's granularity.
-                ng = ks.shape[3] if ks.dim() == 4 else 1
-                ns = rows * kh * ng
-                sk = flat[o:o + 2 * ns].view(torch.half).view(rows, kh, ng) if ng > 1 \
-                    else flat[o:o + 2 * ns].view(torch.half).view(rows, kh); o += 2 * ns
-                sv = flat[o:o + 2 * ns].view(torch.half).view(rows, kh, ng) if ng > 1 \
-                    else flat[o:o + 2 * ns].view(torch.half).view(rows, kh); o += 2 * ns
-                if take > 0:
-                    ki[row, :take].copy_(k[:take], non_blocking = True)
-                    vi[row, :take].copy_(v[:take], non_blocking = True)
-                    ks[row, :take].copy_(sk[:take], non_blocking = True)
-                    vs[row, :take].copy_(sv[:take], non_blocking = True)
+                for t in cache.kv_i8[l]:
+                    if t is None:
+                        continue
+                    row_bytes = t.shape[1] * t.shape[2] * t.element_size()
+                    if take > 0:
+                        dst = t[row, :take].view(torch.uint8).reshape(take, row_bytes)
+                        dst.copy_(flat[o:o + take * row_bytes].view(take, row_bytes),
+                                  non_blocking = True)
+                    o += rows * row_bytes
                 continue
             if kind == "gc":
                 # Recurrent state is the prefix state AT pos0 -- a truncated
@@ -1487,29 +1522,60 @@ def _attach_ring_snapshot(ctx, row, entry_id):
 def _i8_gather_mode(ctx, drafter_i8):
     """MTP gather wire format for this rank: "i8" = pipe the INT8 primary directly
     (drafter stores INT8, half the pipe bytes); "deq" = dequantize to fp16 first
-    (drafter keeps an fp16 shadow -- GQA-incompatible drafters); "fp16" = legacy."""
-    if not getattr(ctx["cache"], "int8_primary", False):
-        return "fp16"
+    (drafter keeps an fp16 shadow -- GQA-incompatible drafters); "fp16" = legacy.
+
+    The direct INT8 pipe is only valid for the legacy symmetric-int8 full layers
+    with fp16 SWA rings. Any other precision combination (q6, int4, mixed K/V,
+    quantized SWA) dequantizes to fp16 for the gather, which the drafter's fp16
+    shadow already handles."""
+    cache = ctx["cache"]
+    if not getattr(cache, "int8_primary", False):
+        return "deq" if getattr(cache, "swa_quant", False) else "fp16"
+    if getattr(cache, "kv_modes_full", (8, 8)) != (8, 8) \
+            or getattr(cache, "kv_modes_swa", (16, 16)) != (16, 16):
+        return "deq"
     return "i8" if drafter_i8 else "deq"
 
 
 def _dequant_full_slice(ctx, layer, row, a, b):
-    """fp16 view of INT8-primary rows [a, b) of one full layer (gather fallback /
-    kv-slice). Grow-only GPU staging; the caller consumes it before the next call."""
-    from exllamav2.ext import exllamav2_ext as ext_c
-    from exllamav2.cache import kv_i8_group
+    """fp16 view of quantized-primary rows [a, b) of one layer (gather fallback /
+    kv-slice). Works at any per-side precision, full layer or SWA ring. Grow-only
+    GPU staging keyed by (layer, geometry) so two source layers never alias; the
+    caller consumes it before the next call for the SAME key."""
+    from exllamav2.cache import kvq_dequant
     cache = ctx["cache"]
     ki, vi, ks, vs = cache.kv_i8[layer]
     n = b - a
-    kvh, hd = ki.shape[2], ki.shape[3]
-    stag = ctx.get("kv_deq_staging")
+    kvh = cache.layer_num_kv_heads[layer]
+    hd = cache.layer_head_dims[layer]
+    stags = ctx.setdefault("kv_deq_staging_by_layer", {})
+    key = (layer, kvh, hd)
+    stag = stags.get(key)
     if stag is None or stag.shape[0] < n:
-        stag = ctx["kv_deq_staging"] = torch.empty(
+        stag = stags[key] = torch.empty(
             (max(n, 1), 2, kvh, hd), dtype = torch.half, device = ki.device)
-    ext_c.kv_dequant(ki[row], vi[row], ks[row], vs[row],
-                     stag[:n, 0], stag[:n, 1], a, n, kvh, hd,
-                     kv_i8_group(ks, hd))
+    kvq_dequant(ki[row], vi[row],
+                ks[row] if ks is not None else None,
+                vs[row] if vs is not None else None,
+                stag[:n, 0], stag[:n, 1], a, n, kvh, hd)
     return stag[:n, 0], stag[:n, 1]
+
+
+def _kv_attn_slice(q, kq, vq, ks, vs, o, po, pl, kvl, B, nq, nkv, splits, hd,
+                   row_map=None, window=0):
+    """Attention over one quantized KV slice (drafter cross-attention, local or
+    IPC-mapped). The legacy symmetric-int8 case keeps the verified int8_decode
+    kernel; any other per-side precision (q6/int4/mixed) or a sliding window takes
+    the generic quantized kernel. Same persistent-buffer contract as int8_decode."""
+    from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
+    from exllamav2.cache import kv_pair_bits, kvq_attn, kv_i8_group
+    _rm = row_map if row_map is not None else none_tensor
+    if not window and kv_pair_bits((kq, vq, ks, vs), hd) == (8, 8):
+        ext_c.int8_decode(q, kq, vq, ks, vs, o, po, pl, kvl, B, nq, nkv,
+                          splits, 1.0, hd, _rm, kv_i8_group(ks, hd))
+    else:
+        kvq_attn(q, kq, vq, ks, vs, o, po, pl, kvl, B, 1, nq, nkv,
+                 splits, 1.0, hd, _rm, window=window)
 
 
 def _worker_kv_pack(ctx, lf, fl0, fl1, ls, sl0, sl1, mode = "fp16"):
@@ -1570,8 +1636,12 @@ def _worker_kv_pack(ctx, lf, fl0, fl1, ls, sl0, sl1, mode = "fp16"):
     else:
         kf = cache.key_states[lf][0, fl0:fl1].detach()
         vf = cache.value_states[lf][0, fl0:fl1].detach()
-    ks = cache.key_states[ls][0, sl0:sl1].detach()
-    vs = cache.value_states[ls][0, sl0:sl1].detach()
+    if ls in getattr(cache, "kv_i8", {}):
+        # Quantized SWA ring: dequantize the requested ring slice to fp16.
+        ks, vs = _dequant_full_slice(ctx, ls, 0, sl0, sl1)
+    else:
+        ks = cache.key_states[ls][0, sl0:sl1].detach()
+        vs = cache.value_states[ls][0, sl0:sl1].detach()
     n = kf.numel() + vf.numel() + ks.numel() + vs.numel()
     stag = ctx.get("kv_pack_staging_h")
     if stag is None or stag.numel() < n:
@@ -2063,7 +2133,8 @@ class TPProcessGroup:
         # too (the gather pipes INT8 directly -- half the bytes, no fp16 full-depth
         # shadow on the drafter device). The P10 INT8 drafter attention path serves
         # it; GQA-incompatible drafters keep fp16 via worker-side dequant ("deq").
-        if getattr(self.cache, "int8_primary", False) \
+        if getattr(self.cache, "kv_modes_full", (16, 16)) == (8, 8) \
+                and getattr(self.cache, "kv_modes_swa", (16, 16)) == (16, 16) \
                 and drafter.num_q_heads % drafter.num_global_kv_heads == 0:
             drafter._int8_kv = True
         # NO SHADOW: the drafter cross-attention reads each rank's NATIVE target-cache
@@ -2392,30 +2463,41 @@ class TPProcessGroup:
         mc = self.cache
         i8p = getattr(mc, "int8_primary", False)
 
+        _dt = {"torch.half": torch.half, "torch.int8": torch.int8,
+               "torch.uint8": torch.uint8}
+
         def wrap(ent, exemplar):
             sh = ent["shape"]
             dev = exemplar.device
-            # Per-key dtype: k8/v8 are int8, k/v and the per-(token,head) scales ks/vs
-            # are fp16. A single exemplar mislabels them (INT8-primary has no fp16
-            # key_states, so the k8 exemplar would tag the fp16 scales int8).
+            # Each side carries its OWN dtype + packed width (fp16 / int8 / q6 /
+            # int4) and scale granularity, so the peer pointer is wrapped with the
+            # metadata that travelled with the handle -- never a single exemplar
+            # (which would tag the fp16 scales int8, or a packed stripe fp16).
             half_ex = torch.empty(0, dtype=torch.half, device=dev)
-            i8_ex = torch.empty(0, dtype=torch.int8, device=dev)
-            # Per-group scales are 4-D (B, depth, kvh, ng); fall back to the K/V
-            # leading dims for legacy per-head (3-D) handles.
-            ssh = ent.get("sshape") or (sh[0], sh[1], sh[2])
             d = {}
             for key in ("k", "v", "k8", "v8", "ks", "vs"):
-                if key in ent:
-                    ptr = ext_c.p2p_ipc_open(bytes.fromhex(ent[key]))
-                    ex = i8_ex if key in ("k8", "v8") else half_ex
-                    d[key] = ext_c.p2p_wrap_ptr(ptr, sh if key in ("k", "v", "k8", "v8")
-                                              else ssh, ex)
+                h = ent.get(key)
+                if not h:
+                    continue
+                ptr = ext_c.p2p_ipc_open(bytes.fromhex(h))
+                if key in ("k8", "v8"):
+                    _s = ent.get("kshape" if key == "k8" else "vshape") or sh
+                    _d = _dt[ent["kdtype" if key == "k8" else "vdtype"]]
+                    ex = torch.empty(0, dtype=_d, device=dev)
+                elif key in ("ks", "vs"):
+                    _s = ent.get("sshape" if key == "ks" else "vsshape")
+                    if _s is None:
+                        continue
+                    ex = half_ex
+                else:
+                    _s, ex = sh, half_ex
+                d[key] = ext_c.p2p_wrap_ptr(ptr, _s, ex)
             return d
 
         self._xattn_peer_kv = {}
         for li in layers:
             lk = mc.key_states[li]; lv = mc.value_states[li]
-            li8 = mc.kv_i8.get(li) if i8p else None
+            li8 = mc.kv_i8.get(li)
             exemplar = lk if lk is not None else li8[0]
             local = {}
             if lk is not None:
@@ -2429,6 +2511,23 @@ class TPProcessGroup:
                 for dev, w in sorted(self.workers.items()):
                     ranks.append(wrap(peer[dev][li], exemplar))
             self._xattn_peer_kv[li] = ranks
+
+    @staticmethod
+    def _ipc_kv_attn(q, kv, o, po, pl, kvl, B, nq_r, kvh_r, splits, hd, rm, window=0):
+        """Attention over one rank's IPC-mapped quantized KV slice. The legacy
+        symmetric-int8 case keeps the verified int8_decode kernel; any other
+        per-side precision (q6/int4/mixed) takes the generic quantized kernel."""
+        from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
+        from exllamav2.cache import kv_pair_bits, kvq_attn, kv_i8_group
+        kq, vq = kv["k8"], kv["v8"]
+        ks, vs = kv.get("ks"), kv.get("vs")
+        _rm = rm if rm is not None else none_tensor
+        if not window and kv_pair_bits((kq, vq, ks, vs), hd) == (8, 8):
+            ext_c.int8_decode(q, kq, vq, ks, vs, o, po, pl, kvl, B, nq_r, kvh_r,
+                              splits, 1.0, hd, _rm, kv_i8_group(ks, hd))
+        else:
+            kvq_attn(q, kq, vq, ks, vs, o, po, pl, kvl, B, 1, nq_r, kvh_r,
+                     splits, 1.0, hd, _rm, window=window)
 
     def draft_cross_attn_ipc(self, q, layer_idx, kv_lens, window_left, nq_global, total_kvh, row_map=None):
         """Graph-safe no-shadow cross-attn: master attends each rank's IPC-mapped KV slice
@@ -2467,10 +2566,12 @@ class TPProcessGroup:
                     kvl = torch.tensor([kl], dtype=torch.int32, device=dev)
                     po = torch.empty(1, splits, nq_r, hd, device=dev, dtype=torch.float32)
                     pl = torch.empty(1, splits, nq_r, 2, device=dev, dtype=torch.float32)
-                    ext_c.int8_decode(q_loc[b:b + 1], kv["k8"][rr:rr + 1], kv["v8"][rr:rr + 1],
-                                      kv["ks"][rr:rr + 1], kv["vs"][rr:rr + 1], o, po, pl, kvl,
-                                      1, nq_r, kvh_r, splits, 1.0, hd, none_tensor,
-                                      kv_i8_group(kv["ks"], hd))
+                    self._ipc_kv_attn(q_loc[b:b + 1],
+                                      {"k8": kv["k8"][rr:rr + 1], "v8": kv["v8"][rr:rr + 1],
+                                       "ks": kv["ks"][rr:rr + 1] if kv.get("ks") is not None else None,
+                                       "vs": kv["vs"][rr:rr + 1] if kv.get("vs") is not None else None},
+                                      o, po, pl, kvl, 1, nq_r, kvh_r, splits, hd, None,
+                                      window=max(0, window_left))
                     ro.append(o[0])
                 else:
                     import flashinfer
@@ -2507,10 +2608,11 @@ class TPProcessGroup:
             o = torch.empty(1, nq_r, hd, device=dev, dtype=torch.half)
             po = torch.empty(1, splits, nq_r, hd, device=dev, dtype=torch.float32)
             pl = torch.empty(1, splits, nq_r, 2, device=dev, dtype=torch.float32)
-            ext_c.int8_decode(q_loc, kv["k8"][row0:row0 + 1], kv["v8"][row0:row0 + 1],
-                              kv["ks"][row0:row0 + 1], kv["vs"][row0:row0 + 1], o, po, pl,
-                              kvl_dev, 1, nq_r, kvh_r, splits, 1.0, hd, none_tensor,
-                              kv_i8_group(kv["ks"], hd))
+            self._ipc_kv_attn(q_loc,
+                              {"k8": kv["k8"][row0:row0 + 1], "v8": kv["v8"][row0:row0 + 1],
+                               "ks": kv["ks"][row0:row0 + 1] if kv.get("ks") is not None else None,
+                               "vs": kv["vs"][row0:row0 + 1] if kv.get("vs") is not None else None},
+                              o, po, pl, kvl_dev, 1, nq_r, kvh_r, splits, hd, None)
             outs.append(o)
         return torch.cat(outs, dim=1)
 
@@ -2541,9 +2643,8 @@ class TPProcessGroup:
             o = torch.empty(B, nq_r, hd, device=dev, dtype=torch.half)
             po = torch.empty(B, splits, nq_r, hd, device=dev, dtype=torch.float32)
             pl = torch.empty(B, splits, nq_r, 2, device=dev, dtype=torch.float32)
-            ext_c.int8_decode(q_loc, kv["k8"], kv["v8"], kv["ks"], kv["vs"],
-                              o, po, pl, kvl_dev, B, nq_r, kvh_r, splits,
-                              1.0, hd, rowmap_dev, kv_i8_group(kv["ks"], hd))
+            self._ipc_kv_attn(q_loc, kv, o, po, pl, kvl_dev, B, nq_r, kvh_r,
+                              splits, hd, rowmap_dev)
             outs.append(o)
         return torch.cat(outs, dim=1)
 
@@ -2673,16 +2774,16 @@ class TPProcessGroup:
             g = nq_global // total_kvh
             nq_loc = (b - a) * g
             q_loc = q_buf[:, a * g:b * g, :].contiguous()
-            i8 = getattr(cache, "int8_primary", False) and layer_idx in getattr(cache, "kv_i8", {})
+            i8 = layer_idx in getattr(cache, "kv_i8", {})
             if i8:
                 ki, vi, ks, vs = cache.kv_i8[layer_idx]
                 splits = max(8, min(256, ki.shape[1] // 512))
                 o = torch.empty(B, nq_loc, hd, device=dev, dtype=torch.half)
                 po = torch.empty(B, splits, nq_loc, hd, device=dev, dtype=torch.float32)
                 pl = torch.empty(B, splits, nq_loc, 2, device=dev, dtype=torch.float32)
-                ext_c.int8_decode(q_loc, ki, vi, ks, vs, o, po, pl, kvl,
-                                  B, nq_loc, kvh_local, splits, 1.0, hd, rmap,
-                                  kv_i8_group(ks, hd))
+                _kv_attn_slice(q_loc, ki, vi, ks, vs, o, po, pl, kvl,
+                               B, nq_loc, kvh_local, splits, hd, rmap,
+                               window=max(0, window_left))
                 p_buf[:, a * g:b * g] = o
             else:
                 # fp16 SWA: graph-mode FI paged wrapper over the LOCAL ring (master rank 0).
@@ -2840,7 +2941,7 @@ class TPProcessGroup:
             self.cache.reset()
         self.cache.current_seq_len = 0
         self.cache.window_beg = 0
-        if getattr(self.cache, "int8_primary", False):
+        if hasattr(self.cache, "end_prefill_staging"):
             self.cache.end_prefill_staging()
         # reset the MTP gather shadow so the next gather starts fresh -- keep the
         # buffers allocated (freeing them forces a post-prefill realloc; debug10.txt)
@@ -3589,7 +3690,8 @@ class TPProcessGroup:
         The scheduler calls this once before its chunk loop; the per-chunk KV
         write quantizes into the INT8 primary, so decode rounds interleaved
         between chunks read consistent INT8 for every committed row."""
-        if not getattr(self.cache, "int8_primary", False):
+        if not (getattr(self.cache, "int8_primary", False)
+                or getattr(self.cache, "swa_quant", False)):
             return
         for device, w in sorted(self.workers.items()):
             w.send("i8-stage-begin", (row, needed))
@@ -3600,7 +3702,8 @@ class TPProcessGroup:
     def prefill_staging_end(self, row):
         """Close the row's fp16 staging (frees the full-depth fp16 buffers once
         no row is prefilling). Safe to call when staging was never opened."""
-        if not getattr(self.cache, "int8_primary", False):
+        if not (getattr(self.cache, "int8_primary", False)
+                or getattr(self.cache, "swa_quant", False)):
             return
         for device, w in sorted(self.workers.items()):
             w.send("i8-stage-end", (row,))

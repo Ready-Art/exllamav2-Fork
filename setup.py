@@ -78,6 +78,7 @@ setup_kwargs = (
                     "exllamav2/exllamav2_ext/cuda/rope.cu",
                     "exllamav2/exllamav2_ext/cuda/cache.cu",
                     "exllamav2/exllamav2_ext/cuda/kv_write.cu",
+                    "exllamav2/exllamav2_ext/cuda/kvq.cu",
                     "exllamav2/exllamav2_ext/cuda/int8_decode.cu",
                     "exllamav2/exllamav2_ext/cuda/int8_attn_fast.cu",
                     "exllamav2/exllamav2_ext/cuda/int8_hmma.cu",

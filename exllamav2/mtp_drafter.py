@@ -556,26 +556,35 @@ class Gemma4AssistantDrafter:
         # INT8-primary caches have no fp16 full-layer buffer: dequantize each rank's
         # slice into a transient fp16 tensor first (single-process TP path; the MP
         # production path pipes INT8 through gather_kv_mtp instead).
-        if getattr(cache, "int8_primary", False) \
-                and any(self.t_last_full in getattr(c, "kv_i8", {}) for _, c in per_dev):
-            from exllamav2.ext import exllamav2_ext as ext_c
+        from exllamav2.cache import kvq_dequant
+
+        def _join(layer, length):
+            """Join every rank's kv-head slice of one target layer into fp16 on
+            the drafter device. A quantized primary (any per-side precision, full
+            layer or SWA ring) is dequantized slice-wise first; a fp16 layer is
+            read directly."""
             ks, vs = [], []
-            from exllamav2.cache import kv_i8_group
             for _, c in per_dev:
-                ki, vi, ksc, vsc = c.kv_i8[self.t_last_full]
-                kvh, hd = ki.shape[2], ki.shape[3]
-                tk = torch.empty(seq_len, kvh, hd, dtype = torch.half, device = ki.device)
-                tv = torch.empty(seq_len, kvh, hd, dtype = torch.half, device = ki.device)
-                ext_c.kv_dequant(ki[0], vi[0], ksc[0], vsc[0], tk, tv, 0, seq_len, kvh, hd,
-                                 kv_i8_group(ksc, hd))
-                torch.cuda.synchronize(ki.device)
-                ks.append(tk.to(self.dev, non_blocking = True))
-                vs.append(tv.to(self.dev, non_blocking = True))
-            k_full = torch.cat(ks, dim = 1)
-            v_full = torch.cat(vs, dim = 1)
-        else:
-            k_full = torch.cat([c.key_states[self.t_last_full][0, :seq_len].to(self.dev, non_blocking = True) for _, c in per_dev], dim = 1)
-            v_full = torch.cat([c.value_states[self.t_last_full][0, :seq_len].to(self.dev, non_blocking = True) for _, c in per_dev], dim = 1)
+                pair = getattr(c, "kv_i8", {}).get(layer)
+                if pair is not None:
+                    ki, vi, ksc, vsc = pair
+                    kvh = c.layer_num_kv_heads[layer]
+                    hd = c.layer_head_dims[layer]
+                    tk = torch.empty(length, kvh, hd, dtype = torch.half, device = ki.device)
+                    tv = torch.empty(length, kvh, hd, dtype = torch.half, device = ki.device)
+                    kvq_dequant(ki[0], vi[0],
+                                ksc[0] if ksc is not None else None,
+                                vsc[0] if vsc is not None else None,
+                                tk, tv, 0, length, kvh, hd)
+                    torch.cuda.synchronize(ki.device)
+                    ks.append(tk.to(self.dev, non_blocking = True))
+                    vs.append(tv.to(self.dev, non_blocking = True))
+                else:
+                    ks.append(c.key_states[layer][0, :length].to(self.dev, non_blocking = True))
+                    vs.append(c.value_states[layer][0, :length].to(self.dev, non_blocking = True))
+            return torch.cat(ks, dim = 1), torch.cat(vs, dim = 1)
+
+        k_full, v_full = _join(self.t_last_full, seq_len)
         self.kv_full = (k_full, v_full)
         self.kv_full_len = seq_len
 
@@ -584,8 +593,7 @@ class Gemma4AssistantDrafter:
         swa = per_dev[0][1]
         ring = swa.kv_state_size
         swa_len = min(seq_len - window_beg, ring)
-        k_swa = torch.cat([c.key_states[self.t_last_swa][0, :swa_len].to(self.dev, non_blocking = True) for _, c in per_dev], dim = 1)
-        v_swa = torch.cat([c.value_states[self.t_last_swa][0, :swa_len].to(self.dev, non_blocking = True) for _, c in per_dev], dim = 1)
+        k_swa, v_swa = _join(self.t_last_swa, swa_len)
         self.kv_swa = (k_swa, v_swa)
         self.kv_swa_len = swa_len
         self.kv_swa_window_beg = window_beg

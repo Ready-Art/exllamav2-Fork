@@ -44,6 +44,213 @@ def kv_i8_scale_shape(batch: int, depth: int, kvh: int, hd: int) -> tuple:
     return (batch, depth, kvh, hd // g) if g else (batch, depth, kvh)
 
 
+# ------------------------------------------------------------------ kv precision
+# Per-side KV precision. K and V are quantized INDEPENDENTLY (e.g. K fp16 + V int8),
+# and the sliding-window layers have their own setting, separate from the
+# full-attention layers. Supported: fp16 (16), int8/q8 (8), q6 (6), int4/q4 (4).
+
+KV_PRECISION_BITS = {
+    "fp16": 16, "f16": 16, "float16": 16, "half": 16,
+    "int8": 8, "q8": 8, "i8": 8,
+    "q6": 6, "int6": 6, "i6": 6,
+    "int4": 4, "q4": 4, "i4": 4,
+}
+
+
+def kv_precision_bits(name: str | None, default: int = 16) -> int:
+    if name is None:
+        return default
+    s = str(name).strip().lower()
+    if not s:
+        return default
+    if s not in KV_PRECISION_BITS:
+        raise ValueError(
+            f"Unknown KV cache precision '{name}'. "
+            f"Supported: fp16, int8 (q8), q6, int4 (q4)."
+        )
+    return KV_PRECISION_BITS[s]
+
+
+def kv_group_env(bits: int, hd: int) -> int:
+    """Scale granularity along head_dim for one quantized side. int8 keeps the
+    legacy EXL2_KV_INT8_GROUP (default 0 = per-(token,head)); q6/int4 default to
+    per-group(32) via EXL2_KV_Q_GROUP -- a +-31 / +-7 range needs a finer scale
+    than a whole head to stay faithful. The group must be a multiple of the
+    attention kernel's per-lane dim stripe (hd/32) so one lane never straddles
+    two scale groups."""
+    if bits == 16:
+        return 0
+    if bits == 8:
+        return kv_i8_group_env(hd)
+    g = int(os.environ.get("EXL2_KV_Q_GROUP", "32"))
+    stripe = max(1, hd // 32)
+    if g <= 0 or g >= hd or hd % g or g % stripe:
+        return 0
+    return g
+
+
+def kv_scale_shape(batch: int, depth: int, kvh: int, hd: int, bits: int) -> tuple | None:
+    """fp16 scale tensor shape for one side, or None for fp16 (no scales)."""
+    if bits == 16:
+        return None
+    g = kv_group_env(bits, hd)
+    return (batch, depth, kvh, hd // g) if g else (batch, depth, kvh)
+
+
+def kv_storage_shape(batch: int, depth: int, kvh: int, hd: int, bits: int) -> tuple:
+    """Per-side KV storage shape. bits 8 keeps the legacy INT8 layout exactly;
+    6/4 pack into uint8 stripes (4 values / 3 bytes, 2 values / byte)."""
+    if bits == 16:
+        return (batch, depth, kvh, hd)
+    if bits == 8:
+        return (batch, depth, kvh, hd)
+    if bits == 6:
+        return (batch, depth, kvh, hd * 3 // 4)
+    return (batch, depth, kvh, hd // 2)
+
+
+def kv_storage_dtype(bits: int) -> torch.dtype:
+    if bits == 16:
+        return torch.half
+    if bits == 8:
+        return torch.int8
+    return torch.uint8
+
+
+def kv_side_bits(t: torch.Tensor | None, hd: int) -> int:
+    """Precision of one stored side, derived from the tensor itself (dtype +
+    packed width). The data carries its own layout, so clone / offload / IPC /
+    gather paths never need a separate mode flag."""
+    if t is None:
+        return 16
+    if t.dtype == torch.half:
+        return 16
+    if t.dtype == torch.int8:
+        return 8
+    last = int(t.shape[-1])
+    if last * 2 == hd:
+        return 4
+    if last * 4 == hd * 3:
+        return 6
+    return 8
+
+
+def kv_pair_bits(pair, hd: int) -> tuple:
+    """(k_bits, v_bits) of a kv_i8 entry."""
+    if pair is None:
+        return (16, 16)
+    return (kv_side_bits(pair[0], hd), kv_side_bits(pair[1], hd))
+
+
+def kv_resolve_modes(full_env: str, swa_env: str, legacy_int8: bool) -> tuple:
+    """Resolve (full_bits, swa_bits) = ((kb, vb), (kb, vb)) from the environment.
+
+    EXL2_KV / EXL2_KV_SWA set both sides of a layer class; EXL2_KV_K / EXL2_KV_V
+    (and the _SWA_ variants) override one side. The legacy EXL2_KV_INT8=1 flag
+    still means int8/int8 on the full layers when nothing explicit is set, so
+    existing configs behave exactly as before. SWA defaults to fp16."""
+    def _side(base: str, side: str, default: int) -> int:
+        both = os.environ.get(base)
+        one = os.environ.get(f"{base}_{side}")
+        if one is not None and str(one).strip():
+            return kv_precision_bits(one)
+        if both is not None and str(both).strip():
+            return kv_precision_bits(both)
+        return default
+
+    legacy = 8 if legacy_int8 else 16
+    full = (_side(full_env, "K", legacy), _side(full_env, "V", legacy))
+    swa = (_side(swa_env, "K", 16), _side(swa_env, "V", 16))
+    return full, swa
+
+
+def kv_quant_pair(kq, vq, ks, vs, hd: int):
+    """True when the pair needs the generic kvq kernels rather than the legacy
+    symmetric-INT8 ones. The legacy int8/int8 case keeps the verified fast path
+    (including the HMMA/FA2 tensor-core verify kernels) byte-for-byte."""
+    return kv_pair_bits((kq, vq, ks, vs), hd) != (8, 8)
+
+
+def kvq_quant_new(src_k, src_v, kq, vq, ks, vs, pos, batch_size, q_len,
+                  kv_heads, head_dim, row_map=None):
+    """Graph-safe write of new projection rows into quantized KV storage."""
+    from exllamav2.ext import exllamav2_ext as ext_c
+    if not kv_quant_pair(kq, vq, ks, vs, head_dim):
+        ext_c.kv_quant_new(src_k, src_v, kq, vq, ks, vs, pos, batch_size, q_len,
+                           kv_heads, head_dim,
+                           row_map if row_map is not None else none_tensor,
+                           kv_i8_group(ks, head_dim))
+    else:
+        ext_c.kvq_quant_new(src_k, src_v, kq, vq,
+                            ks if ks is not None else none_tensor,
+                            vs if vs is not None else none_tensor,
+                            pos, batch_size, q_len, kv_heads, head_dim,
+                            row_map if row_map is not None else none_tensor)
+
+
+def kvq_quant_chunk(src_k, src_v, kq, vq, ks, vs, dst_row, n, kv_heads, head_dim):
+    from exllamav2.ext import exllamav2_ext as ext_c
+    if not kv_quant_pair(kq, vq, ks, vs, head_dim):
+        ext_c.kv_quant_chunk(src_k, src_v, kq, vq, ks, vs, dst_row, n,
+                             kv_heads, head_dim, kv_i8_group(ks, head_dim))
+    else:
+        ext_c.kvq_quant_chunk(src_k, src_v, kq, vq,
+                              ks if ks is not None else none_tensor,
+                              vs if vs is not None else none_tensor,
+                              dst_row, n, kv_heads, head_dim)
+
+
+def kvq_dequant(kq, vq, ks, vs, dst_k, dst_v, start, n, kv_heads, head_dim):
+    from exllamav2.ext import exllamav2_ext as ext_c
+    if not kv_quant_pair(kq, vq, ks, vs, head_dim):
+        ext_c.kv_dequant(kq, vq, ks, vs, dst_k, dst_v, start, n,
+                         kv_heads, head_dim, kv_i8_group(ks, head_dim))
+    else:
+        ext_c.kvq_dequant(kq, vq,
+                          ks if ks is not None else none_tensor,
+                          vs if vs is not None else none_tensor,
+                          dst_k, dst_v, start, n, kv_heads, head_dim)
+
+
+def kvq_decode(q, kq, vq, ks, vs, o, po, pl, kv_len_dev, batch_size,
+               num_qo_heads, num_kv_heads, num_splits, sm_scale, head_dim,
+               row_map=None, window=0):
+    """q_len=1 decode. Legacy symmetric int8 keeps the verified int8_decode
+    kernel; any other precision / a sliding window takes the generic kernel."""
+    from exllamav2.ext import exllamav2_ext as ext_c
+    _rm = row_map if row_map is not None else none_tensor
+    if not window and not kv_quant_pair(kq, vq, ks, vs, head_dim):
+        ext_c.int8_decode(q, kq, vq, ks, vs, o, po, pl, kv_len_dev, batch_size,
+                          num_qo_heads, num_kv_heads, num_splits, sm_scale,
+                          head_dim, _rm, kv_i8_group(ks, head_dim))
+    else:
+        kvq_attn(q, kq, vq, ks, vs, o, po, pl, kv_len_dev, batch_size, 1,
+                 num_qo_heads, num_kv_heads, num_splits, sm_scale, head_dim,
+                 _rm, window=window)
+
+
+def kvq_attn(q, kq, vq, ks, vs, o, po, pl, kv_len_dev, batch_size, q_len,
+             num_qo_heads, num_kv_heads, num_splits, sm_scale, head_dim,
+             row_map=None, window=0):
+    """Split-KV attention over quantized K/V (decode q_len=1, verify q_len>1).
+    Symmetric int8/int8 without a window dispatches to the legacy fast kernel;
+    every other combination (q6, int4, mixed precision, SWA ring) uses kvq."""
+    from exllamav2.ext import exllamav2_ext as ext_c
+    _rm = row_map if row_map is not None else none_tensor
+    if not window and not kv_quant_pair(kq, vq, ks, vs, head_dim):
+        ext_c.int8_attn_fast(q, kq, vq, ks, vs, o, po, pl, kv_len_dev,
+                             batch_size, q_len, num_qo_heads, num_kv_heads,
+                             num_splits, sm_scale, head_dim, _rm,
+                             kv_i8_group(ks, head_dim))
+    else:
+        ext_c.kvq_attn(q, kq, vq,
+                       ks if ks is not None else none_tensor,
+                       vs if vs is not None else none_tensor,
+                       o, po, pl, kv_len_dev, batch_size, q_len,
+                       num_qo_heads, num_kv_heads, num_splits, sm_scale,
+                       head_dim, _rm, window)
+
+
 class ExLlamaV2CacheBase:
 
     model = None
@@ -469,51 +676,65 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         # generator's window_beg protocol. Zero at construction and on reset.
         self.window_beg = 0
 
-        if not lazy:
-            self._allocate_rings()
-            # Now allocate the full-length buffers for the non-sliding layers only.
-            self._allocate_full_attention()
-
-        # INT8 KV PRIMARY (opt-in EXL2_KV_INT8, default fp16): per-(token,head)
-        # symmetric INT8 + fp16 scales are the ONLY full-depth KV storage for the
-        # FULL layers -- no fp16 copy is kept alongside (the old "shadow" design
-        # added +50% KV VRAM; primary halves it). fp16 full-depth buffers exist
-        # only as transient PREFILL staging (begin/end_prefill_staging): prefill
-        # attention kernels read fp16, each chunk is quantized into the INT8
-        # primary as it lands, and the staging is freed when prefill ends.
-        # Decode/verify read INT8 directly (int8_attn_fast). SWA rings stay fp16.
+        # Quantized KV PRIMARY: symmetric per-group quantization is the ONLY
+        # full-depth KV storage for a quantized side -- no fp16 copy is kept
+        # alongside (the old "shadow" design added +50% KV VRAM; primary halves
+        # it). fp16 full-depth buffers exist only as transient PREFILL staging
+        # (begin/end_prefill_staging): prefill attention kernels read fp16, each
+        # chunk is quantized into the primary as it lands, and the staging is
+        # freed when prefill ends. Decode/verify read the quantized storage
+        # directly. K and V are resolved INDEPENDENTLY, and the sliding-window
+        # rings have their own setting separate from the full-attention layers.
         # `int8_shadow` is kept as an alias -- existing presence checks gate on it.
-        self.int8_primary = os.environ.get("EXL2_KV_INT8", "0") != "0"
-        if self.int8_primary and getattr(cfg, "attn_logit_softcapping", None):
-            # The INT8 attention kernels do not apply logit softcapping.
-            print("[kv-i8] EXL2_KV_INT8 ignored: model uses attn_logit_softcapping", flush=True)
-            self.int8_primary = False
-        if self.int8_primary:
+        self.kv_i8: dict = {}
+        self.kv_bits: dict = {}
+        # layer -> (K is persistent fp16 storage, V is persistent fp16 storage).
+        # A quantized side's fp16 buffer is transient prefill staging instead.
+        self._kv_persist: dict = {}
+
+        _legacy_i8 = os.environ.get("EXL2_KV_INT8", "0") != "0"
+        _full, _swa = kv_resolve_modes("EXL2_KV", "EXL2_KV_SWA", _legacy_i8)
+        _quant = (_full != (16, 16)) or (_swa != (16, 16))
+        if _quant and getattr(cfg, "attn_logit_softcapping", None):
+            # The quantized attention kernels do not apply logit softcapping.
+            print("[kv-q] quantized KV ignored: model uses attn_logit_softcapping", flush=True)
+            _full = _swa = (16, 16)
+        if _quant:
             # The fused (non-per-layer-geometry) TP attention kernel reads fp16 KV
-            # directly; INT8-primary dispatch lives in forward_tp_old. Models that
+            # directly; quantized dispatch lives in forward_tp_old. Models that
             # take the fused path (uniform hd 256/512, no qk_norm, no per-layer
-            # geometry) cannot use INT8-primary; everything else (Gemma-4 per-layer,
+            # geometry) cannot use quantized KV; everything else (Gemma-4 per-layer,
             # Mistral/Llama/Qwen3 hd128 on forward_tp_old) can.
             _per_layer_geo = bool(getattr(cfg.arch.lm, "tp_per_layer_geometry", False))
             _fused_fp16 = (not _per_layer_geo and cfg.head_dim in (256, 512)
                            and not cfg.use_qk_norm)
             if _fused_fp16:
-                print("[kv-i8] EXL2_KV_INT8 ignored: fused fp16 TP attention path", flush=True)
-                self.int8_primary = False
-        if self.int8_primary:
-            _bad_hd = {self.layer_head_dims[i] for i in range(self.num_hidden_layers)
-                       if not self.is_swa_layer[i] and self.layer_num_kv_heads[i] > 0}
-            _bad_hd -= {64, 128, 256, 512}
-            if _bad_hd:
-                # Per-layer gate: unsupported head dims keep fp16 (kv_i8 skips them).
-                print(f"[kv-i8] full layers with head_dim {sorted(_bad_hd)} stay fp16 "
-                      f"(INT8 kernels serve hd 64/128/256/512)", flush=True)
+                print("[kv-q] quantized KV ignored: fused fp16 TP attention path", flush=True)
+                _full = _swa = (16, 16)
+
+        self.kv_modes_full = _full
+        self.kv_modes_swa = _swa
+        self.int8_primary = (_full != (16, 16))
         self.int8_shadow = self.int8_primary
-        if self.int8_primary and int(os.environ.get("EXL2_KV_INT8_GROUP", "0")) > 0:
-            print(f"[kv-i8] per-group KV scales: EXL2_KV_INT8_GROUP="
-                  f"{os.environ.get('EXL2_KV_INT8_GROUP')} (applied per layer where it "
-                  f"divides head_dim)", flush=True)
-        self.kv_i8: dict = {}
+        self.swa_quant = (_swa != (16, 16))
+
+        _bad_hd = {self.layer_head_dims[i] for i in range(self.num_hidden_layers)
+                   if self.layer_num_kv_heads[i] > 0}
+        _bad_hd -= {64, 128, 256, 512}
+        if _bad_hd and (_quant):
+            print(f"[kv-q] layers with head_dim {sorted(_bad_hd)} stay fp16 "
+                  f"(quantized KV kernels serve hd 64/128/256/512)", flush=True)
+        if _full != (16, 16) or _swa != (16, 16):
+            _nm = {16: "fp16", 8: "int8", 6: "q6", 4: "int4"}
+            print(f"[kv-q] full layers K={_nm[_full[0]]} V={_nm[_full[1]]}; "
+                  f"SWA layers K={_nm[_swa[0]]} V={_nm[_swa[1]]}", flush=True)
+            _g = int(os.environ.get("EXL2_KV_INT8_GROUP", "0"))
+            if _g > 0 and 8 in _full + _swa:
+                print(f"[kv-q] int8 per-group scales: EXL2_KV_INT8_GROUP={_g}", flush=True)
+            _gq = int(os.environ.get("EXL2_KV_Q_GROUP", "32"))
+            if _gq > 0 and (6 in _full + _swa or 4 in _full + _swa):
+                print(f"[kv-q] q6/int4 per-group scales: EXL2_KV_Q_GROUP={_gq}", flush=True)
+
         # Per-row count of valid fp16 staging rows (prefill bookkeeping).
         self._i8_stage_fill = [0] * batch_size
         self._i8_stage_rows: set = set()
@@ -524,31 +745,65 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         # eager attention (same (1, depth, ...) shape it already narrows to).
         self._i8_stage_k: dict = {}
         self._i8_stage_v: dict = {}
-        # INT8 primary tensors are allocated by _allocate_full_attention (non-lazy)
-        # or update_cache_tensors (lazy/autosplit) -- never twice.
+        # Rows whose quantized SWA rings have been restored into fp16 staging this
+        # prefill phase (the ring is restored whole, once per allocation).
+        self._swa_stage_done: set = set()
+
+        if not lazy:
+            self._allocate_rings()
+            # Now allocate the full-length buffers for the non-sliding layers only.
+            self._allocate_full_attention()
+
+    def _layer_kv_bits(self, i: int) -> tuple:
+        """Resolved (k_bits, v_bits) for one layer, after the head-dim gate."""
+        if self.layer_num_kv_heads[i] <= 0:
+            return (16, 16)
+        if self.layer_head_dims[i] not in (64, 128, 256, 512):
+            return (16, 16)
+        return self.kv_modes_swa if self.is_swa_layer[i] else self.kv_modes_full
+
+    def _alloc_quant_layer(self, i: int, depth: int, device):
+        """Allocate one layer's per-side KV storage at `depth`. A fp16 side is
+        persistent storage (also published as key_states/value_states); a
+        quantized side is the primary, with fp16 staging created on demand.
+        Allocated at load and NEVER reallocated: CUDA graphs bake these addresses."""
+        kb, vb = self.kv_bits[i]
+        kvh = self.layer_num_kv_heads[i]
+        hd = self.layer_head_dims[i]
+        kq = torch.zeros(kv_storage_shape(self.batch_size, depth, kvh, hd, kb),
+                         dtype = kv_storage_dtype(kb), device = device).contiguous()
+        vq = torch.zeros(kv_storage_shape(self.batch_size, depth, kvh, hd, vb),
+                         dtype = kv_storage_dtype(vb), device = device).contiguous()
+        kss = kv_scale_shape(self.batch_size, depth, kvh, hd, kb)
+        vss = kv_scale_shape(self.batch_size, depth, kvh, hd, vb)
+        ks = torch.zeros(kss, dtype = torch.half, device = device).contiguous() if kss else None
+        vs = torch.zeros(vss, dtype = torch.half, device = device).contiguous() if vss else None
+        self.kv_i8[i] = (kq, vq, ks, vs)
+        self._kv_persist[i] = (kb == 16, vb == 16)
+        if kb == 16:
+            self.key_states[i] = kq
+        if vb == 16:
+            self.value_states[i] = vq
+
+    def _stage_sides(self, i: int) -> tuple:
+        """(stage_k, stage_v): which sides of layer i need transient fp16 staging."""
+        pk, pv = self._kv_persist.get(i, (True, True))
+        return (not pk, not pv)
 
     def _allocate_int8_shadow(self):
-        """INT8 PRIMARY tensors for full-attention layers (opt-in EXL2_KV_INT8).
-        Allocated at load and NEVER reallocated: CUDA graphs bake these addresses."""
-        self.kv_i8 = {}
-        if not getattr(self, "int8_primary", False):
-            return
+        """Quantized PRIMARY tensors for the full-attention layers. K and V are
+        allocated independently at their own precision. Allocated at load and
+        NEVER reallocated: CUDA graphs bake these addresses."""
         for i in range(self.num_hidden_layers):
             if self.is_swa_layer[i] or self.layer_num_kv_heads[i] <= 0:
                 continue
-            kvh = self.layer_num_kv_heads[i]
-            hd = self.layer_head_dims[i]
-            if hd not in (64, 128, 256, 512):
+            bits = self._layer_kv_bits(i)
+            if bits == (16, 16):
                 continue
+            self.kv_bits[i] = bits
             device = self.model.cache_map.get(i, self.fixed_device)
             depth = self.layer_shapes_wk[i][1]
-            ss = kv_i8_scale_shape(self.batch_size, depth, kvh, hd)
-            self.kv_i8[i] = (
-                torch.zeros((self.batch_size, depth, kvh, hd), dtype = torch.int8, device = device),
-                torch.zeros((self.batch_size, depth, kvh, hd), dtype = torch.int8, device = device),
-                torch.zeros(ss, dtype = torch.half, device = device),
-                torch.zeros(ss, dtype = torch.half, device = device),
-            )
+            self._alloc_quant_layer(i, depth, device)
 
     # ------------------------------------------------------------------ INT8-primary
     # fp16 prefill staging. The full-depth fp16 buffers live ONLY between
@@ -556,15 +811,38 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
     # quantized into kv_i8 by the attention write path, so the INT8 primary is
     # always consistent with the staging content at chunk boundaries.
 
+    def _staging_active(self) -> bool:
+        return bool(getattr(self, "int8_primary", False) or getattr(self, "swa_quant", False))
+
+    def _stage_depth(self, i: int, depth: int) -> int:
+        """Staging depth for one layer: the ring depth for sliding layers (the
+        ring is a fixed-size window, never the full context), else the requested
+        full-attention depth."""
+        return self.kv_state_size if self.is_swa_layer[i] else depth
+
+    def _stage_dequant(self, i: int, r: int, fill: int, seq: int, kdst, vdst):
+        """Restore staging rows [fill, seq) of layer i from the quantized primary.
+        A persistent fp16 side is its own source (the kernel's bits=16 path is a
+        straight copy), so mixed-precision layers restore only the quantized side
+        in practice."""
+        ki, vi, ks, vs = self.kv_i8[i]
+        kvh = self.layer_num_kv_heads[i]
+        hd = self.layer_head_dims[i]
+        kvq_dequant(ki[r], vi[r],
+                    ks[r] if ks is not None else None,
+                    vs[r] if vs is not None else None,
+                    kdst, vdst, fill, seq - fill, kvh, hd)
+
     def begin_prefill_staging(self, needed: int, row: int | None = None):
-        """Allocate (or grow) the fp16 prefill staging for full layers and fill
-        the prefix [0, current_seq_len) of the prefilled row(s) from the INT8
+        """Allocate (or grow) the fp16 prefill staging for the quantized sides and
+        fill the prefix [0, current_seq_len) of the prefilled row(s) from the
         primary (continuation prefill). `needed` = past_len + prompt_len (the
         depth this prefill will reach); staging is page-rounded and grow-only
-        within a prefill phase, so short prompts never pay full-depth VRAM."""
-        if not self.int8_primary:
+        within a prefill phase, so short prompts never pay full-depth VRAM.
+        Sliding-window rings are restored whole (they are small and their valid
+        frontier moves with every ring shift)."""
+        if not self._staging_active():
             return
-        from exllamav2.ext import exllamav2_ext as ext_c
         page = self.page_size
         # Coarse allocation grid: round the staging depth to a large stride so
         # consecutive continuation prefills (past_len grows every turn) REUSE the
@@ -587,36 +865,56 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         _grew = False
         with torch.inference_mode():
             for i in range(self.num_hidden_layers):
-                if self.is_swa_layer[i] or i not in self.kv_i8:
+                if i not in self.kv_i8:
+                    continue
+                stage_k, stage_v = self._stage_sides(i)
+                if not (stage_k or stage_v):
                     continue
                 _devs.add(self.kv_i8[i][0].device.index)
-                cur = self.key_states[i]
-                if cur is None or cur.shape[1] < depth:
-                    _grew = True
-                    device = self.model.cache_map.get(i, self.fixed_device)
-                    shape = (self.batch_size, depth) + tuple(self.layer_shapes_wk[i][2:])
-                    self.key_states[i] = torch.zeros(shape, dtype = self.dtype, device = device).contiguous()
-                    self.value_states[i] = torch.zeros(shape, dtype = self.dtype, device = device).contiguous()
+                idepth = self._stage_depth(i, depth)
+                device = self.model.cache_map.get(i, self.fixed_device)
+                kvh = self.layer_num_kv_heads[i]
+                hd = self.layer_head_dims[i]
+                shape = (self.batch_size, idepth, kvh, hd)
+                _fresh = False
+                if stage_k:
+                    cur = self.key_states[i]
+                    if cur is None or cur.shape[1] < idepth:
+                        _grew = True
+                        _fresh = True
+                        self.key_states[i] = torch.zeros(shape, dtype = self.dtype, device = device).contiguous()
+                if stage_v:
+                    cur = self.value_states[i]
+                    if cur is None or cur.shape[1] < idepth:
+                        _grew = True
+                        _fresh = True
+                        self.value_states[i] = torch.zeros(shape, dtype = self.dtype, device = device).contiguous()
+                if _fresh and not self.is_swa_layer[i]:
                     # Fresh buffer: EVERY active staging row lost its fp16 content;
-                    # the INT8 primary (committed per chunk) is the authoritative
-                    # prefix source -- restore all of them, not just this call's row
-                    # (a nested short-prompt prefill may grow the buffer mid-way
+                    # the primary (committed per chunk) is the authoritative prefix
+                    # source -- restore all of them, not just this call's row (a
+                    # nested short-prompt prefill may grow the buffer mid-way
                     # through another row's long prefill).
                     self._i8_stage_fill = [0] * self.batch_size
                     rows |= self._i8_stage_rows
-                ki, vi, ks, vs = self.kv_i8[i]
-                kvh, hd = ki.shape[2], ki.shape[3]
+                if self.is_swa_layer[i]:
+                    # Ring: restore the whole window once per staging allocation.
+                    # Its valid frontier moves with every shift, and the staging
+                    # ring shifts alongside the primary (shift_ring).
+                    if _fresh or 0 not in self._swa_stage_done:
+                        self._stage_dequant(i, 0, 0, idepth,
+                                            self.key_states[i][0], self.value_states[i][0])
+                        self._swa_stage_done.add(0)
+                    self._i8_stage_rows.add(0)
+                    continue
                 for r in rows:
-                    seq = self.seq_lens[r] if (row is not None and hasattr(self, "seq_lens")) \
-                        else self.current_seq_len
-                    seq = min(seq, depth)
+                    seq = self.current_seq_len
+                    seq = min(seq, idepth)
                     fill = self._i8_stage_fill[r]
                     if seq > fill:
-                        ext_c.kv_dequant(ki[r], vi[r], ks[r], vs[r],
-                                         self.key_states[i][r, fill:seq],
-                                         self.value_states[i][r, fill:seq],
-                                         fill, seq - fill, kvh, hd,
-                                         kv_i8_group(ks[r], hd))
+                        self._stage_dequant(i, r, fill, seq,
+                                            self.key_states[i][r, fill:seq],
+                                            self.value_states[i][r, fill:seq])
                     self._i8_stage_fill[r] = max(fill, seq)
                     self._i8_stage_rows.add(r)
         # The dequant runs on each device's CURRENT stream; the prefill attention
@@ -636,37 +934,59 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
 
     def _begin_prefill_staging_row(self, row: int, depth: int):
         """Allocate/grow ONE row's fp16 staging (width 1) and dequant-fill its
-        committed prefix from the INT8 primary. Independent per row: a grow only
-        re-fills this row, never disturbing another slot's active staging."""
-        from exllamav2.ext import exllamav2_ext as ext_c
+        committed prefix from the primary. Independent per row: a grow only
+        re-fills this row, never disturbing another slot's active staging.
+        A persistent fp16 side (mixed precision) uses a row view of its storage
+        instead of a staging allocation."""
         sk = self._i8_stage_k.setdefault(row, {})
         sv = self._i8_stage_v.setdefault(row, {})
         _devs = set()
         _grew = False
         with torch.inference_mode():
             for i in range(self.num_hidden_layers):
-                if self.is_swa_layer[i] or i not in self.kv_i8:
+                if i not in self.kv_i8:
+                    continue
+                stage_k, stage_v = self._stage_sides(i)
+                if not (stage_k or stage_v):
                     continue
                 _devs.add(self.kv_i8[i][0].device.index)
-                cur = sk.get(i)
-                if cur is None or cur.shape[1] < depth:
-                    _grew = True
-                    device = self.model.cache_map.get(i, self.fixed_device)
-                    shape = (1, depth) + tuple(self.layer_shapes_wk[i][2:])
-                    sk[i] = torch.zeros(shape, dtype = self.dtype, device = device).contiguous()
-                    sv[i] = torch.zeros(shape, dtype = self.dtype, device = device).contiguous()
-                    # Fresh buffer lost this row's fp16 content; INT8 primary is the
+                idepth = self._stage_depth(i, depth)
+                device = self.model.cache_map.get(i, self.fixed_device)
+                kvh = self.layer_num_kv_heads[i]
+                hd = self.layer_head_dims[i]
+                shape = (1, idepth, kvh, hd)
+                _fresh = False
+                if stage_k:
+                    cur = sk.get(i)
+                    if cur is None or cur.shape[1] < idepth:
+                        _grew = True
+                        _fresh = True
+                        sk[i] = torch.zeros(shape, dtype = self.dtype, device = device).contiguous()
+                else:
+                    sk[i] = self.key_states[i][row:row + 1]
+                if stage_v:
+                    cur = sv.get(i)
+                    if cur is None or cur.shape[1] < idepth:
+                        _grew = True
+                        _fresh = True
+                        sv[i] = torch.zeros(shape, dtype = self.dtype, device = device).contiguous()
+                else:
+                    sv[i] = self.value_states[i][row:row + 1]
+                if self.is_swa_layer[i]:
+                    if _fresh or row not in self._swa_stage_done:
+                        self._stage_dequant(i, row, 0, idepth, sk[i][0], sv[i][0])
+                        self._swa_stage_done.add(row)
+                    self._i8_stage_rows.add(row)
+                    continue
+                if _fresh:
+                    # Fresh buffer lost this row's fp16 content; the primary is the
                     # authoritative prefix source -- re-dequant from 0.
                     self._i8_stage_fill[row] = 0
-                ki, vi, ks, vs = self.kv_i8[i]
-                kvh, hd = ki.shape[2], ki.shape[3]
-                seq = min(self.seq_lens[row], depth)
+                seq = min(self.seq_lens[row], idepth)
                 fill = self._i8_stage_fill[row]
                 if seq > fill:
-                    ext_c.kv_dequant(ki[row], vi[row], ks[row], vs[row],
-                                     sk[i][0, fill:seq], sv[i][0, fill:seq],
-                                     fill, seq - fill, kvh, hd,
-                                     kv_i8_group(ks[row], hd))
+                    self._stage_dequant(i, row, fill, seq,
+                                        sk[i][0, fill:seq], sv[i][0, fill:seq])
                 self._i8_stage_fill[row] = max(fill, seq)
                 self._i8_stage_rows.add(row)
         for _d in _devs:
@@ -678,16 +998,18 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                     torch.cuda.empty_cache()
 
     def end_prefill_staging(self, row: int | None = None):
-        """Release the fp16 staging once no row is prefilling. The INT8 primary
-        already holds every committed row (per-chunk quantize), so this is a pure
-        free -- steady-state KV VRAM is INT8-only."""
-        if not self.int8_primary:
+        """Release the fp16 staging once no row is prefilling. The quantized
+        primary already holds every committed row (per-chunk quantize), so this is
+        a pure free -- steady-state KV VRAM is quantized-only. Persistent fp16
+        sides (mixed precision) are storage and are NEVER freed here."""
+        if not self._staging_active():
             return
         if row is not None:
             # Per-row staging: free just this row's buffers (other slots keep theirs).
             self._i8_stage_rows.discard(row)
             self._i8_stage_k.pop(row, None)
             self._i8_stage_v.pop(row, None)
+            self._swa_stage_done.discard(row)
             self._i8_stage_fill[row] = 0
             for _d in {t[0].device.index for t in self.kv_i8.values()}:
                 with torch.cuda.device(_d):
@@ -698,13 +1020,17 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
             # Whole-cache free (reset / close): drop every per-row staging buffer too.
             self._i8_stage_k.clear()
             self._i8_stage_v.clear()
+        self._swa_stage_done.clear()
         _devs = {t[0].device.index for t in self.kv_i8.values()}
         with torch.inference_mode():
             for i in range(self.num_hidden_layers):
-                if self.is_swa_layer[i] or i not in self.kv_i8:
+                if i not in self.kv_i8:
                     continue
-                self.key_states[i] = None
-                self.value_states[i] = None
+                stage_k, stage_v = self._stage_sides(i)
+                if stage_k:
+                    self.key_states[i] = None
+                if stage_v:
+                    self.value_states[i] = None
         self._i8_stage_fill = [0] * self.batch_size
         # Last staging row done: the full-depth fp16 buffers are freed. Return them
         # to the driver so the next prefill re-allocates at ITS depth instead of
@@ -715,22 +1041,22 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                 torch.cuda.empty_cache()
 
     def i8_staging_active(self, row: int | None = None) -> bool:
-        if not self.int8_primary:
+        if not self._staging_active():
             return False
         if row is not None:
             return row in self._i8_stage_rows
         return bool(self._i8_stage_rows)
 
     def get_kv_i8(self, layer_idx: int):
-        """Per-device INT8 primary tensors for one layer: a list aligned with the
-        TP split (one element per rank cache). None when the layer has no INT8
-        storage (SWA ring or fp16 mode)."""
+        """Per-device quantized primary tensors for one layer: a list aligned with
+        the TP split (one element per rank cache). None when the layer has no
+        quantized storage (fp16 mode). Each side carries its own precision."""
         return [self.kv_i8.get(layer_idx)]
 
     def note_i8_fill(self, row: int, end: int):
         """The attention write path quantized staging rows [.., end) into the
-        INT8 primary -- advance the row's valid fp16 staging frontier."""
-        if self.int8_primary and end > self._i8_stage_fill[row]:
+        primary -- advance the row's valid fp16 staging frontier."""
+        if self._staging_active() and end > self._i8_stage_fill[row]:
             self._i8_stage_fill[row] = end
 
     def _allocate_rings(self):
@@ -740,6 +1066,15 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                 continue
 
             device = self.model.cache_map.get(i, self.fixed_device)
+            bits = self._layer_kv_bits(i)
+            if bits != (16, 16):
+                # Quantized ring: the packed stripe IS the storage. A fp16 side
+                # is published as key_states/value_states; a quantized side's
+                # fp16 ring exists only as transient prefill staging.
+                self.kv_bits[i] = bits
+                self._alloc_quant_layer(i, self.kv_state_size, device)
+                continue
+
             kvh = self.layer_num_kv_heads[i]
             hd = self.layer_head_dims[i]
 
@@ -770,7 +1105,17 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                 self.key_states[k] = None
                 self.value_states[k] = None
 
-            if self.is_swa_layer[k]:
+            bits = self._layer_kv_bits(k)
+            if bits != (16, 16):
+                # Quantized primary: the packed tensors ARE the storage. Keep
+                # existing ones (graph-baked addresses) unless the layer moved.
+                if k in self.kv_i8 and str(self.kv_i8[k][0].device) == str(v):
+                    continue
+                depth = self.kv_state_size if self.is_swa_layer[k] \
+                    else self.layer_shapes_wk[k][1]
+                self.kv_bits[k] = bits
+                self._alloc_quant_layer(k, depth, v)
+            elif self.is_swa_layer[k]:
                 kvh = self.layer_num_kv_heads[k]
                 hd = self.layer_head_dims[k]
                 self.key_states[k] = torch.zeros(
@@ -781,23 +1126,6 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                     (self.batch_size, self.kv_state_size, kvh, hd),
                     dtype = self.dtype, device = v
                 ).contiguous()
-            elif getattr(self, "int8_primary", False) \
-                    and self.layer_head_dims[k] in (64, 128, 256, 512):
-                # INT8 primary: no full-depth fp16 buffer; the INT8 tensors are
-                # the storage. Keep existing ones (graph-baked addresses) unless
-                # the layer moved device.
-                if k in self.kv_i8 and str(self.kv_i8[k][0].device) == str(v):
-                    continue
-                kvh = self.layer_num_kv_heads[k]
-                hd = self.layer_head_dims[k]
-                depth = self.layer_shapes_wk[k][1]
-                ss = kv_i8_scale_shape(self.batch_size, depth, kvh, hd)
-                self.kv_i8[k] = (
-                    torch.zeros((self.batch_size, depth, kvh, hd), dtype = torch.int8, device = v),
-                    torch.zeros((self.batch_size, depth, kvh, hd), dtype = torch.int8, device = v),
-                    torch.zeros(ss, dtype = torch.half, device = v),
-                    torch.zeros(ss, dtype = torch.half, device = v),
-                )
             else:
                 self.key_states[k] = torch.zeros(
                     self.layer_shapes_wk[k], dtype = self.dtype, device = v
@@ -810,12 +1138,14 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         """Allocate full-length KV storage for the non-sliding layers only.
         INT8-primary mode: the INT8 tensors ARE the storage (fp16 stays None
         until prefill staging); fp16 mode: full-depth fp16 buffers as before."""
-        if getattr(self, "int8_primary", False):
+        if getattr(self, "int8_primary", False) or getattr(self, "swa_quant", False):
             self._allocate_int8_shadow()
         for i in range(self.num_hidden_layers):
             if self.is_swa_layer[i]:
                 continue
-            if getattr(self, "int8_primary", False) and i in self.kv_i8:
+            if i in self.kv_i8:
+                # Quantized primary (or a mixed layer whose fp16 side was already
+                # published by _alloc_quant_layer).
                 continue
             device = self.model.cache_map.get(i, self.fixed_device)
             kvh = self.layer_num_kv_heads[i]
@@ -829,19 +1159,39 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
 
     def all_tensors(self):
         ts = [t for t in self.key_states + self.value_states if t is not None]
+        seen = {id(t) for t in ts}
         for pair in self.kv_i8.values():
-            ts += list(pair)
+            for t in pair:
+                if t is not None and id(t) not in seen:
+                    seen.add(id(t))
+                    ts.append(t)
         return ts
 
     def reset(self):
         self.current_seq_len = 0
         self.window_beg = 0
-        if getattr(self, "int8_primary", False):
+        if self._staging_active():
             self.end_prefill_staging()
 
     def ring_size(self, layer_idx: int) -> int:
         """Number of tokens the ring for this layer can hold (0 for full-attention layers)."""
         return self.kv_state_size if self.is_swa_layer[layer_idx] else 0
+
+    def _ring_shift_tensors(self, layer_idx: int) -> list:
+        """Every tensor that participates in a ring shift: the quantized primary
+        (packed stripes + scales) and any fp16 staging ring. A persistent fp16
+        side IS the primary tensor, so it is listed only once. Packing lives on
+        the last dim, so a token-axis shift is a plain copy at any precision."""
+        out = []
+        pair = self.kv_i8.get(layer_idx)
+        if pair is not None:
+            out += [t for t in pair if t is not None]
+        k, v = self.key_states[layer_idx], self.value_states[layer_idx]
+        if k is not None and (pair is None or k is not pair[0]):
+            out.append(k)
+        if v is not None and (pair is None or v is not pair[1]):
+            out.append(v)
+        return out
 
     @torch.inference_mode()
     def shift_ring(self, layer_idx: int, shift_tokens: int):
@@ -863,12 +1213,9 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         assert shift_tokens < self.kv_state_size, \
             f"Cannot shift the ring by {shift_tokens} of {self.kv_state_size} tokens"
 
-        k = self.key_states[layer_idx]
-        v = self.value_states[layer_idx]
-
         n = self.kv_state_size
-        k[:, :n - shift_tokens].copy_(k[:, shift_tokens:].clone())
-        v[:, :n - shift_tokens].copy_(v[:, shift_tokens:].clone())
+        for t in self._ring_shift_tensors(layer_idx):
+            t[:, :n - shift_tokens].copy_(t[:, shift_tokens:].clone())
 
     @torch.inference_mode()
     def shift_ring_row(self, layer_idx: int, row: int, shift_tokens: int):
@@ -886,12 +1233,10 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         assert shift_tokens < self.kv_state_size, \
             f"Cannot shift the ring by {shift_tokens} of {self.kv_state_size} tokens"
 
-        k = self.key_states[layer_idx][row]
-        v = self.value_states[layer_idx][row]
-
         n = self.kv_state_size
-        k[:n - shift_tokens].copy_(k[shift_tokens:].clone())
-        v[:n - shift_tokens].copy_(v[shift_tokens:].clone())
+        for t in self._ring_shift_tensors(layer_idx):
+            t = t[row]
+            t[:n - shift_tokens].copy_(t[shift_tokens:].clone())
 
     @torch.inference_mode()
     def reset_rings(self):
@@ -899,21 +1244,18 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         for i in range(self.num_hidden_layers):
             if not self.is_swa_layer[i]:
                 continue
-            if self.key_states[i] is not None:
-                self.key_states[i].zero_()
-                self.value_states[i].zero_()
+            for t in self._ring_shift_tensors(i):
+                t.zero_()
 
     def footprint(self):
 
         # Sum actual per-layer tensor sizes rather than assuming a uniform shape.
         # PLAN.md §4.3 Phase 3A item 3.
         fp = []
-        for layer in self.key_states + self.value_states:
-            if layer is None:
-                continue
+        for layer in self.all_tensors():
             dev = layer.device.index
             while len(fp) <= dev: fp.append(0)
-            fp[dev] += layer.numel() * 2
+            fp[dev] += layer.numel() * layer.element_size()
         return fp
 
     def clone(self):
@@ -930,12 +1272,13 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         Full-cache roll for the non-paged path. SWA layers are rolled by one token like the rest, but
         the paged path must NOT use this for the ring: the ring needs a page-granular shift and its own
         position bookkeeping. PLAN.md §8 trap 15.
+
+        In-place on every storage tensor (packed primary, scales, fp16 staging):
+        replacing a quantized primary would free an address a captured graph baked.
         """
         for i in range(self.num_hidden_layers):
-            if self.key_states[i] is None:
-                continue
-            self.key_states[i] = torch.roll(self.key_states[i], shifts = -1, dims = 1)
-            self.value_states[i] = torch.roll(self.value_states[i], shifts = -1, dims = 1)
+            for t in self._ring_shift_tensors(i):
+                t.copy_(torch.roll(t, shifts = -1, dims = 1))
         self.current_seq_len -= 1
 
 
@@ -2037,10 +2380,12 @@ class _RowCacheView(ExLlamaV2CacheBase):
 
     @property
     def kv_i8(self):
-        # Row-narrowed INT8 primary: the eager row-view paths (prefill chunks,
+        # Row-narrowed quantized primary: the eager row-view paths (prefill chunks,
         # heal decode) address row 0 of their (narrowed) tensors, which must be
-        # this slot's physical row -- same contract as key_states above.
-        return {l: tuple(t[self._row:self._row + 1] for t in pair)
+        # this slot's physical row -- same contract as key_states above. A fp16
+        # side has no scale tensor (None passes through).
+        return {l: tuple(t[self._row:self._row + 1] if t is not None else None
+                         for t in pair)
                 for l, pair in self._rc.kv_i8.items()}
 
     # Hybrid GDN recurrent state: narrow each per-layer tensor to this slot so the
@@ -2081,7 +2426,8 @@ class _RowCacheView(ExLlamaV2CacheBase):
         pair = self._rc.kv_i8.get(layer_idx)
         if pair is None:
             return [None]
-        return [tuple(t[self._row:self._row + 1] for t in pair)]
+        return [tuple(t[self._row:self._row + 1] if t is not None else None
+                      for t in pair)]
 
     def note_i8_fill(self, row, end):
         self._rc.note_i8_fill(self._row, end)
@@ -2309,6 +2655,17 @@ class ExLlamaV2Cache_TP(ExLlamaV2CacheBase):
     @property
     def int8_shadow(self):
         return self.int8_primary
+
+    @property
+    def swa_quant(self):
+        return any(getattr(c, "swa_quant", False) for c in self.caches if c is not None)
+
+    @property
+    def kv_bits(self):
+        for c in self.caches:
+            if c is not None:
+                return getattr(c, "kv_bits", {})
+        return {}
 
     def get_kv_i8(self, layer_idx: int):
         return [c.kv_i8.get(layer_idx) if c is not None else None for c in self.caches]
