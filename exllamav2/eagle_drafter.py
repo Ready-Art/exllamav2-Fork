@@ -1421,7 +1421,24 @@ class EagleMistralDrafter:
             page = self.page_size
             ws = attn_backend.FlashInferPaged._get_workspace(dev)
 
+            # FI fa2 paged DECODE only dispatches GQA group sizes {1,2,3,4,6,8,16};
+            # Mistral nq96/nkv8 (ratio 12) crashes "Unsupported group_size: 12" and
+            # aborts the whole draft-graph capture -> eager fallback (big perf loss).
+            # paged PREFILL has no group-size dispatch (serves any ratio), so for fp16
+            # own-KV with an unsupported ratio capture q_len=1-per-row PREFILL wrappers
+            # instead of decode wrappers. INT8 own-KV uses the custom int8_decode kernel
+            # (generic GQA) and is unaffected.
+            _gqa_ok = (self.nq % self.nkv == 0) and (self.nq // self.nkv) in (1, 2, 3, 4, 6, 8, 16)
+            _pf_attn = (not self._int8_kv) and not _gqa_ok
+
             def mk_wrap():
+                if _pf_attn:
+                    return flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+                        ws, "NHD", use_cuda_graph=True, backend="fa2",
+                        qo_indptr_buffer=torch.arange(B + 1, dtype=torch.int32, device=dev),
+                        paged_kv_indptr_buffer=torch.zeros(B + 1, dtype=torch.int32, device=dev),
+                        paged_kv_indices_buffer=torch.empty(B * self.npages, dtype=torch.int32, device=dev),
+                        paged_kv_last_page_len_buffer=torch.zeros(B, dtype=torch.int32, device=dev))
                 return flashinfer.BatchDecodeWithPagedKVCacheWrapper(
                     ws, "NHD", use_cuda_graph=True, backend="fa2",
                     paged_kv_indptr_buffer=torch.zeros(B + 1, dtype=torch.int32, device=dev),
@@ -1572,6 +1589,21 @@ class EagleMistralDrafter:
             indices.extend(range(base, base + pv))
             indptr.append(indptr[-1] + pv)
             lpl.append(ln - (pv - 1) * self.page_size)
+        if type(wrap).__name__ == "BatchPrefillWithPagedKVCacheWrapper":
+            # q_len=1 per row (decode-shaped) via the prefill kernel, which serves
+            # any GQA ratio (fa2 decode does not support group 12). qo_indptr is
+            # static [0,1,...,B]; causal=True is trivial at q_len=1.
+            wrap.plan(
+                qo_indptr=torch.arange(B + 1, dtype=torch.int32, device=self.device),
+                paged_kv_indptr=torch.tensor(indptr, dtype=torch.int32, device=self.device),
+                paged_kv_indices=torch.tensor(indices, dtype=torch.int32, device=self.device),
+                paged_kv_last_page_len=torch.tensor(lpl, dtype=torch.int32, device=self.device),
+                num_qo_heads=self.nq, num_kv_heads=self.nkv,
+                head_dim_qk=self.hd, head_dim_vo=self.hd,
+                page_size=self.page_size, causal=True, pos_encoding_mode="NONE",
+                logits_soft_cap=None, sm_scale=self.hd ** -0.5,
+                q_data_type=torch.half, kv_data_type=torch.half)
+            return
         wrap.plan(
             indptr=torch.tensor(indptr, dtype=torch.int32, device=self.device),
             indices=torch.tensor(indices, dtype=torch.int32, device=self.device),
