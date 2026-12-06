@@ -718,6 +718,14 @@ class EagleMistralDrafter:
         indices = torch.arange(pv, dtype=torch.int32, device=self.device)
         lpl = torch.tensor([kv_len - (pv - 1) * self.page_size], dtype=torch.int32, device=self.device)
         if T == 1:
+            # FI's fa2 paged DECODE dispatches GQA group sizes {1,2,3,4,6,8,16} only
+            # (DISPATCH_GQA_GROUP_SIZE, decode.cuh); Mistral's nq96/nkv8 (ratio 12)
+            # raises "Unsupported group_size: 12". Guard ONLY the decode -- the torch
+            # fallback materializes an O(T*kv_len*hd) fp32 broadcast that OOMs on
+            # prefill chunks, so T>1 must stay on FI paged-PREFILL below (prefill.cuh
+            # has no group_size dispatch; it serves any GQA ratio).
+            if self.nq % self.nkv or (self.nq // self.nkv) not in (1, 2, 3, 4, 6, 8, 16):
+                return self._attn_own_kv_torch(l, q, kv_len)
             self._fi_decode.plan(
                 indptr=indptr, indices=indices, last_page_len=lpl,
                 num_qo_heads=self.nq, num_kv_heads=self.nkv, head_dim=self.hd,
@@ -725,6 +733,8 @@ class EagleMistralDrafter:
                 logits_soft_cap=None, sm_scale=self.hd ** -0.5,
                 q_data_type=torch.half, kv_data_type=torch.half)
             return self._fi_decode.run(q.view(B, self.nq, self.hd), (kp, vp)).view(B, T, self.nq, self.hd)
+        # T>1 prefill/commit: FI paged-prefill serves any GQA ratio (no decode-style
+        # group_size dispatch). Never route this to the quadratic torch fallback.
         qo_indptr = torch.tensor([0, T], dtype=torch.int32, device=self.device)
         self._fi_prefill.plan(
             qo_indptr=qo_indptr,
@@ -759,7 +769,11 @@ class EagleMistralDrafter:
         """Batched T=1 decode over all rows' layer-l pages."""
         B = q.shape[0]
         from exllamav2 import attn_backend
-        if not attn_backend.has_flashinfer:
+        # Same decode-only GQA guard as _attn_own_kv (FI fa2 decode group sizes
+        # {1,2,3,4,6,8,16}). T=1 per-row torch fallback here is memory-safe (no
+        # T-broadcast); prefill never routes through this batched-decode path.
+        if not attn_backend.has_flashinfer or self.nq % self.nkv \
+                or (self.nq // self.nkv) not in (1, 2, 3, 4, 6, 8, 16):
             outs = [self._attn_own_kv_torch(l, q[bi].view(1, 1, self.nq, self.hd),
                                             kv_lens[bi], row=bi)[0, 0]
                     for bi in range(B)]

@@ -8,7 +8,7 @@ from exllamav2.rmsnorm import ExLlamaV2RMSNorm
 from exllamav2.layernorm import ExLlamaV2LayerNorm
 from exllamav2.headnorm import ExLlamaV2HeadNorm
 from exllamav2.linear import ExLlamaV2Linear
-from exllamav2.cache import ExLlamaV2CacheBase, ExLlamaV2Cache_SWA
+from exllamav2.cache import ExLlamaV2CacheBase, ExLlamaV2Cache_SWA, kv_i8_group
 from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
 from exllamav2.lora import ExLlamaV2Lora
 from exllamav2.architecture import RopeStyle
@@ -2342,7 +2342,8 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                                 k[idx].shape[2], self.head_dim,
                                 self.model.tp_context.row_map_tp.get(
                                     dev, self.model.tp_context.row_map
-                                )
+                                ),
+                                kv_i8_group(_ks, self.head_dim)
                             )
                         else:
                             ext_c.kv_write(
@@ -2594,7 +2595,8 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                                     k[idx], v[idx], _ki, _vi, _ks, _vs,
                                     torch.tensor(_pos_list, dtype = torch.int32, device = dev),
                                     batch_size, q_len, k[idx].shape[2], self.head_dim,
-                                    torch.tensor(_r_list, dtype = torch.int32, device = dev)
+                                    torch.tensor(_r_list, dtype = torch.int32, device = dev),
+                                    kv_i8_group(_ks, self.head_dim)
                                 )
                             _drop = 0
                             cache_a = max(0, _max_end - q_len)
@@ -2621,7 +2623,8 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                                     _ki, _vi, _ks, _vs,
                                     torch.tensor([cache_a], dtype = torch.int32, device = dev),
                                     batch_size, q_len - _drop, k[idx].shape[2], self.head_dim,
-                                    none_tensor
+                                    none_tensor,
+                                    kv_i8_group(_ks, self.head_dim)
                                 )
                                 if cache.i8_staging_active():
                                     k_cache[idx][:batch_size, cache_a:cache_b, :, :].copy_(
@@ -3224,7 +3227,8 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         ext_c.int8_attn_fast(q.view(batch_size, nq, hd).contiguous(), ki, vi, ks, vs,
                              o, po, pl, kv_len_dev, batch_size, 1, nq, nkv, splits,
                              self.scaling, hd,
-                             row_map if row_map is not None else none_tensor)
+                             row_map if row_map is not None else none_tensor,
+                             kv_i8_group(ks, hd))
         return o.view(batch_size, 1, nq * hd)
 
     def _attn_int8_verify(self, q, dev, batch_size, q_len, kv_len_dev, i8pair, row_map = None):
@@ -3273,15 +3277,20 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         _tc512 = hd == 512 and _nq_rt in (16, 32)
         _tc128 = hd == 128 and _nq_rt in (16, 32, 48)
         _tc = _tc512 or _tc128
-        if _tc and os.environ.get("EXL2_INT8_FA2", "1") != "0":
+        # Per-group KV scales: FA2 dequantizes whole 16-dim k-steps with one scale,
+        # so it serves group_size 0 or a multiple of 16; the HMMA kernel is per-head
+        # only. Any other granularity falls to the warp kernel (per-lane group index).
+        _g = kv_i8_group(ks, hd)
+        _fa2_ok = (_g == 0 or _g % 16 == 0)
+        if _tc and _fa2_ok and os.environ.get("EXL2_INT8_FA2", "1") != "0":
             ext_c.int8_attn_fa2(_qc, ki, vi, ks, vs, o, po, pl, kv_len_dev,
-                                batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm)
-        elif _tc512 and os.environ.get("EXL2_INT8_HMMA", "1") != "0":
+                                batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm, _g)
+        elif _tc512 and _g == 0 and os.environ.get("EXL2_INT8_HMMA", "1") != "0":
             ext_c.int8_attn_hmma(_qc, ki, vi, ks, vs, o, po, pl, kv_len_dev,
                                  batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm)
         else:
             ext_c.int8_attn_fast(_qc, ki, vi, ks, vs, o, po, pl, kv_len_dev,
-                                 batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm)
+                                 batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm, _g)
         return o.view(batch_size, q_len, nq * hd)
 
     def _attn_verify_split(self, q, k_cache, v_cache, q_len, dev):

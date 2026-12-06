@@ -20,9 +20,15 @@
 // the full S tile). K/V stream as INT8 through double-buffered cp.async tiles and
 // are dequantized to half in registers at fragment-load time.
 //
-// Graph-safe and numerically identical in scheme to int8_attn_fast: per-(token,head)
-// fp16 scales, exp2 online softmax, unnormalized fp32 partials + (m,l) merged by
-// int8_merge_cuda. Per-row causal frontier kv_len_dev[b] - q_len + r + 1.
+// Graph-safe and numerically identical in scheme to int8_attn_fast: fp16 scales
+// (per-(token,head) when group_size==0, else per-(token,head,group) along head_dim),
+// exp2 online softmax, unnormalized fp32 partials + (m,l) merged by int8_merge_cuda.
+// Per-row causal frontier kv_len_dev[b] - q_len + r + 1.
+//
+// Per-group scales (group_size>0, a multiple of 16 dividing HD): the scale smem
+// tiles hold ng=HD/group_size halves per key instead of one. QK reads the scale of
+// the group owning each 16-dim k-step; PV reads the group owning each warp's HD
+// column tile. group_size==0 reduces every index to the legacy per-head layout.
 
 #define FA2_NW 4
 #define FA2_TK 32
@@ -80,13 +86,15 @@ int8_attn_fa2_kernel(
     const int* __restrict__ kv_len_dev,
     const int* __restrict__ row_map,
     int depth, int q_len, int num_qo_heads, int num_kv_heads,
-    int num_splits, int batch_size, float scale_log2e)
+    int num_splits, int batch_size, float scale_log2e, int group_size)
 {
     constexpr int HPW = HD / FA2_NW;       // HD cols per warp in PV
     constexpr int MT = NQ / 16;            // mma M-tiles
     constexpr int NT = HPW / 8;            // PV n-tiles per warp
     constexpr int KS = HD / 16;            // QK k-steps
     constexpr int ROWS_PER_WARP = NQ / FA2_NW;
+    const int ng = group_size > 0 ? HD / group_size : 1;   // scale groups per head
+    const int ksg = group_size > 0 ? group_size / 16 : KS; // QK k-steps per group
 
     // sm86 caps a block at 101376 B. K double-buffered, V single (prefetched at the
     // top of the tile, waited on before PV). hd128 fits with room to spare.
@@ -101,8 +109,8 @@ int8_attn_fa2_kernel(
     float*  l_part = m_part + FA2_NW * NQ;
     float*  m_new = l_part + FA2_NW * NQ;
     float*  alpha = m_new + NQ;
-    half*   ks_s = (half*)(alpha + NQ);                              // 2 * TK (double buffered)
-    half*   vs_s = ks_s + 2 * FA2_TK;
+    half*   ks_s = (half*)(alpha + NQ);                              // 2 * TK * ng (double buffered)
+    half*   vs_s = ks_s + 2 * FA2_TK * ng;                           // TK * ng
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -129,8 +137,9 @@ int8_attn_fa2_kernel(
     const long kstride = (long)num_kv_heads * HD;
     const int8_t* kbase = k_i8 + ((long)br * depth) * kstride + (long)kvh * HD;
     const int8_t* vbase = v_i8 + ((long)br * depth) * kstride + (long)kvh * HD;
-    const half* skbase = k_scale + (long)br * depth * num_kv_heads + kvh;
-    const half* svbase = v_scale + (long)br * depth * num_kv_heads + kvh;
+    const long sstride = (long)num_kv_heads * ng;
+    const half* skbase = k_scale + ((long)br * depth * num_kv_heads + kvh) * ng;
+    const half* svbase = v_scale + ((long)br * depth * num_kv_heads + kvh) * ng;
 
     // ---- Q into smem (row qi = h*q_len + r within this kv head's GQA group) ----
     {
@@ -182,10 +191,11 @@ int8_attn_fa2_kernel(
             long g = (long)(key0 + (ok ? kk : 0)) * kstride + off;
             fa2_cp16(Ks + buf * FA2_TK * HD + kk * HD + off, kbase + g, ok);
         }
-        if (tid < FA2_TK)
+        for (int i = tid; i < FA2_TK * ng; i += FA2_NW * 32)
         {
-            bool ok = tid < nu;
-            ks_s[buf * FA2_TK + tid] = ok ? skbase[(long)(key0 + tid) * num_kv_heads] : __float2half(0.0f);
+            int kk = i / ng, gr = i - kk * ng;
+            bool ok = kk < nu;
+            ks_s[buf * FA2_TK * ng + i] = ok ? skbase[(long)(key0 + kk) * sstride + gr] : __float2half(0.0f);
         }
     };
     auto issue_v = [&](int t)
@@ -200,10 +210,11 @@ int8_attn_fa2_kernel(
             long g = (long)(key0 + (ok ? kk : 0)) * kstride + off;
             fa2_cp16(Vs + kk * HD + off, vbase + g, ok);
         }
-        if (tid < FA2_TK)
+        for (int i = tid; i < FA2_TK * ng; i += FA2_NW * 32)
         {
-            bool ok = tid < nu;
-            vs_s[tid] = ok ? svbase[(long)(key0 + tid) * num_kv_heads] : __float2half(0.0f);
+            int kk = i / ng, gr = i - kk * ng;
+            bool ok = kk < nu;
+            vs_s[i] = ok ? svbase[(long)(key0 + kk) * sstride + gr] : __float2half(0.0f);
         }
     };
 
@@ -231,11 +242,11 @@ int8_attn_fa2_kernel(
             for (int i = 0; i < 4; i++) s[mt][i] = 0.0f;
 
         const int kw = warp * FA2_KPW + gid;      // key index within the tile
-        const half2 ksc = __half2half2(ks_s[buf * FA2_TK + kw]);
         #pragma unroll
         for (int ks = 0; ks < KS; ks++)
         {
             const int hd0 = ks * 16 + tig * 2;
+            const half2 ksc = __half2half2(ks_s[buf * FA2_TK * ng + kw * ng + ks / ksg]);
             const int8_t* kp = Kt + kw * HD + hd0;
             unsigned b0 = fa2_deq2(kp[0], kp[1], ksc);
             unsigned b1 = fa2_deq2(kp[8], kp[9], ksc);
@@ -352,14 +363,15 @@ int8_attn_fa2_kernel(
         for (int ks = 0; ks < FA2_TK / 16; ks++)
         {
             const int k0 = ks * 16 + tig * 2;
-            const half sv0 = vs_s[k0];
-            const half sv1 = vs_s[k0 + 1];
-            const half sv8 = vs_s[k0 + 8];
-            const half sv9 = vs_s[k0 + 9];
             #pragma unroll
             for (int nt = 0; nt < NT; nt++)
             {
                 const int hd = hdw + nt * 8 + gid;
+                const int vg = group_size > 0 ? hd / group_size : 0;
+                const half sv0 = vs_s[k0 * ng + vg];
+                const half sv1 = vs_s[(k0 + 1) * ng + vg];
+                const half sv8 = vs_s[(k0 + 8) * ng + vg];
+                const half sv9 = vs_s[(k0 + 9) * ng + vg];
                 unsigned b0 = fa2_h2i(__hmul(__int2half_rn(Vt[k0 * HD + hd]), sv0),
                                       __hmul(__int2half_rn(Vt[(k0 + 1) * HD + hd]), sv1));
                 unsigned b1 = fa2_h2i(__hmul(__int2half_rn(Vt[(k0 + 8) * HD + hd]), sv8),
@@ -417,27 +429,35 @@ template <int NQ, int HD>
 static void launch_fa2(
     const half* q, const int8_t* k8, const int8_t* v8, const half* ks, const half* vs,
     float* po, float* pl, const int* kvl, const int* row_map,
-    int depth, int qlen, int nq, int nkv, int splits, int B, float sc, cudaStream_t stream)
+    int depth, int qlen, int nq, int nkv, int splits, int B, float sc, int group_size,
+    cudaStream_t stream)
 {
-    constexpr int smem = 2 * FA2_TK * HD                  // K int8, double buffered
-                       + FA2_TK * HD                      // V int8, single (prefetched)
-                       + NQ * HD * 2                      // Q half
-                       + NQ * FA2_TK * 2                  // P half
-                       + NQ * 4 * 4                       // m_run, l_run, m_new, alpha
-                       + FA2_NW * NQ * 4 * 2              // m_part, l_part
-                       + 2 * FA2_TK * 2                   // k scales, double buffered
-                       + FA2_TK * 2;                      // v scales, single
-    static_assert(smem <= 101376, "sm86 per-block shared memory optin limit");
+    const int ng = group_size > 0 ? HD / group_size : 1;
+    const int smem = 2 * FA2_TK * HD                      // K int8, double buffered
+                   + FA2_TK * HD                          // V int8, single (prefetched)
+                   + NQ * HD * 2                          // Q half
+                   + NQ * FA2_TK * 2                      // P half
+                   + NQ * 4 * 4                           // m_run, l_run, m_new, alpha
+                   + FA2_NW * NQ * 4 * 2                  // m_part, l_part
+                   + 2 * FA2_TK * ng * 2                  // k scales, double buffered
+                   + FA2_TK * ng * 2;                     // v scales, single
+    // Worst case is the finest group (16 dims -> ng = HD/16); the opt-in attribute
+    // is set once at that ceiling so any runtime group_size launch fits.
+    constexpr int smem_max = 2 * FA2_TK * HD + FA2_TK * HD + NQ * HD * 2
+                           + NQ * FA2_TK * 2 + NQ * 4 * 4 + FA2_NW * NQ * 4 * 2
+                           + 2 * FA2_TK * (HD / 16) * 2 + FA2_TK * (HD / 16) * 2;
+    static_assert(smem_max <= 101376, "sm86 per-block shared memory optin limit");
     static bool attr_set = false;
     if (!attr_set)
     {
         cudaFuncSetAttribute(int8_attn_fa2_kernel<NQ, HD>,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem_max);
         attr_set = true;
     }
     int total = nkv * splits * B;
     int8_attn_fa2_kernel<NQ, HD><<<total, FA2_NW * 32, smem, stream>>>(
-        q, k8, v8, ks, vs, po, pl, kvl, row_map, depth, qlen, nq, nkv, splits, B, sc);
+        q, k8, v8, ks, vs, po, pl, kvl, row_map, depth, qlen, nq, nkv, splits, B, sc,
+        group_size);
 }
 
 void int8_attn_fa2_cuda(
@@ -445,19 +465,24 @@ void int8_attn_fa2_cuda(
     const half* k_scale, const half* v_scale, half* o,
     float* po, float* pl, const int* kv_len_dev, const int* row_map,
     int depth, int batch_size, int q_len, int num_qo_heads, int num_kv_heads,
-    int num_splits, float sm_scale, int head_dim, cudaStream_t stream)
+    int num_splits, float sm_scale, int head_dim, int group_size, cudaStream_t stream)
 {
     if (num_kv_heads <= 0 || num_qo_heads % num_kv_heads != 0) return;
     if (head_dim != 512 && head_dim != 128) return;
     int group = num_qo_heads / num_kv_heads;
     int nq_rt = group * q_len;
     if (nq_rt % 16 != 0) return;   // unsupported geometry -- caller falls back
+    // Per-group scales: the QK phase dequantizes whole 16-dim k-steps with one
+    // scale, so the group must be a multiple of 16 dividing head_dim. Anything
+    // else -> no-op, caller falls back to int8_attn_fast (per-lane group index).
+    if (group_size <= 0 || group_size >= head_dim) group_size = 0;
+    if (group_size > 0 && (head_dim % group_size != 0 || group_size % 16 != 0)) return;
     float scale_log2e = sm_scale * 1.4426950408889634f;
 
 #define FA2_LAUNCH(NQV, HDV) \
     launch_fa2<NQV, HDV>(q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map, \
                          depth, q_len, num_qo_heads, num_kv_heads, num_splits, batch_size, \
-                         scale_log2e, stream)
+                         scale_log2e, group_size, stream)
     if (head_dim == 512)
     {
         if (nq_rt == 16) FA2_LAUNCH(16, 512);

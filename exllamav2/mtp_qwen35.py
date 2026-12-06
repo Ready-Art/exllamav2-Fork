@@ -158,6 +158,15 @@ class Qwen35MTPDrafter:
         self._int8_w = self._w_mode == "int8"
         self._int4_w = self._w_mode == "int4"
         self._int8_kv = os.environ.get("EXL2_MTP_INT8_KV", "0") != "0"
+        # Per-group INT8 KV along head_dim (EXL2_MTP_KV_GROUP, default 0 = legacy
+        # per-(token,head)). Same granularity fix as the target's EXL2_KV_INT8_GROUP
+        # and EAGLE's EXL2_EAGLE_KV_GROUP: one scale per group of dims keeps
+        # outlier-heavy K/V rows accurate instead of coarsely quantized under a
+        # single hd-wide scale. Requires hd % group == 0.
+        self._kv_group = int(os.environ.get("EXL2_MTP_KV_GROUP", "0"))
+        if self._kv_group <= 0 or self._kv_group >= self.hd or self.hd % self._kv_group:
+            self._kv_group = 0
+        self._kv_ng = self.hd // self._kv_group if self._kv_group else 1
         self._w8 = {}
         self._w4 = {}
 
@@ -224,8 +233,13 @@ class Qwen35MTPDrafter:
                 self.k_cache = self.v_cache = None
                 self.k8 = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.int8, device=self.device)
                 self.v8 = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd), dtype=torch.int8, device=self.device)
-                self.ks = torch.zeros((max_batch, self.max_seq_len, self.nkv), dtype=torch.half, device=self.device)
-                self.vs = torch.zeros((max_batch, self.max_seq_len, self.nkv), dtype=torch.half, device=self.device)
+                _ss = (max_batch, self.max_seq_len, self.nkv, self._kv_ng) if self._kv_group \
+                    else (max_batch, self.max_seq_len, self.nkv)
+                self.ks = torch.zeros(_ss, dtype=torch.half, device=self.device)
+                self.vs = torch.zeros(_ss, dtype=torch.half, device=self.device)
+                if self._kv_group:
+                    print(f"[mtp-builtin] per-group own-KV scales: "
+                          f"EXL2_MTP_KV_GROUP={self._kv_group}", flush=True)
                 self._i8_kvl = torch.zeros((max_batch,), dtype=torch.int32, device=self.device)
                 splits = max(8, min(256, self.max_seq_len // 512))
                 self._i8_splits = splits
@@ -442,7 +456,7 @@ class Qwen35MTPDrafter:
         ext_c.int8_decode(q.contiguous(), k8, v8, ks, vs, o,
                           self._i8_po[:B], self._i8_pl[:B], self._i8_kvl[:B],
                           B, self.nq, self.nkv, self._i8_splits,
-                          self.hd ** -0.5, self.hd, none_tensor)
+                          self.hd ** -0.5, self.hd, none_tensor, self._kv_group)
         return o
 
     def _i8_attn_verify(self, q: torch.Tensor, kv_len: int, row: int) -> torch.Tensor:
@@ -464,7 +478,7 @@ class Qwen35MTPDrafter:
         ext_c.int8_attn_fast(q.contiguous(), self.k8[row:row + 1], self.v8[row:row + 1],
                              self.ks[row:row + 1], self.vs[row:row + 1], o, po, pl, kvl,
                              1, T, self.nq, self.nkv, self._i8_splits,
-                             self.hd ** -0.5, self.hd, none_tensor)
+                             self.hd ** -0.5, self.hd, none_tensor, self._kv_group)
         return o
 
     # ------------------------------------------- INT8-primary transient prefill staging
@@ -488,7 +502,7 @@ class Qwen35MTPDrafter:
                 if n > 0:
                     ext_c.kv_dequant(self.k8[r], self.v8[r], self.ks[r], self.vs[r],
                                      self.k_cache[r, :n], self.v_cache[r, :n],
-                                     0, n, self.nkv, self.hd)
+                                     0, n, self.nkv, self.hd, self._kv_group)
         torch.cuda.synchronize(self.device)
 
     def _pf_end(self):
@@ -535,7 +549,7 @@ class Qwen35MTPDrafter:
         if self._int8_kv:
             ext_c.kv_quant_chunk(k[0], v[0], self.k8[r:r + 1], self.v8[r:r + 1],
                                  self.ks[r:r + 1], self.vs[r:r + 1],
-                                 start_pos, T, self.nkv, self.hd)
+                                 start_pos, T, self.nkv, self.hd, self._kv_group)
             if self.k_cache is not None:
                 self.k_cache[r, start_pos:start_pos + T] = k[0]
                 self.v_cache[r, start_pos:start_pos + T] = v[0]
@@ -697,7 +711,7 @@ class Qwen35MTPDrafter:
             kv_lens.append(p + 1)
         if self._int8_kv:
             ext_c.kv_quant_new(k, v, self.k8, self.v8, self.ks, self.vs,
-                               pos_t, B, 1, self.nkv, self.hd, none_tensor)
+                               pos_t, B, 1, self.nkv, self.hd, none_tensor, self._kv_group)
             ao = self._i8_attn_decode(q.view(B, self.nq, self.hd), kv_lens)
         else:
             ao = self._attn_own_kv_batch_decode(q.view(B, self.nq, self.hd), kv_lens)
@@ -979,13 +993,13 @@ class Qwen35MTPDrafter:
                                            self.nkv, self.hd, none_tensor)
                         if self._int8_kv:
                             ext_c.kv_quant_new(kk, vv, self.k8, self.v8, self.ks, self.vs,
-                                               p, B, 1, self.nkv, self.hd, none_tensor)
+                                               p, B, 1, self.nkv, self.hd, none_tensor, self._kv_group)
                             ao = torch.empty(B, self.nq, self.hd, device=dev, dtype=torch.half)
                             ext_c.int8_decode(q.view(B, self.nq, self.hd).contiguous(),
                                               self.k8, self.v8, self.ks, self.vs, ao,
                                               self._i8_po[:B], self._i8_pl[:B], ent["kvl"],
                                               B, self.nq, self.nkv, self._i8_splits,
-                                              self.hd ** -0.5, self.hd, none_tensor)
+                                              self.hd ** -0.5, self.hd, none_tensor, self._kv_group)
                             ent["kvl"].add_(1)
                         else:
                             ao = ent["wraps"][k].run(q.view(B, self.nq, self.hd), (kp, vp))
@@ -1132,7 +1146,7 @@ class Qwen35MTPDrafter:
                             ext_c.kv_quant_chunk(kc, vc,
                                                  self.k8[row:row + 1], self.v8[row:row + 1],
                                                  self.ks[row:row + 1], self.vs[row:row + 1],
-                                                 s, e - s, self.nkv, self.hd)
+                                                 s, e - s, self.nkv, self.hd, self._kv_group)
                 else:
                     self.k_cache[row, :n].copy_(st["k"][:n], non_blocking=True)
                     self.v_cache[row, :n].copy_(st["v"][:n], non_blocking=True)

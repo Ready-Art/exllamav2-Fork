@@ -279,6 +279,10 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                         ent["v8"] = ext_c.p2p_ipc_handle(i8[1]).hex()
                         ent["ks"] = ext_c.p2p_ipc_handle(i8[2]).hex()
                         ent["vs"] = ext_c.p2p_ipc_handle(i8[3]).hex()
+                        # Scale layout travels with the handles: per-group scales are
+                        # 4-D (B, depth, kvh, ng), per-head 3-D. The master wraps the
+                        # peer scale pointers with THIS shape, not the K/V shape.
+                        ent["sshape"] = tuple(i8[2].shape)
                     out[li] = ent
                 conn.send(("ok", out))
             elif cmd == "rope-tables":
@@ -851,6 +855,7 @@ def _worker_draft_xattn(ctx, q, layer_idx, kv_lens, window_left, nq_global, tota
     concatenates rank partials along the head axis. q is (B, nq_global, hd), RoPE'd."""
     from exllamav2 import attn_backend
     from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
+    from exllamav2.cache import kv_i8_group
     cache = ctx["cache"]; rank = ctx["rank"]; dev = ctx["device"]
     q = q.to(dev)
     B, _, hd = q.shape
@@ -876,7 +881,8 @@ def _worker_draft_xattn(ctx, q, layer_idx, kv_lens, window_left, nq_global, tota
                 po = torch.empty(1, splits, nq_loc, hd, device=dev, dtype=torch.float32)
                 pl = torch.empty(1, splits, nq_loc, 2, device=dev, dtype=torch.float32)
                 ext_c.int8_decode(q_loc[b:b + 1], ki[r:r + 1], vi[r:r + 1], ks[r:r + 1], vs[r:r + 1],
-                                  o, po, pl, kvl, 1, nq_loc, kvh_local, splits, 1.0, hd, none_tensor)
+                                  o, po, pl, kvl, 1, nq_loc, kvh_local, splits, 1.0, hd, none_tensor,
+                                  kv_i8_group(ks, hd))
                 outs.append(o[0])
             else:
                 k = cache.key_states[layer_idx][r, :kl]
@@ -912,6 +918,7 @@ def _worker_draft_xattn_dist(ctx, q, layer_idx, kv_lens, window_left, row_map,
     import torch.distributed as dist
     from exllamav2 import attn_backend
     from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
+    from exllamav2.cache import kv_i8_group
     cache = ctx["cache"]; rank = ctx["rank"]; dev = ctx["device"]
     q = q.to(dev)
     _nccl = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
@@ -951,7 +958,8 @@ def _worker_draft_xattn_dist(ctx, q, layer_idx, kv_lens, window_left, row_map,
                     pl = torch.empty(1, splits, nq_loc, 2, device=dev, dtype=torch.float32)
                     ext_c.int8_decode(q_loc[bb2:bb2 + 1], ki[r:r + 1], vi[r:r + 1],
                                       ks[r:r + 1], vs[r:r + 1], o, po, pl, kvl,
-                                      1, nq_loc, kvh_local, splits, 1.0, hd, none_tensor)
+                                      1, nq_loc, kvh_local, splits, 1.0, hd, none_tensor,
+                                      kv_i8_group(ks, hd))
                     out[bb2, a * g:b * g] = o[0]
                 else:
                     k = cache.key_states[layer_idx][r, :kl]
@@ -1018,6 +1026,7 @@ def _worker_draft_xattn_graph(ctx, mode, specs, full_lens, swa_lens, row_map, W,
         # wrapper over the LOCAL ring (BUG 103 fixed-buffer contract). No .item()/host
         # indexing inside step_fn -- everything reads stable device buffers at replay.
         from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
+        from exllamav2.cache import kv_i8_group
         import flashinfer
         from exllamav2 import attn_backend
         workspace = attn_backend.FlashInferPaged._get_workspace(dev)
@@ -1072,7 +1081,8 @@ def _worker_draft_xattn_graph(ctx, mode, specs, full_lens, swa_lens, row_map, W,
                             po = torch.empty(B, splits, nq_loc, hd, device=dev, dtype=torch.float32)
                             pl = torch.empty(B, splits, nq_loc, 2, device=dev, dtype=torch.float32)
                             ext_c.int8_decode(q_loc, ki, vi, ks, vs, o, po, pl, kvl_full,
-                                              B, nq_loc, e["kvh_local"], splits, 1.0, hd, rmap)
+                                              B, nq_loc, e["kvh_local"], splits, 1.0, hd, rmap,
+                                              kv_i8_group(ks, hd))
                             pb[:, a * g:b * g] = o
                         else:
                             out = e["wrap"].run(q_loc.view(B, nq_loc, hd), (e["kpages"], e["vpages"]))
@@ -1295,8 +1305,9 @@ def _pack_row_offload(ctx, row, pos, wb):
             if rows <= 0:
                 continue
             kh, hd = ki.shape[2], ki.shape[3]
+            ng = i8[l][2].shape[3] if i8[l][2].dim() == 4 else 1
             blocks.append((l, rows, kh, hd, "i8"))
-            total += 2 * rows * kh * hd + 4 * rows * kh
+            total += 2 * rows * kh * hd + 4 * rows * kh * ng
             continue
         kc = cache.key_states[l]
         if kc is None:
@@ -1366,9 +1377,14 @@ def _restore_row_offload(cache, row, flat, meta, p, wb):
                 nb = rows * kh * hd
                 k = flat[o:o + nb].view(torch.int8).view(rows, kh, hd); o += nb
                 v = flat[o:o + nb].view(torch.int8).view(rows, kh, hd); o += nb
-                ns = rows * kh
-                sk = flat[o:o + 2 * ns].view(torch.half).view(rows, kh); o += 2 * ns
-                sv = flat[o:o + 2 * ns].view(torch.half).view(rows, kh); o += 2 * ns
+                # Scale layout from the LIVE tensor (per-group 4-D vs per-head 3-D);
+                # the bundle was packed with this same deployment's granularity.
+                ng = ks.shape[3] if ks.dim() == 4 else 1
+                ns = rows * kh * ng
+                sk = flat[o:o + 2 * ns].view(torch.half).view(rows, kh, ng) if ng > 1 \
+                    else flat[o:o + 2 * ns].view(torch.half).view(rows, kh); o += 2 * ns
+                sv = flat[o:o + 2 * ns].view(torch.half).view(rows, kh, ng) if ng > 1 \
+                    else flat[o:o + 2 * ns].view(torch.half).view(rows, kh); o += 2 * ns
                 if take > 0:
                     ki[row, :take].copy_(k[:take], non_blocking = True)
                     vi[row, :take].copy_(v[:take], non_blocking = True)
@@ -1472,6 +1488,7 @@ def _dequant_full_slice(ctx, layer, row, a, b):
     """fp16 view of INT8-primary rows [a, b) of one full layer (gather fallback /
     kv-slice). Grow-only GPU staging; the caller consumes it before the next call."""
     from exllamav2.ext import exllamav2_ext as ext_c
+    from exllamav2.cache import kv_i8_group
     cache = ctx["cache"]
     ki, vi, ks, vs = cache.kv_i8[layer]
     n = b - a
@@ -1481,7 +1498,8 @@ def _dequant_full_slice(ctx, layer, row, a, b):
         stag = ctx["kv_deq_staging"] = torch.empty(
             (max(n, 1), 2, kvh, hd), dtype = torch.half, device = ki.device)
     ext_c.kv_dequant(ki[row], vi[row], ks[row], vs[row],
-                     stag[:n, 0], stag[:n, 1], a, n, kvh, hd)
+                     stag[:n, 0], stag[:n, 1], a, n, kvh, hd,
+                     kv_i8_group(ks, hd))
     return stag[:n, 0], stag[:n, 1]
 
 
@@ -1511,10 +1529,11 @@ def _worker_kv_pack(ctx, lf, fl0, fl1, ls, sl0, sl1, mode = "fp16"):
         ki, vi, ks, vs = cache.kv_i8[lf]
         df = fl1 - fl0
         fkh, hd = ki.shape[2], ki.shape[3]
+        ng = ks.shape[3] if ks.dim() == 4 else 1   # scale groups per head
         skh = cache.key_states[ls].shape[2]
         ds = sl1 - sl0
         n8 = 2 * df * fkh * hd
-        ns = 2 * df * fkh
+        ns = 2 * df * fkh * ng
         nswa = 2 * ds * skh * cache.layer_head_dims[ls]
         stag = ctx.get("kv_pack_staging")
         if stag is None or stag.numel() < n8 + 2 * ns + 2 * nswa:
@@ -1728,6 +1747,7 @@ def _worker_kv_pack_batch(ctx, lf, ls, specs, mode = "fp16"):
     if mode == "i8":
         ki, vi, ks, vs = cache.kv_i8[lf]
         fkh, hd = ki.shape[2], ki.shape[3]
+        ng = ks.shape[3] if ks.dim() == 4 else 1   # scale groups per head
         skh = cache.key_states[ls].shape[2]
         shd = cache.layer_head_dims[ls]
         n8 = ns = nswa = 0
@@ -1737,7 +1757,7 @@ def _worker_kv_pack_batch(ctx, lf, ls, specs, mode = "fp16"):
             sl0, sl1 = clamp(ls, sl0, sl1)
             clamped.append((row, fl0, fl1, sl0, sl1))
             n8 += 2 * (fl1 - fl0) * fkh * hd
-            ns += 2 * (fl1 - fl0) * fkh
+            ns += 2 * (fl1 - fl0) * fkh * ng
             nswa += 2 * (sl1 - sl0) * skh * shd
         stag = ctx.get("kv_pack_staging")
         if stag is None or stag.numel() < n8 + 2 * ns + 2 * nswa:
@@ -2371,13 +2391,16 @@ class TPProcessGroup:
             # key_states, so the k8 exemplar would tag the fp16 scales int8).
             half_ex = torch.empty(0, dtype=torch.half, device=dev)
             i8_ex = torch.empty(0, dtype=torch.int8, device=dev)
+            # Per-group scales are 4-D (B, depth, kvh, ng); fall back to the K/V
+            # leading dims for legacy per-head (3-D) handles.
+            ssh = ent.get("sshape") or (sh[0], sh[1], sh[2])
             d = {}
             for key in ("k", "v", "k8", "v8", "ks", "vs"):
                 if key in ent:
                     ptr = ext_c.p2p_ipc_open(bytes.fromhex(ent[key]))
                     ex = i8_ex if key in ("k8", "v8") else half_ex
                     d[key] = ext_c.p2p_wrap_ptr(ptr, sh if key in ("k", "v", "k8", "v8")
-                                              else (sh[0], sh[1], sh[2]), ex)
+                                              else ssh, ex)
             return d
 
         self._xattn_peer_kv = {}
@@ -2403,6 +2426,7 @@ class TPProcessGroup:
         in place (int8_decode over peer INT8 KV, or FI over fp16), head-partitioned by the
         rank's kv-head shard; partial outputs concatenated. No pipe, no gathered copy."""
         from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
+        from exllamav2.cache import kv_i8_group
         ranks = self._xattn_peer_kv[layer_idx]
         world = len(ranks)
         dev = q.device
@@ -2436,7 +2460,8 @@ class TPProcessGroup:
                     pl = torch.empty(1, splits, nq_r, 2, device=dev, dtype=torch.float32)
                     ext_c.int8_decode(q_loc[b:b + 1], kv["k8"][rr:rr + 1], kv["v8"][rr:rr + 1],
                                       kv["ks"][rr:rr + 1], kv["vs"][rr:rr + 1], o, po, pl, kvl,
-                                      1, nq_r, kvh_r, splits, 1.0, hd, none_tensor)
+                                      1, nq_r, kvh_r, splits, 1.0, hd, none_tensor,
+                                      kv_i8_group(kv["ks"], hd))
                     ro.append(o[0])
                 else:
                     import flashinfer
@@ -2453,6 +2478,7 @@ class TPProcessGroup:
         from a PERSISTENT device buffer (kvl_dev) -- no host tensor creation, capturable.
         Scalar graph (B=1), physical row row0. Head-partitioned by kv-head shard."""
         from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
+        from exllamav2.cache import kv_i8_group
         ranks = self._xattn_peer_kv[layer_idx]
         dev = q.device
         _, _, hd = q.shape
@@ -2474,7 +2500,8 @@ class TPProcessGroup:
             pl = torch.empty(1, splits, nq_r, 2, device=dev, dtype=torch.float32)
             ext_c.int8_decode(q_loc, kv["k8"][row0:row0 + 1], kv["v8"][row0:row0 + 1],
                               kv["ks"][row0:row0 + 1], kv["vs"][row0:row0 + 1], o, po, pl,
-                              kvl_dev, 1, nq_r, kvh_r, splits, 1.0, hd, none_tensor)
+                              kvl_dev, 1, nq_r, kvh_r, splits, 1.0, hd, none_tensor,
+                              kv_i8_group(kv["ks"], hd))
             outs.append(o)
         return torch.cat(outs, dim=1)
 
@@ -2485,6 +2512,7 @@ class TPProcessGroup:
         from PERSISTENT device buffers -- capturable, no host work, no gathered shadow.
         q (B, nq_global, hd) RoPE'd; head-partitioned by the rank's kv-head shard."""
         from exllamav2.ext import exllamav2_ext as ext_c
+        from exllamav2.cache import kv_i8_group
         ranks = self._xattn_peer_kv[layer_idx]
         dev = q.device
         _, _, hd = q.shape
@@ -2506,7 +2534,7 @@ class TPProcessGroup:
             pl = torch.empty(B, splits, nq_r, 2, device=dev, dtype=torch.float32)
             ext_c.int8_decode(q_loc, kv["k8"], kv["v8"], kv["ks"], kv["vs"],
                               o, po, pl, kvl_dev, B, nq_r, kvh_r, splits,
-                              1.0, hd, rowmap_dev)
+                              1.0, hd, rowmap_dev, kv_i8_group(kv["ks"], hd))
             outs.append(o)
         return torch.cat(outs, dim=1)
 
@@ -2616,6 +2644,7 @@ class TPProcessGroup:
         Returns the combined (B, nq_global, hd). No peer KV over P2P."""
         import torch.distributed as dist
         from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
+        from exllamav2.cache import kv_i8_group
         from exllamav2 import attn_backend
         dev = q.device
         cache = self.cache
@@ -2643,7 +2672,8 @@ class TPProcessGroup:
                 po = torch.empty(B, splits, nq_loc, hd, device=dev, dtype=torch.float32)
                 pl = torch.empty(B, splits, nq_loc, 2, device=dev, dtype=torch.float32)
                 ext_c.int8_decode(q_loc, ki, vi, ks, vs, o, po, pl, kvl,
-                                  B, nq_loc, kvh_local, splits, 1.0, hd, rmap)
+                                  B, nq_loc, kvh_local, splits, 1.0, hd, rmap,
+                                  kv_i8_group(ks, hd))
                 p_buf[:, a * g:b * g] = o
             else:
                 # fp16 SWA: graph-mode FI paged wrapper over the LOCAL ring (master rank 0).
@@ -2978,25 +3008,39 @@ class TPProcessGroup:
         v8 = st["vf8"][row:row + 1] if row is not None else st["vf8"]
         ks = st["kfs"][row:row + 1] if row is not None else st["kfs"]
         vs = st["vfs"][row:row + 1] if row is not None else st["vfs"]
+        from exllamav2.cache import kv_i8_group
+        _g = kv_i8_group(ks, hd)
         for i in range(0, n, self._I8_STAGE):
             c = min(self._I8_STAGE, n - i)
             sk[:c].copy_(cpu_k[i:i + c])
             sv[:c].copy_(cpu_v[i:i + c])
             ext_c.kv_quant_chunk(sk[:c], sv[:c], k8, v8, ks, vs,
-                                 fl0 + i, c, kvh, hd)
+                                 fl0 + i, c, kvh, hd, _g)
 
     def _alloc_int8_shadow(self, B, sdepth, kvh, hd, dev):
         """INT8 copy of the FULL-layer joined shadow (opt-in EXL2_MTP_INT8_KV): the
         drafter's int8 flash-decode reads half the bytes at long context. SWA rings
-        stay fp16 (small). Same per-(token,head) symmetric scheme as the target's
-        EXL2_KV_INT8 shadow; quantized on gather/clone/restore, never read past the
-        gather frontier."""
+        stay fp16 (small). Same symmetric scheme as the target's EXL2_KV_INT8 shadow;
+        quantized on gather/clone/restore, never read past the gather frontier.
+
+        Scale granularity MATCHES the target: in "i8" gather mode the shadow receives
+        the target's INT8 bytes + scales verbatim (no re-quantize), so per-group target
+        scales (EXL2_KV_INT8_GROUP) require a 4-D shadow scale layout. When the target
+        is fp16 the shadow is re-quantized per-head here -> 3-D."""
+        from exllamav2.cache import kv_i8_group
+        g = 0
+        mc = self.cache
+        lf = getattr(self.mtp_drafter, "t_last_full", None)
+        if getattr(mc, "int8_primary", False) and lf is not None \
+                and lf in getattr(mc, "kv_i8", {}):
+            g = kv_i8_group(mc.kv_i8[lf][2], hd)
+        ss = (B, sdepth, kvh, hd // g) if g else (B, sdepth, kvh)
         with torch.inference_mode(False):
             return {
                 "kf8": torch.zeros((B, sdepth, kvh, hd), dtype = torch.int8, device = dev),
                 "vf8": torch.zeros((B, sdepth, kvh, hd), dtype = torch.int8, device = dev),
-                "kfs": torch.zeros((B, sdepth, kvh), dtype = torch.half, device = dev),
-                "vfs": torch.zeros((B, sdepth, kvh), dtype = torch.half, device = dev),
+                "kfs": torch.zeros(ss, dtype = torch.half, device = dev),
+                "vfs": torch.zeros(ss, dtype = torch.half, device = dev),
             }
 
     def _quant_shadow_range(self, row, start, end):
@@ -3180,6 +3224,7 @@ class TPProcessGroup:
             fkh, skh = fw.get(device, 0), sw.get(device, 0)
             if mode == "i8":
                 k8, ksvs, swa = flat
+                _ng = mc.kv_i8[lf][2].shape[3] if mc.kv_i8[lf][2].dim() == 4 else 1
                 o = 0
                 for rows, kh, hd, acc in ((df, fkh, d.global_head_dim, full_k),
                                           (df, fkh, d.global_head_dim, full_v)):
@@ -3188,8 +3233,9 @@ class TPProcessGroup:
                     o += n
                 o = 0
                 for rows, kh, acc in ((df, fkh, full_ks), (df, fkh, full_vs)):
-                    n = rows * kh
-                    acc.append(ksvs[o:o + n].view(rows, kh))
+                    n = rows * kh * _ng
+                    acc.append(ksvs[o:o + n].view(rows, kh, _ng) if _ng > 1
+                               else ksvs[o:o + n].view(rows, kh))
                     o += n
                 o = 0
                 for rows, kh, hd, acc in ((ds, skh, d.head_dim, swa_k),
@@ -3349,6 +3395,7 @@ class TPProcessGroup:
             fkh, skh = fw.get(device, 0), sw.get(device, 0)
             if mode == "i8":
                 k8, ksvs, swa = flat
+                _ng = mc.kv_i8[lf][2].shape[3] if mc.kv_i8[lf][2].dim() == 4 else 1
                 o8 = os_ = osw = 0
                 for bi in range(len(specs)):
                     df, ds = meta[bi][3], meta[bi][4]
@@ -3358,8 +3405,9 @@ class TPProcessGroup:
                         acc.append(k8[o8:o8 + n].view(torch.int8).view(rows_n, kh, hd))
                         o8 += n
                     for rows_n, kh, acc in ((df, fkh, parts[bi][4]), (df, fkh, parts[bi][5])):
-                        n = rows_n * kh
-                        acc.append(ksvs[os_:os_ + n].view(rows_n, kh))
+                        n = rows_n * kh * _ng
+                        acc.append(ksvs[os_:os_ + n].view(rows_n, kh, _ng) if _ng > 1
+                                   else ksvs[os_:os_ + n].view(rows_n, kh))
                         os_ += n
                     for rows_n, kh, hd, acc in ((ds, skh, d.head_dim, parts[bi][2]),
                                                 (ds, skh, d.head_dim, parts[bi][3])):

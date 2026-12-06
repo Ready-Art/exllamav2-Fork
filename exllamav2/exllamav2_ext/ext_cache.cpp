@@ -409,7 +409,8 @@ void int8_attn_fa2
     int num_splits,
     double sm_scale,
     int head_dim,
-    torch::Tensor row_map
+    torch::Tensor row_map,
+    int group_size
 )
 {
     TORCH_CHECK_DTYPE(q, kHalf);
@@ -447,7 +448,7 @@ void int8_attn_fa2
         (const int*) kv_len_dev.data_ptr(),
         row_map_ptr,
         depth, batch_size, q_len, num_qo_heads, num_kv_heads, num_splits,
-        (float) sm_scale, head_dim, stream
+        (float) sm_scale, head_dim, group_size, stream
     );
 }
 

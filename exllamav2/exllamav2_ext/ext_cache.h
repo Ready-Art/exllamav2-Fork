@@ -219,7 +219,8 @@ void int8_attn_fa2
     int num_splits,
     double sm_scale,
     int head_dim,
-    torch::Tensor row_map
+    torch::Tensor row_map,
+    int group_size
 );
 
 void int8_decode

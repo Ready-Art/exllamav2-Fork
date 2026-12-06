@@ -421,6 +421,12 @@ class TPContext:
             dev, nq, nkv, hd, scale, window_left, B = key
         else:
             dev, nq, nkv, hd, scale, window_left, _row, B = key
+        # FlashInfer's fa2 paged decode only instantiates GQA group sizes 1..8;
+        # larger ratios (Mistral nq96/nkv8 = 12) raise "Unsupported group_size" in
+        # plan(). Return False so attention takes the graph-safe torch-mask decode
+        # fallback instead of crashing (fp16-KV path on Mistral-class GQA).
+        if nkv <= 0 or nq % nkv != 0 or (nq // nkv) not in (1, 2, 3, 4, 6, 8, 16):
+            return False
         page = self.FI_DECODE_PAGE
         depth = k_cache_dev.shape[1]
         if depth % page != 0 or B < 1 or len(kv_lens) != B:
@@ -676,6 +682,9 @@ class TPContext:
         from exllamav2 import attn_backend
 
         dev, nq, nkv, hd, scale, window_left, q_len, B = key
+        # Same GQA-ratio guard as fi_decode_plan (FI fa2 decode serves groups 1..8).
+        if nkv <= 0 or nq % nkv != 0 or (nq // nkv) not in (1, 2, 3, 4, 6, 8, 16):
+            return False
         page = self.FI_DECODE_PAGE
         depth = k_cache_dev.shape[1]
         R = B * q_len

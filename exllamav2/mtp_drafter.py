@@ -456,13 +456,15 @@ class Gemma4AssistantDrafter:
         q (B, nq, hd) already normed + RoPE'd; sm_scale 1.0 exactly as the FI path.
         row_map: logical batch -> physical shadow row (batched draft over the active
         slot subset); None = identity (scalar path, row 0)."""
+        from exllamav2.cache import kv_i8_group
         st = self.target._mtp_kv
         nkv = self.num_global_kv_heads
         (po, pl), splits = self._i8_partials(B, nq, hd, depth)
         o = torch.empty(B, nq, hd, device = self.dev, dtype = torch.half)
         ext_c.int8_decode(q.contiguous(), st["kf8"], st["vf8"], st["kfs"], st["vfs"],
                           o, po, pl, kv_len_dev, B, nq, nkv, splits, 1.0, hd,
-                          row_map if row_map is not None else none_tensor)
+                          row_map if row_map is not None else none_tensor,
+                          kv_i8_group(st["kfs"], hd))
         return o.view(B, 1, nq * hd)
 
     # ------------------------------------------------------------------ rope
@@ -536,12 +538,14 @@ class Gemma4AssistantDrafter:
                 and any(self.t_last_full in getattr(c, "kv_i8", {}) for _, c in per_dev):
             from exllamav2.ext import exllamav2_ext as ext_c
             ks, vs = [], []
+            from exllamav2.cache import kv_i8_group
             for _, c in per_dev:
                 ki, vi, ksc, vsc = c.kv_i8[self.t_last_full]
                 kvh, hd = ki.shape[2], ki.shape[3]
                 tk = torch.empty(seq_len, kvh, hd, dtype = torch.half, device = ki.device)
                 tv = torch.empty(seq_len, kvh, hd, dtype = torch.half, device = ki.device)
-                ext_c.kv_dequant(ki[0], vi[0], ksc[0], vsc[0], tk, tv, 0, seq_len, kvh, hd)
+                ext_c.kv_dequant(ki[0], vi[0], ksc[0], vsc[0], tk, tv, 0, seq_len, kvh, hd,
+                                 kv_i8_group(ksc, hd))
                 torch.cuda.synchronize(ki.device)
                 ks.append(tk.to(self.dev, non_blocking = True))
                 vs.append(tv.to(self.dev, non_blocking = True))

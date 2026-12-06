@@ -10,6 +10,40 @@ if TYPE_CHECKING:
     from exllamav2.model import ExLlamaV2
     from exllamav2 import ExLlamaV2Tokenizer
 
+
+def kv_i8_group_env(hd: int) -> int:
+    """EXL2_KV_INT8_GROUP (default 0 = legacy per-(token,head)): per-group INT8 KV
+    scale granularity along head_dim for the TARGET cache. 32 mirrors the drafter's
+    EXL2_EAGLE_KV_GROUP fix -- one scale per 32 dims keeps outlier-heavy K/V rows
+    (Mistral-class activations) from quantizing coarsely under a single hd-wide
+    scale, which accumulates error over a long context. Requires hd % group == 0."""
+    g = int(os.environ.get("EXL2_KV_INT8_GROUP", "0"))
+    if g <= 0 or g >= hd or hd % g:
+        return 0
+    return g
+
+
+def kv_i8_group(ks: torch.Tensor, hd: int) -> int:
+    """INT8 KV scale granularity derived from the scale tensor layout:
+    (B, depth, kvh) -> 0 (per-(token,head)); (B, depth, kvh, ng) -> hd // ng
+    (per-group along head_dim). The tensor shape is the single source of truth, so
+    clone / offload / IPC / gather paths carry the layout with the data -- every
+    quant / dequant / attention call derives its group_size from the scales it is
+    handed, never from a separately-plumbed flag that could drift out of sync."""
+    if ks.dim() == 4:
+        ng = int(ks.shape[3])
+        if ng > 1 and hd % ng == 0:
+            return hd // ng
+    return 0
+
+
+def kv_i8_scale_shape(batch: int, depth: int, kvh: int, hd: int) -> tuple:
+    """Scale tensor shape for a freshly allocated INT8-primary layer: 4-D per-group
+    when EXL2_KV_INT8_GROUP divides hd, else the legacy 3-D per-(token,head)."""
+    g = kv_i8_group_env(hd)
+    return (batch, depth, kvh, hd // g) if g else (batch, depth, kvh)
+
+
 class ExLlamaV2CacheBase:
 
     model = None
@@ -475,6 +509,10 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                 print(f"[kv-i8] full layers with head_dim {sorted(_bad_hd)} stay fp16 "
                       f"(INT8 kernels serve hd 64/128/256/512)", flush=True)
         self.int8_shadow = self.int8_primary
+        if self.int8_primary and int(os.environ.get("EXL2_KV_INT8_GROUP", "0")) > 0:
+            print(f"[kv-i8] per-group KV scales: EXL2_KV_INT8_GROUP="
+                  f"{os.environ.get('EXL2_KV_INT8_GROUP')} (applied per layer where it "
+                  f"divides head_dim)", flush=True)
         self.kv_i8: dict = {}
         # Per-row count of valid fp16 staging rows (prefill bookkeeping).
         self._i8_stage_fill = [0] * batch_size
@@ -504,11 +542,12 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                 continue
             device = self.model.cache_map.get(i, self.fixed_device)
             depth = self.layer_shapes_wk[i][1]
+            ss = kv_i8_scale_shape(self.batch_size, depth, kvh, hd)
             self.kv_i8[i] = (
                 torch.zeros((self.batch_size, depth, kvh, hd), dtype = torch.int8, device = device),
                 torch.zeros((self.batch_size, depth, kvh, hd), dtype = torch.int8, device = device),
-                torch.zeros((self.batch_size, depth, kvh), dtype = torch.half, device = device),
-                torch.zeros((self.batch_size, depth, kvh), dtype = torch.half, device = device),
+                torch.zeros(ss, dtype = torch.half, device = device),
+                torch.zeros(ss, dtype = torch.half, device = device),
             )
 
     # ------------------------------------------------------------------ INT8-primary
@@ -576,7 +615,8 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                         ext_c.kv_dequant(ki[r], vi[r], ks[r], vs[r],
                                          self.key_states[i][r, fill:seq],
                                          self.value_states[i][r, fill:seq],
-                                         fill, seq - fill, kvh, hd)
+                                         fill, seq - fill, kvh, hd,
+                                         kv_i8_group(ks[r], hd))
                     self._i8_stage_fill[r] = max(fill, seq)
                     self._i8_stage_rows.add(r)
         # The dequant runs on each device's CURRENT stream; the prefill attention
@@ -625,7 +665,8 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                 if seq > fill:
                     ext_c.kv_dequant(ki[row], vi[row], ks[row], vs[row],
                                      sk[i][0, fill:seq], sv[i][0, fill:seq],
-                                     fill, seq - fill, kvh, hd)
+                                     fill, seq - fill, kvh, hd,
+                                     kv_i8_group(ks[row], hd))
                 self._i8_stage_fill[row] = max(fill, seq)
                 self._i8_stage_rows.add(row)
         for _d in _devs:
@@ -750,11 +791,12 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                 kvh = self.layer_num_kv_heads[k]
                 hd = self.layer_head_dims[k]
                 depth = self.layer_shapes_wk[k][1]
+                ss = kv_i8_scale_shape(self.batch_size, depth, kvh, hd)
                 self.kv_i8[k] = (
                     torch.zeros((self.batch_size, depth, kvh, hd), dtype = torch.int8, device = v),
                     torch.zeros((self.batch_size, depth, kvh, hd), dtype = torch.int8, device = v),
-                    torch.zeros((self.batch_size, depth, kvh), dtype = torch.half, device = v),
-                    torch.zeros((self.batch_size, depth, kvh), dtype = torch.half, device = v),
+                    torch.zeros(ss, dtype = torch.half, device = v),
+                    torch.zeros(ss, dtype = torch.half, device = v),
                 )
             else:
                 self.key_states[k] = torch.zeros(
@@ -957,6 +999,10 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
             print("[kv-i8] EXL2_KV_INT8 ignored: model uses attn_logit_softcapping", flush=True)
             self.int8_primary = False
         self.int8_shadow = self.int8_primary
+        if self.int8_primary and int(os.environ.get("EXL2_KV_INT8_GROUP", "0")) > 0:
+            print(f"[kv-i8] per-group KV scales: EXL2_KV_INT8_GROUP="
+                  f"{os.environ.get('EXL2_KV_INT8_GROUP')} (applied per layer where it "
+                  f"divides head_dim)", flush=True)
         self.kv_i8: dict = {}
         super().__init__(model, batch_size, max_seq_len, copy_from, lazy,
                          num_key_value_heads, fixed_device)
@@ -1050,11 +1096,12 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
                 self.value_scales.append(None)
                 depth = self.layer_shapes_wk[i][1]
                 if copy_from is None:
+                    ss = kv_i8_scale_shape(self.batch_size, depth, kvh, hd)
                     self.kv_i8[i] = (
                         torch.zeros((self.batch_size, depth, kvh, hd), dtype=torch.int8, device=dev),
                         torch.zeros((self.batch_size, depth, kvh, hd), dtype=torch.int8, device=dev),
-                        torch.zeros((self.batch_size, depth, kvh), dtype=torch.half, device=dev),
-                        torch.zeros((self.batch_size, depth, kvh), dtype=torch.half, device=dev),
+                        torch.zeros(ss, dtype=torch.half, device=dev),
+                        torch.zeros(ss, dtype=torch.half, device=dev),
                     )
                 else:
                     self.kv_i8[i] = tuple(t.clone() for t in copy_from.kv_i8[i])
@@ -1102,11 +1149,12 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
                 if self.int8_primary and kvh > 0 and hd in (64, 128, 256, 512):
                     if i not in self.kv_i8:
                         depth = self.layer_shapes_wk[i][1]
+                        ss = kv_i8_scale_shape(self.batch_size, depth, kvh, hd)
                         self.kv_i8[i] = (
                             torch.zeros((self.batch_size, depth, kvh, hd), dtype=torch.int8, device=dev),
                             torch.zeros((self.batch_size, depth, kvh, hd), dtype=torch.int8, device=dev),
-                            torch.zeros((self.batch_size, depth, kvh), dtype=torch.half, device=dev),
-                            torch.zeros((self.batch_size, depth, kvh), dtype=torch.half, device=dev),
+                            torch.zeros(ss, dtype=torch.half, device=dev),
+                            torch.zeros(ss, dtype=torch.half, device=dev),
                         )
                 elif self.key_states[i] is None:
                     p = self.layer_shapes_basic[i]
@@ -1171,7 +1219,8 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
                         ext_c.kv_dequant(ki[r], vi[r], ks[r], vs[r],
                                          self.key_states[i][r, fill:seq],
                                          self.value_states[i][r, fill:seq],
-                                         fill, seq - fill, kvh, hd)
+                                         fill, seq - fill, kvh, hd,
+                                         kv_i8_group(ks[r], hd))
                     self._i8_stage_fill[r] = max(fill, seq)
                     self._i8_stage_rows.add(r)
         for _d in _devs:
@@ -1207,7 +1256,8 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
                 if seq > fill:
                     ext_c.kv_dequant(ki[row], vi[row], ks[row], vs[row],
                                      sk[i][0, fill:seq], sv[i][0, fill:seq],
-                                     fill, seq - fill, kvh, hd)
+                                     fill, seq - fill, kvh, hd,
+                                     kv_i8_group(ks[row], hd))
                 self._i8_stage_fill[row] = max(fill, seq)
                 self._i8_stage_rows.add(row)
         for _d in _devs:

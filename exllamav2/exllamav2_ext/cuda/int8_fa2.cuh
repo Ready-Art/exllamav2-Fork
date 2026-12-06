@@ -22,6 +22,6 @@ void int8_attn_fa2_cuda(
     const half* k_scale, const half* v_scale, half* o,
     float* po, float* pl, const int* kv_len_dev, const int* row_map,
     int depth, int batch_size, int q_len, int num_qo_heads, int num_kv_heads,
-    int num_splits, float sm_scale, int head_dim, cudaStream_t stream);
+    int num_splits, float sm_scale, int head_dim, int group_size, cudaStream_t stream);
 
 #endif
