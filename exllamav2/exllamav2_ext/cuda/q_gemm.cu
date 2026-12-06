@@ -302,16 +302,43 @@ void gemm_half_q_half_cuda
             if (!temp_dq) temp_dq = b->temp_dq;
             b->reconstruct(stream, temp_dq, row_a, row_b);
 
-            const half alpha = __float2half(1.0f);
-            const half beta = (clear && !b->cuda_bias && row_a == 0) ? __float2half(0.0f) : __float2half(1.0f);
             cublasSetStream(cublas_handle, stream);
-            cublasHgemm(cublas_handle,
-                        CUBLAS_OP_N,
-                        CUBLAS_OP_N,
-                        size_n, size_m, chunk_k,
-                        &alpha, temp_dq,   size_n,
-                                a + row_a, size_k,
-                        &beta,  c,         size_n);
+
+            // EXL2.5 had/awq: accumulate in FP32. The stored weights are pre-rotated
+            // (Hadamard) and the activation carries the inverse transform; real Mistral /
+            // Gemma-4 residual streams have ~3000-magnitude massive-activation channels,
+            // and cublasHgemm's fp16 accumulation over k=12288/28672 attenuates them
+            // (residual sum collapses ~7x, cos 0.63 vs the fp32 in-kernel fast lane that
+            // the fused single-process TP path uses). EAGLE drafters trained on HF fp32
+            // features then see out-of-distribution states and collapse to a whitespace
+            // attractor. CUBLAS_COMPUTE_32F matches the in-kernel lane's fp32 dot product
+            // and HF. Legacy EXL2/GPTQ keep cublasHgemm bit-for-bit (no transform, smaller
+            // magnitudes, proven path).
+            if (b->exl25_bits && (b->had_k || b->cuda_awq_scale))
+            {
+                const float alpha32 = 1.0f;
+                const float beta32 = (clear && !b->cuda_bias && row_a == 0) ? 0.0f : 1.0f;
+                cublasGemmEx(cublas_handle,
+                             CUBLAS_OP_N,
+                             CUBLAS_OP_N,
+                             size_n, size_m, chunk_k,
+                             &alpha32, temp_dq,   CUDA_R_16F, size_n,
+                                     a + row_a, CUDA_R_16F, size_k,
+                             &beta32,  c,         CUDA_R_16F, size_n,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            }
+            else
+            {
+                const half alpha = __float2half(1.0f);
+                const half beta = (clear && !b->cuda_bias && row_a == 0) ? __float2half(0.0f) : __float2half(1.0f);
+                cublasHgemm(cublas_handle,
+                            CUBLAS_OP_N,
+                            CUBLAS_OP_N,
+                            size_n, size_m, chunk_k,
+                            &alpha, temp_dq,   size_n,
+                                    a + row_a, size_k,
+                            &beta,  c,         size_n);
+            }
 
         }
 
