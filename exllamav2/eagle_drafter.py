@@ -64,6 +64,9 @@ def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor
     return y.view(shape)
 
 
+_LAYER_DBG = os.environ.get("EXL2_EAGLE_LAYER_DEBUG", "0") != "0"
+
+
 class EagleMistralDrafter:
 
     def __init__(
@@ -876,6 +879,7 @@ class EagleMistralDrafter:
         assert B == 1
         L = self.layers[l]
         residual = x
+        self._ldbg(f"L{l}.in", x)
         xn = _rms_norm(x, L["attention_norm"], self.eps)
         q = self._lin(xn, L["q"], key=f"{l}.q").view(B, T, self.nq, self.hd)
         k = self._lin(xn, L["k"], key=f"{l}.k").view(B, T, self.nkv, self.hd)
@@ -903,24 +907,35 @@ class EagleMistralDrafter:
             ao = self._i8_attn_verify(l, q, kv_len, r)
         else:
             ao = self._attn_own_kv(l, q, kv_len)
+        self._ldbg(f"L{l}.attn_out", ao)
         ao = ao.view(B, T, self.nq * self.hd)
         x = self._lin(ao, L["o"], key=f"{l}.o") + residual
+        self._ldbg(f"L{l}.o_res", x)
         residual = x
         xn = _rms_norm(x, L["ffn_norm"], self.eps)
         g = self._lin(xn, L["w1"], key=f"{l}.w1")
         u = self._lin(xn, L["w3"], key=f"{l}.w3")
-        d = self._lin(F.silu(g) * u, L["w2"], key=f"{l}.w2")
-        return d + residual
+        inter = F.silu(g) * u
+        self._ldbg(f"L{l}.inter", inter)
+        d = self._lin(inter, L["w2"], key=f"{l}.w2")
+        out = d + residual
+        self._ldbg(f"L{l}.out", out)
+        return out
 
     def _layer_batch_decode(self, l: int, x: torch.Tensor, slots: list) -> torch.Tensor:
         """Batched single-token layer: x (B, 1, H), per-row pair slots."""
         B = x.shape[0]
         L = self.layers[l]
         residual = x
+        self._ldbg(f"L{l}.in", x)
         xn = _rms_norm(x, L["attention_norm"], self.eps)
+        self._ldbg(f"L{l}.attn_norm", xn)
         q = self._lin(xn, L["q"], key=f"{l}.q").view(B, 1, self.nq, self.hd)
         k = self._lin(xn, L["k"], key=f"{l}.k").view(B, 1, self.nkv, self.hd)
         v = self._lin(xn, L["v"], key=f"{l}.v").view(B, 1, self.nkv, self.hd)
+        self._ldbg(f"L{l}.q", q)
+        self._ldbg(f"L{l}.k", k)
+        self._ldbg(f"L{l}.v", v)
         pos_t = torch.tensor(slots, dtype=torch.int32, device=self.device)
         ext_c.rope_(q, self.sin, self.cos, -1, self.nq, self.hd, pos_t, True)
         ext_c.rope_(k, self.sin, self.cos, -1, self.nkv, self.hd, pos_t, True)
@@ -938,14 +953,24 @@ class EagleMistralDrafter:
             ao = self._i8_attn_decode(l, q.view(B, self.nq, self.hd), kv_lens)
         else:
             ao = self._attn_own_kv_batch_decode(l, q.view(B, self.nq, self.hd), kv_lens)
+        self._ldbg(f"L{l}.attn_out", ao)
         ao = ao.view(B, 1, self.nq * self.hd)
         x = self._lin(ao, L["o"], key=f"{l}.o") + residual
+        self._ldbg(f"L{l}.o_res", x)
         residual = x
         xn = _rms_norm(x, L["ffn_norm"], self.eps)
+        self._ldbg(f"L{l}.ffn_norm", xn)
         g = self._lin(xn, L["w1"], key=f"{l}.w1")
         u = self._lin(xn, L["w3"], key=f"{l}.w3")
-        d = self._lin(F.silu(g) * u, L["w2"], key=f"{l}.w2")
-        return d + residual
+        self._ldbg(f"L{l}.gate", g)
+        self._ldbg(f"L{l}.up", u)
+        inter = F.silu(g) * u
+        self._ldbg(f"L{l}.inter", inter)
+        d = self._lin(inter, L["w2"], key=f"{l}.w2")
+        self._ldbg(f"L{l}.down", d)
+        out = d + residual
+        self._ldbg(f"L{l}.out", out)
+        return out
 
     def _norm_out(self, h: torch.Tensor) -> torch.Tensor:
         return _rms_norm(h, self.norm_w, self.eps)
@@ -955,25 +980,61 @@ class EagleMistralDrafter:
             return _rms_norm(h, self.target_norm_w, self.eps).half()
         return h.half()
 
+    # ---- per-stage localization debug (EXL2_EAGLE_LAYER_DEBUG=1). Prints rms /
+    # sum / absmax + the top-3 outlier channels at EVERY drafter stage so the
+    # exact point where the hidden explodes / saturates into the whitespace
+    # attractor is visible. Gated; .float() reductions sync (debug only).
+    def _ldbg(self, tag, x):
+        if not _LAYER_DBG:
+            return
+        xf = x.detach().float().reshape(-1, x.shape[-1])
+        ch = xf.abs().amax(0)
+        tv, ti = ch.topk(min(3, ch.numel()))
+        print(f"[eldbg] {tag} rms={xf.pow(2).mean().sqrt().item():.4f} "
+              f"sum={xf.sum().item():.1f} absmax={xf.abs().max().item():.1f} "
+              f"topch={[(int(i), round(float(v), 1)) for v, i in zip(tv, ti)]}", flush=True)
+
+    def _ldbg_logits(self, tag, logits):
+        if not _LAYER_DBG:
+            return
+        lf = logits.detach().float().reshape(-1, logits.shape[-1])
+        tv, ti = lf.topk(5, dim=-1)
+        print(f"[eldbg] {tag} top5={[(int(i), round(float(v), 2)) for v, i in zip(tv[0], ti[0])]}",
+              flush=True)
+
     def _fc_in(self, tok: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
         emb = self._embed(tok)
-        return self._lin(torch.cat([emb, h], dim=-1), self.fc_w, key="fc")
+        self._ldbg("fc.emb", emb)
+        self._ldbg("fc.h", h)
+        out = self._lin(torch.cat([emb, h], dim=-1), self.fc_w, key="fc")
+        self._ldbg("fc.out", out)
+        return out
 
     def _step(self, tok: torch.Tensor, h: torch.Tensor, slot: int):
         """One drafter step at PAIR SLOT `slot` (EAGLE: token one ahead of the
         hidden). Returns (logits (1,1,V), next post-norm hidden (1,1,H))."""
+        if _LAYER_DBG:
+            print(f"[eldbg] === step slot={slot} tok={int(tok[0,0]) if torch.is_tensor(tok) else int(tok)} ===", flush=True)
         x = self._fc_in(tok, h)
         for l in range(self.num_layers):
             x = self._layer(l, x, slot)
         out = self._norm_out(x)
-        return self._draft_logits(out), out
+        self._ldbg("norm_out", out)
+        logits = self._draft_logits(out)
+        self._ldbg_logits("logits", logits)
+        return logits, out
 
     def _step_batch(self, tok: torch.Tensor, h: torch.Tensor, slots: list):
+        if _LAYER_DBG:
+            print(f"[eldbg] === step_batch slots={slots} tok={tok.flatten().tolist()} ===", flush=True)
         x = self._fc_in(tok, h)
         for l in range(self.num_layers):
             x = self._layer_batch_decode(l, x, slots)
         out = self._norm_out(x)
-        return self._draft_logits(out), out
+        self._ldbg("norm_out", out)
+        logits = self._draft_logits(out)
+        self._ldbg_logits("logits", logits)
+        return logits, out
 
     # ---------------------------------------------------- streaming interface
 
