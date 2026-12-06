@@ -172,7 +172,7 @@ MTP drafter (939 MB): [google/gemma-4-31B-it-assistant](https://huggingface.co/g
 | **Multi-batch (experimental)** | Slot-based concurrency on MP + MTP, validated at batch 4. See [Experimental features](#experimental-features). |
 | **Prompt-cache RAM offload (experimental)** | Tier idle conversations to host RAM under a whole-server cap. See [Experimental features](#experimental-features). |
 | **Quantized KV cache (opt-in)** | Per-side **fp16 / int8 / q6 / int4** K/V with custom split-KV attention. K and V are independent (e.g. K fp16 + V q6), and **sliding-window layers have their own setting**. The quantized copy is primary — no fp16 shadow alongside. Default fp16. See [Quantized KV cache](#quantized-kv-cache-opt-in-default-fp16). |
-| **Weight-only quantized head / drafter (opt-in)** | `lm_head`, MTP drafter and sparse draft head at **fp16 / int8 / q6 / int4**, per-group scales, fp16 originals dropped. Default fp16. |
+| **Weight-only quantized head / drafter (opt-in)** | `lm_head`, MTP drafter and sparse draft head at **fp16 / int8 / q6 / int4**, per-group scales, fp16 originals dropped. Default fp16. The sparse-head subset has its own precision knob (`sparse_weights` / `EXL2_SPARSE_WEIGHTS`), independent of the drafter layers. |
 | **LoRA on tensor parallel + MTP** | Adapters apply on every TP layout including row-parallel `down_proj` (`DOWN_RS` / `ROW_REPL_DOWN`), with per-row adapter masks in multi-batch. |
 | **EAGLE drafter** | `draft_mode: eagle` — EAGLE-1 feature-recurrence drafter, TP-sharded head, INT8/Q6/INT4 weights, per-side own-KV precision, whole-window CUDA graph (scalar B=1 and batch). |
 | **Structured output on MP + MTP** | Grammar / JSON-schema filters apply on the multiprocess speculative path, not just single-process. |
@@ -890,7 +890,14 @@ The target's full head still verifies, so the output distribution is unchanged.
 - **Miss-gate validation:** a bad cold subset is caught in the **first reply** — if the
   target's chosen token falls outside the subset too often, the head disables itself and
   re-enables after a cooldown (`EXL2_SPARSE_REENABLE_TOKENS`, default 8192).
-- The subset GEMM honours `mtp_weights` (int8/q6/int4) and uses per-group(128) scales.
+- **Subset weight precision:** `EXL2_SPARSE_WEIGHTS` (TabbyAPI `draft_model.sparse_weights`)
+  sets the subset GEMV precision — **fp16 / int8 / q6 / int4**, independent of the drafter
+  layer precision (`mtp_weights`); unset follows `mtp_weights`. The subset is re-quantized
+  from fp16 head rows on every rebuild, so any combination is legal (e.g. drafter int8 +
+  subset fp16 for maximum draft fidelity, or subset int4/q6 for a smaller/faster
+  master-local GEMV). INT8 uses per-group(128) scales (per-row fallback), INT4/Q6
+  per-group(32). Verification always uses the target's full head — only the acceptance
+  rate can move, never the output distribution.
 
 ### LoRA on tensor parallel + MTP
 
@@ -1148,6 +1155,7 @@ The same reference lives in
 | Variable | Default | Purpose |
 |---|---|---|
 | `EXL2_SPARSE_DRAFT_HEAD` | 0 (tabby `sparse_draft_head` sets it) | Sparse vocab-subset size for the draft head |
+| `EXL2_SPARSE_WEIGHTS` | unset = follow `EXL2_MTP_WEIGHTS` (tabby `sparse_weights`) | Sparse-head subset precision: fp16/int8/q6/int4, independent of the drafter layers |
 | `EXL2_SPARSE_MIN_OBSERVED` | 256 | Observed-token threshold before the head activates (was 4096; lower it for very short prompts) |
 | `EXL2_SPARSE_REENABLE_TOKENS` | 8192 | New-token cooldown before a miss-gate-disabled head re-enables |
 | `EXL2_SPARSE_REBUILD_MIN_CHANGE` | 0.02 | Min frequency-subset change to trigger a rebuild |

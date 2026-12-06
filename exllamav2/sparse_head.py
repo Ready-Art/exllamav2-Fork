@@ -97,7 +97,8 @@ class SparseHead:
         self.device = device
         self.vocab_size = int(vocab_size)
         self.stats_key = stats_key
-        # INT8/INT4 weight-only subset GEMV (opt-in, drafter EXL2_MTP_WEIGHTS /
+        # INT8/INT4/Q6 weight-only subset GEMV (opt-in, EXL2_SPARSE_WEIGHTS /
+        # draft_model.sparse_weights; unset follows the drafter's EXL2_MTP_WEIGHTS /
         # EXL2_MTP_INT8_W): the subset is re-quantized on every rebuild. The probe
         # uses full_logits_fn when provided (serving head, correct device); the
         # raw fp16 `full` is only the rebuild source and may be host-resident.
@@ -224,7 +225,10 @@ class SparseHead:
             else:
                 self.subset = self.full_rows_fn(top).contiguous()
             self.ids = top.to(self.device)
-            if self.int8:
+            # Any quant mode quantizes the subset; int8/int4/q6 select the scheme.
+            # (The old gate was `if self.int8:` alone, so int4/q6-only flags silently
+            # stayed fp16 unless the caller also set int8 as a master switch.)
+            if self.int8 or self.int4 or self.q6:
                 w = self.subset
                 N, K = w.shape
                 if self.q6:

@@ -217,17 +217,21 @@ class Gemma4AssistantDrafter:
         self.sparse = None
         if self.sparse_head_columns > 0:
             from exllamav2.sparse_head import SparseHead, stats_key_for
+            from exllamav2.weight_quant import resolve_sparse_weight_mode
+            _smode = resolve_sparse_weight_mode(self._w_mode)
             if self._tp_head:
                 self.sparse = SparseHead(
                     None, self.sparse_head_columns,
                     stats_key_for(getattr(self.tcfg, "model_dir", "model"), self.vocab_size),
-                    self.vocab_size, self.dev, int8 = self._int8_w, int4 = self._int4_w, q6 = self._q6_w,
+                    self.vocab_size, self.dev,
+                    int8 = _smode == "int8", int4 = _smode == "int4", q6 = _smode == "q6",
                     full_logits_fn = self._tp_head_logits, full_rows_fn = self._tp_head_rows)
             else:
                 self.sparse = SparseHead(
                     self.head, self.sparse_head_columns,
                     stats_key_for(getattr(self.tcfg, "model_dir", "model"), self.head.shape[0]),
-                    self.vocab_size, self.dev, int8 = self._int8_w, int4 = self._int4_w, q6 = self._q6_w)
+                    self.vocab_size, self.dev,
+                    int8 = _smode == "int8", int4 = _smode == "int4", q6 = _smode == "q6")
 
         # Per-round gathered target K/V (None until gather_target runs).
         self.kv_full = None   # (1, L, num_global_kv_heads, global_head_dim)

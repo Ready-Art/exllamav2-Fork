@@ -178,13 +178,16 @@ class Qwen35MTPDrafter:
         self.sparse = None
         if sparse_head_columns > 0:
             from exllamav2.sparse_head import SparseHead, stats_key_for
+            from exllamav2.weight_quant import resolve_sparse_weight_mode
+            _smode = resolve_sparse_weight_mode(self._w_mode)
             _skey = stats_key_for(getattr(self.cfg, "model_dir", "model"), self.cfg.vocab_size)
             if self._tp_head:
                 # Distributed full head: subset rows + probe logits fetched from the
                 # workers' vocab shards (no full copy on master).
                 self.sparse = SparseHead(
                     None, sparse_head_columns, _skey, self.cfg.vocab_size,
-                    self.device, int8=self._int8_w, int4=self._int4_w, q6=self._q6_w,
+                    self.device, int8=(_smode == "int8"), int4=(_smode == "int4"),
+                    q6=(_smode == "q6"),
                     full_logits_fn=self._tp_full_logits, full_rows_fn=self._tp_full_rows)
             else:
                 if self._full_head is None:
@@ -198,8 +201,8 @@ class Qwen35MTPDrafter:
                         self._full_head, sparse_head_columns,
                         stats_key_for(getattr(self.cfg, "model_dir", "model"),
                                       self._full_head.shape[0]),
-                        self.cfg.vocab_size, self.device, int8=self._int8_w,
-                        int4=self._int4_w, q6=self._q6_w)
+                        self.cfg.vocab_size, self.device, int8=(_smode == "int8"),
+                        int4=(_smode == "int4"), q6=(_smode == "q6"))
                 else:
                     print("[mtp-builtin] sparse_draft_head needs an fp16 lm_head in the "
                           "checkpoint; staying full head", flush=True)

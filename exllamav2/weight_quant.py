@@ -5,7 +5,9 @@ Mode resolution: the string env gates (EXL2_MTP_WEIGHTS / EXL2_HEAD_WEIGHTS,
 values fp16/int8/int4) take precedence; when unset, the legacy bool gates
 (EXL2_MTP_INT8_W / EXL2_HEAD_INT8) map to int8. TabbyAPI sets both in sync from
 model.head_weights / draft_model.mtp_weights (legacy head_int8 /
-mtp_int8_weights bools remain aliases).
+mtp_int8_weights bools remain aliases). The sparse-head subset has its OWN
+gate, EXL2_SPARSE_WEIGHTS (draft_model.sparse_weights): unset follows the
+drafter's mode, set overrides it (fp16/int8/int4/q6).
 
 INT4 scheme: symmetric per-group along the INPUT dim, range -7..7, fp16 scales
 (N, K/group). Two signed 4-bit weights pack per byte, LOW nibble = even k
@@ -36,6 +38,25 @@ def resolve_weight_mode(new_env: str, legacy_env: str) -> str:
         print(f"[weight-quant] unrecognized {new_env}={v!r}; staying fp16", flush=True)
         return "fp16"
     return "int8" if os.environ.get(legacy_env, "0") != "0" else "fp16"
+
+
+def resolve_sparse_weight_mode(fallback: str) -> str:
+    """Sparse-head subset precision: EXL2_SPARSE_WEIGHTS (fp16/int8/int4/q6)
+    overrides the drafter's weight mode; unset/empty follows the drafter
+    (fallback = the resolved EXL2_MTP_WEIGHTS mode). TabbyAPI sets it from
+    draft_model.sparse_weights only when that key is present. The subset is
+    re-quantized from fp16 head rows on every rebuild, so any combination with
+    the drafter's layer precision is legal."""
+    v = os.environ.get("EXL2_SPARSE_WEIGHTS", "").strip().lower()
+    if not v:
+        return fallback
+    if v in ("fp16", "f16", "float16", "half"):
+        return "fp16"
+    if v in ("int8", "int4", "q6", "int6", "6bit"):
+        return "q6" if v in ("q6", "int6", "6bit") else v
+    print(f"[weight-quant] unrecognized EXL2_SPARSE_WEIGHTS={v!r}; "
+          f"following drafter ({fallback})", flush=True)
+    return fallback
 
 
 def int4_group_for(K: int) -> int:

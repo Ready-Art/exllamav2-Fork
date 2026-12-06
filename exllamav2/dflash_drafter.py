@@ -363,10 +363,13 @@ class DFlashDrafter:
         self.head_padding = int(padding)
         if self.sparse_head_columns > 0:
             from exllamav2.sparse_head import SparseHead, stats_key_for
+            from exllamav2.weight_quant import resolve_sparse_weight_mode
+            _smode = resolve_sparse_weight_mode(getattr(self, "_w_mode", "fp16"))
             self.sparse = SparseHead(
                 self.head, self.sparse_head_columns,
                 stats_key_for(getattr(self.tcfg, "model_dir", "model"), self.vocab_size),
-                self.vocab_size, self.dev, int8=False, q6=getattr(self, "_q6_w", False))
+                self.vocab_size, self.dev,
+                int8=(_smode == "int8"), int4=(_smode == "int4"), q6=(_smode == "q6"))
 
     # ------------------------------------------------------------------ KV cache / rope
 
