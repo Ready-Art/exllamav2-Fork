@@ -171,7 +171,11 @@ MTP drafter (939 MB): [google/gemma-4-31B-it-assistant](https://huggingface.co/g
 | **FlashInfer attention** | head_dim 512 on every path on sm86 — paged decode (incl. CUDA-graph mode), single-token decode, prefill. |
 | **Multi-batch (experimental)** | Slot-based concurrency on MP + MTP, validated at batch 4. See [Experimental features](#experimental-features). |
 | **Prompt-cache RAM offload (experimental)** | Tier idle conversations to host RAM under a whole-server cap. See [Experimental features](#experimental-features). |
-| **INT8 KV cache (opt-in)** | INT8 K/V shadow + custom flash-decode halves long-context decode KV reads. Default fp16. |
+| **Quantized KV cache (opt-in)** | Per-side **fp16 / int8 / q6 / int4** K/V with custom split-KV attention. K and V are independent (e.g. K fp16 + V q6), and **sliding-window layers have their own setting**. The quantized copy is primary — no fp16 shadow alongside. Default fp16. See [Quantized KV cache](#quantized-kv-cache-opt-in-default-fp16). |
+| **Weight-only quantized head / drafter (opt-in)** | `lm_head`, MTP drafter and sparse draft head at **fp16 / int8 / q6 / int4**, per-group scales, fp16 originals dropped. Default fp16. |
+| **LoRA on tensor parallel + MTP** | Adapters apply on every TP layout including row-parallel `down_proj` (`DOWN_RS` / `ROW_REPL_DOWN`), with per-row adapter masks in multi-batch. |
+| **EAGLE drafter** | `draft_mode: eagle` — EAGLE-1 feature-recurrence drafter, TP-sharded head, INT8/Q6/INT4 weights, per-side own-KV precision, whole-window CUDA graph (scalar B=1 and batch). |
+| **Structured output on MP + MTP** | Grammar / JSON-schema filters apply on the multiprocess speculative path, not just single-process. |
 | **Priority scheduler (opt-in)** | Shortest-first admission + reprocess-abuse penalty for shared-API serving. |
 | **DFlash drafting (experimental)** | Block-diffusion drafter: a whole block in one parallel pass. See [Experimental features](#experimental-features). |
 | **Multi-GPU quantization** | `convert.py -d 0,1,2,3 -crs on` spreads conversion across GPUs; run several conversions in parallel on separate GPUs. See [doc/convert.md](doc/convert.md). |
@@ -638,14 +642,68 @@ change. Failure-soft like the RAM tier. Env: `EXL2_PROMPT_DISK_PATH`,
 `EXL2_PROMPT_DISK_LIMIT_MB`, `EXL2_PROMPT_RAM_LIMIT_MB` (0 ⇒ VRAM+DISK); kill switch
 `EXL2_PROMPT_DISK=0`. DFlash excluded; hybrid GDN + built-in MTP supported.
 
-### INT8 KV cache — PRIMARY storage (opt-in, default fp16)
+**Both tiers store the KV at its live precision.** The same packed bundle feeds RAM and
+disk: full-attention layers carry their quantized stripes + per-side scales when
+`kv_cache*` is set (fp16 otherwise), sliding-window rings carry their own `swa_kv_cache*`
+precision, and GDN state is conv fp16 / ssm fp32. Quantizing the cache therefore shrinks
+the cold tiers too. Bundles are precision-agnostic — packed width, dtype and scale rank
+travel with the tensors, so a bundle restores byte-exactly at any K/V combination.
 
-Ampere has no FP8, so K/V are quantized to symmetric per-(token, head) **INT8 with fp16
-scales** and read by custom split-KV attention kernels (GQA, graph-safe, per-row kv_lens +
-row_map): **decode** uses a multi-warp CUDA-core kernel (`int8_attn_fast`), and **MTP
-verify** on hd512 windows whose per-kv-head query count is 16/32 (Gemma-4 W=1/W=3) uses an
+### Quantized KV cache (opt-in, default fp16)
+
+Ampere has no FP8, so K/V are quantized to symmetric **per-group integer + fp16 scales**
+and read by custom split-KV attention kernels (GQA, graph-safe, per-row kv_lens +
+row_map). Four precisions are available, **chosen independently for K and V**, and
+**separately for the sliding-window layers**:
+
+| Precision | Storage | KV VRAM vs fp16 | Notes |
+|---|---|---:|---|
+| `fp16` | 16-bit | — | default, no quantization |
+| `int8` (`q8`) | 1 byte/value | ~−50% | the original INT8-primary mode; fastest quantized path |
+| `q6` | 4 values / 3 bytes | ~−62% | between int8 and fp16 in accuracy |
+| `int4` (`q4`) | 2 nibbles / byte | ~−75% | coarsest; A/B against q6/int8 |
+
+Scale granularity: `int8` defaults to one scale per (token, head)
+(`EXL2_KV_INT8_GROUP=0`); `q6`/`int4` default to **per-group(32)** along head_dim
+(`EXL2_KV_Q_GROUP`) — a ±31 / ±7 range needs a finer scale than a whole head to stay
+faithful. The group must divide head_dim and be a multiple of the kernel's per-lane dim
+stripe (`head_dim/32`); illegal values fall back to per-head.
+
+**Configuration** (TabbyAPI `model:` keys → env):
+
+| Config key | Env | Scope |
+|---|---|---|
+| `kv_cache` | `EXL2_KV` | full-attention layers, both K and V |
+| `kv_cache_k` / `kv_cache_v` | `EXL2_KV_K` / `EXL2_KV_V` | one side, overrides `kv_cache` |
+| `swa_kv_cache` | `EXL2_KV_SWA` | sliding-window layers, both sides |
+| `swa_kv_cache_k` / `swa_kv_cache_v` | `EXL2_KV_SWA_K` / `EXL2_KV_SWA_V` | one side of the SWA rings |
+| `kv_cache_int8: true` | `EXL2_KV_INT8=1` | legacy alias for `kv_cache: int8` |
+
+```yaml
+model:
+  kv_cache_k: fp16      # K exact — it carries most of the attention-logit error
+  kv_cache_v: q6        # V compressed
+  swa_kv_cache: int4    # sliding-window rings, separate budget
+```
+
+An explicit `kv_cache*` key overrides the legacy `kv_cache_int8` bool. A launch-time
+`EXL2_KV*` env var survives when the corresponding config key is absent.
+
+**Why SWA is separate:** on a hybrid model (Gemma-4-31B: 50 of 60 layers sliding) the
+rings are the majority of layers, so quantizing them is often the bigger VRAM win. Their
+error is also bounded by the window — it cannot accumulate over the whole context — which
+makes them more tolerant of coarse precision than full-attention layers. Rings are
+depth-bounded, so at long context the full layers still dominate total bytes.
+
+**Kernel dispatch.** Symmetric `int8`/`int8` keeps the original verified kernels:
+**decode** uses a multi-warp CUDA-core kernel (`int8_attn_fast`), and **MTP verify** on
+hd512 windows whose per-kv-head query count is 16/32 (Gemma-4 W=1/W=3) uses an
 **FA2-style pipelined tensor-core kernel** (`int8_attn_fa2`, `mma.m16n8k16` + `cp.async`);
-other verify geometries fall back to the warp kernel.
+other verify geometries fall back to the warp kernel. Every other combination — q6, int4,
+mixed K/V, quantized SWA rings — is served by the generic `kvq_attn` kernel
+(`cuda/kvq.cu`, templated head_dim × K-bits × V-bits, optional sliding-window clamp).
+**q6/int4 verify therefore runs on CUDA cores, not the tensor-core FA2 path** — measure
+total MTP tok/s, not just VRAM, before choosing them at hd512.
 
 The FA2 kernel exists because both earlier INT8 verify kernels lost to FlashInfer's fp16
 paged prefill at long context — halving the KV bytes does not help when the kernel is
@@ -667,59 +725,79 @@ and at 4k roughly parity — the win is in the long-context regime where the KV 
 
 Kill switches / A-B: `EXL2_INT8_FA2=0` falls back to HMMA, `EXL2_INT8_HMMA=0` then falls back
 to the warp kernel. Harness: `mtp/int8_fa2_test.py`.
-INT8 is the **only** full-depth KV storage on the
-full-attention layers: **no fp16 shadow alongside**, so KV VRAM is **halved (~−50%)** and
-the decode/verify KV read is halved with it. fp16 full-depth buffers exist only as
-**transient prefill staging** (prefill kernels read fp16): allocated per prefill, each chunk
-quantized into the INT8 primary as it lands, freed when prefill ends; continuation prefills
-dequantize the INT8 prefix back into staging. SWA rings stay fp16. With MTP, the drafter's
-joined KV shadow goes INT8-primary automatically and the gather pipes INT8 directly (half
-the pipe bytes). Batch-safe (per-row kv_lens + row_map); clone/offload/restore move INT8.
-Full layers with head_dim 256/512; logit-softcap models stay fp16.
-Through TabbyAPI: `model.kv_cache_int8: true` (sets `EXL2_KV_INT8`). Default off.
+**Primary storage, no shadow.** A quantized side is the **only** full-depth storage for
+that side — no fp16 copy is kept alongside, so the VRAM saving is real and the
+decode/verify KV read shrinks with it. fp16 full-depth buffers exist only as **transient
+prefill staging** (prefill kernels read fp16): allocated per prefill, each chunk quantized
+into the primary as it lands, freed when prefill ends; continuation prefills dequantize the
+committed prefix back into staging. A **fp16 side of a mixed-precision layer is persistent
+storage**, not staging — only the quantized side is packed and staged. Quantized SWA rings
+shift page-aligned over the packed stripes *and* their scales, and the staging ring shifts
+alongside them.
 
-### INT8/INT4 weight-only lm_head (opt-in, default fp16)
+Batch-safe (per-row kv_lens + row_map). Row clone, prompt-boundary ring snapshot/restore,
+and the RAM **and** disk offload tiers are precision-agnostic: the packed width, dtype and
+scale rank travel with the tensors, so a bundle restores byte-exactly at any precision
+combination. With MTP, symmetric-int8 full layers + fp16 SWA rings still pipe INT8
+directly to the drafter's shadow (half the pipe bytes); **any other combination gathers as
+fp16** ("deq" mode) into the drafter's fp16 shadow — correct, but more pipe bytes.
 
-`EXL2_HEAD_WEIGHTS=int8|int4` (TabbyAPI `model.head_weights: int8|int4`; legacy
+Supported head_dim: **64 / 128 / 256 / 512** (per layer — a layer with another head_dim
+stays fp16). Models with attention logit softcapping stay fp16. Quantized KV is served on
+the **TP/MP path**; the single-process scalar forward still reads fp16 rings.
+
+### INT8/Q6/INT4 weight-only lm_head (opt-in, default fp16)
+
+`EXL2_HEAD_WEIGHTS=int8|q6|int4` (TabbyAPI `model.head_weights: int8|q6|int4`; legacy
 `EXL2_HEAD_INT8=1` / `model.head_int8: true` = int8) quantizes the **fp16 (HB16)
 lm_head** at load to symmetric per-group weight-only quant + fp16 scales and
-**drops the fp16 copy** — the quantized copy is primary, no shadow. INT8 uses
-group 128 (~50% head VRAM; vocab-parallel Gemma-4-31B: 672 → 336 MB/rank); INT4
-uses group 32, packed two nibbles/byte (~72% head VRAM: 672 → ~189 MB/rank).
+**drops the fp16 copy** — the quantized copy is primary, no shadow.
+
+| Mode | Group | Packing | Head VRAM (vocab-parallel Gemma-4-31B) |
+|---|---:|---|---|
+| `int8` | 128 | 1 byte/weight | 672 → 336 MB/rank (~−50%) |
+| `q6` | 32 | 4 weights / 3 bytes | 672 → ~252 MB/rank (~−62%) |
+| `int4` | 32 | 2 nibbles / byte | 672 → ~189 MB/rank (~−72%) |
+
 The logits GEMV weight traffic drops accordingly: decode, MTP verify (B×(W+1)
 rows, kernel m≤16) and prefill last-token logits run the weight-only kernel
-(`mtp_int8_gemm` / `mtp_int4_gemm`, fp32 accumulate, graph-capturable). Built-in
-MTP draft-head logits read the same shard; the sparse-head rebuild and DFlash
+(`mtp_int8_gemm` / `mtp_q6_gemm` / `mtp_int4_gemm`, fp32 accumulate, graph-capturable).
+Built-in MTP draft-head logits read the same shard; the sparse-head rebuild and DFlash
 head assembly dequantize only on those cold paths. LoRA replacement heads stay
 fp16. HB8/HB6 quantized heads are untouched (still unsupported on MP — use
-`-hb 16`). INT4 logits are coarser than INT8 — MTP/EAGLE acceptance can drop
-more; A/B against int8 on your workload. Harnesses: `mtp/head_int8_test.py`,
+`-hb 16`). Coarser logits move MTP/EAGLE acceptance more: **q6 sits between int8 and
+int4** — A/B against int8 on your workload. Harnesses: `mtp/head_int8_test.py`,
 `mtp/int4_weight_test.py`. Default fp16.
 
-### INT8/INT4 MTP drafter (opt-in, default fp16)
+### INT8/Q6/INT4 MTP drafter (opt-in, default fp16)
 
 Two independent gates for the MTP drafter — the assistant drafter, **the built-in
 Qwen3.5/Qwen3.8 drafter** (`mtp_qwen35.py`) and the EAGLE drafter:
 
-- **`EXL2_MTP_WEIGHTS=int8|int4`** (legacy `EXL2_MTP_INT8_W=1` = int8) — weight-only
+- **`EXL2_MTP_WEIGHTS=int8|q6|int4`** (legacy `EXL2_MTP_INT8_W=1` = int8) — weight-only
   quantized GEMVs (custom warp-per-row CUDA kernels; no Triton). INT8: per-output-row
   symmetric + fp16 scales on the assistant/built-in drafters, per-group(128) on EAGLE;
-  halves the drafter's weight-read bandwidth. INT4: per-group(32) symmetric, packed
+  halves the drafter's weight-read bandwidth. Q6: per-group(32), 4 weights / 3 bytes
+  (~62% weight VRAM) — between int8 and int4. INT4: per-group(32) symmetric, packed
   nibbles (~72% weight VRAM, ~4× less weight traffic than fp16); the finer groups keep
   outlier-dominated rows accurate (per-row quant collapsed EAGLE drafts at serving
   activation magnitudes). Kernel parity rel_L2 ≈ 4e-4 (INT8) / ~2e-3 (INT4) vs the
   dequantized reference. Measured INT8 at 25k ctx (4×3090, 200 W, temp 1, W=3): head
   GEMV 1.66× faster, draft phase −31%, acceptance-normalized generation **+12%**.
-  INT4 draft tokens shift more (coarser weights) — speculative acceptance keeps the
-  OUTPUT distribution exact; only the acceptance rate can move. A/B against int8.
+  Coarser draft tokens shift more — speculative acceptance keeps the OUTPUT
+  distribution exact; only the acceptance rate can move. A/B against int8.
+  Applies to **all** drafters (assistant, built-in Qwen3.5/3.8, EAGLE, DFlash) and to
+  the sparse draft head's subset GEMM.
 - **`EXL2_MTP_INT8_KV`** — **INT8-primary** gathered K/V shadow for the full-attention
   layers: the full-depth fp16 shadow is *replaced* by INT8 + fp16 scales (**~−40% shadow
   VRAM**), gather deltas quantize through a small staging buffer, and clone / RAM-offload
   / restore move INT8. The drafter's cross-attention reads it with the split-KV INT8
   flash-decode kernel (graph-safe, per-row device kv_lens, logical→physical row map for
-  batched slot subsets). SWA rings stay fp16 (small). At 25k the INT8 attention kernel is
-  currently a touch slower than FlashInfer fp16 (−3% generation; kernel tuning pending) —
-  the long-context payoff is the halved KV read. **Both gates together: +9.5%**
+  batched slot subsets). This direct INT8 pipe applies to symmetric-int8 full layers with
+  fp16 SWA rings; other target precisions gather as fp16 (see
+  [Quantized KV cache](#quantized-kv-cache-opt-in-default-fp16)). At 25k the INT8 attention
+  kernel is currently a touch slower than FlashInfer fp16 (−3% generation; kernel tuning
+  pending) — the long-context payoff is the halved KV read. **Both gates together: +9.5%**
   acceptance-normalized at 25k.
 
 **Built-in drafter semantics:** `mtp_weights` quantizes the `mtp.*` matrices + the
@@ -732,10 +810,64 @@ and compose with `sparse_draft_head` (the subset GEMM goes INT8/INT4 too).
 **EAGLE drafter semantics:** the fp16 layer originals are DROPPED (the 128B target
 leaves no GPU room for both); quantization runs on CPU at load. m≤16 runs the
 weight-only kernel; prefill (m>16) block-dequantizes to fp16 + cuBLAS GEMM (W8A16).
+EAGLE is **EAGLE-1** (single final hidden state, feature recurrence, chain drafts).
 
-Through TabbyAPI: `draft_model.mtp_weights: int8|int4` (legacy
-`draft_model.mtp_int8_weights: true` = int8) / `draft_model.mtp_int8_kv: true`.
+**EAGLE own-KV precision** — `EXL2_EAGLE_KV` / `EXL2_EAGLE_KV_K` / `EXL2_EAGLE_KV_V`
+(TabbyAPI `draft_model.mtp_kv_cache` / `mtp_kv_cache_k` / `mtp_kv_cache_v`), same
+`fp16|int8|q6|int4` options as the target cache, K and V independent. The quantized copy
+is primary; fp16 buffers exist only as transient prefill staging. `int8` keeps
+`EXL2_EAGLE_KV_GROUP` (default **32** — EAGLE's `fc_in` amplifies activation outliers, so
+a single per-head scale over 128 dims saturates attention and collapses drafts);
+`q6`/`int4` use `EXL2_EAGLE_KV_Q_GROUP` (default 32). Legacy `mtp_int8_kv: true` = int8/int8.
+
+> The Gemma-4 **assistant** drafter has no own KV — it cross-attends to the target's live
+> KV. For it, the target's `kv_cache` / `swa_kv_cache` settings are what matter.
+
+**EAGLE diagnostics** (all default off):
+
+| Variable | Purpose |
+|---|---|
+| `EXL2_EAGLE_VERIFY=1` | Load-time verify warmup — separates an implementation fault from a drafter/finetune feature mismatch |
+| `EXL2_EAGLE_DEBUG_TOKENS=1` | Per-round draft-vs-target token comparison (scalar + batch MP drivers), plus prefill state / own-KV RMS fingerprints |
+| `EXL2_EAGLE_TORCH_ATTN=1` | A/B: torch-reference draft attention instead of the INT8 decode kernel |
+| `EXL2_EAGLE_HEAD_CHECK=1` | Periodic draft/head top-5 + own-KV RMS dump |
+
+**Draft CUDA graph:** the whole-window drafter graph covers **scalar B=1 as well as
+batch** (the scalar `draft_window` previously had no graph path at all and always ran
+eager). Under `mtp_tp` the graph captures from the first prompt because the sparse head
+activates early (see below).
+
+Through TabbyAPI: `draft_model.mtp_weights: int8|q6|int4` (legacy
+`draft_model.mtp_int8_weights: true` = int8) / `draft_model.mtp_int8_kv: true` /
+`draft_model.mtp_kv_cache[_k|_v]`.
 All default fp16/off; fp16 paths are unchanged when disabled.
+
+### Sparse draft head (opt-in)
+
+`EXL2_SPARSE_DRAFT_HEAD=N` (TabbyAPI `draft_model.sparse_draft_head: N`) restricts the
+drafter's vocab head to the N most-frequent observed tokens, shrinking the draft GEMV.
+The target's full head still verifies, so the output distribution is unchanged.
+
+- **Early activation:** the head activates after **256** observed tokens
+  (`EXL2_SPARSE_MIN_OBSERVED`, was 4096). The old threshold meant a cold server never
+  activated it on short prompts, which also kept the TP draft graph from capturing.
+- **Miss-gate validation:** a bad cold subset is caught in the **first reply** — if the
+  target's chosen token falls outside the subset too often, the head disables itself and
+  re-enables after a cooldown (`EXL2_SPARSE_REENABLE_TOKENS`, default 8192).
+- The subset GEMM honours `mtp_weights` (int8/q6/int4) and uses per-group(128) scales.
+
+### LoRA on tensor parallel + MTP
+
+Adapters work on every TP layout, including the row-parallel `down_proj` paths
+(`EXL2_TP_DOWN_RS=1`, `EXL2_TP_ROW_REPL_DOWN`). Each rank computes its shard's LoRA delta
+`(x_shard @ A[a:b]) @ B` and adds it to the full-hidden partial **before** the
+reduce-scatter (prefill) / all-reduce (decode), so the collective sums every rank's
+contribution exactly once. Previously any LoRA raised `NotImplementedError` on those
+layouts, forcing `DOWN_RS=0` on MP+MTP batch.
+
+Multi-batch applies a **per-row adapter mask**, so different slots can carry different
+adapters (or none) in the same batch. LoRA identity travels with a cloned lineage.
+LoRA replacement `lm_head`s stay fp16 (the weight-only head quantization is skipped).
 
 ### MoE expert CPU/RAM offload (opt-in, by expert count)
 
@@ -773,19 +905,24 @@ parity gap (prefill logits cos ~0.83 vs single-device, present in replicated MP 
 still open, so sharded Qwen3 output is not yet verified coherent — keep it opt-in until
 that attention bug is fixed (see `newplan.md`). Gemma-4 (the tested family) is unaffected.
 
-### INT8 & offload — quick configuration
+### Quantization & offload — quick configuration
 
 All INT8/offload features are **opt-in, default off**; the fp16 paths are byte-identical
 when disabled. Each is independent — enable any combination.
 
 | Feature | TabbyAPI option | Env var | Effect | VRAM |
 |---|---|---|---|---|
-| Target KV INT8 **primary** | `model.kv_cache_int8: true` | `EXL2_KV_INT8=1` | decode + verify read INT8 (full layers) | **−~50% KV** (no fp16 shadow) |
+| Target KV INT8 **primary** | `model.kv_cache_int8: true` or `kv_cache: int8` | `EXL2_KV_INT8=1` / `EXL2_KV=int8` | decode + verify read INT8 (full layers) | **−~50% KV** (no fp16 shadow) |
+| Target KV **q6 / int4** | `model.kv_cache: q6` \| `int4` | `EXL2_KV=q6` \| `int4` | finer VRAM/quality trade; CUDA-core verify | **−~62% / −~75% KV** |
+| **Per-side** K/V precision | `model.kv_cache_k: fp16` + `kv_cache_v: q6` | `EXL2_KV_K` / `EXL2_KV_V` | K exact, V compressed | mixed |
+| **SWA-ring** precision (separate) | `model.swa_kv_cache[_k\|_v]` | `EXL2_KV_SWA[_K\|_V]` | sliding layers quantized independently | **−50…75% ring KV** |
 | INT8 weight-only **lm_head** (HB16) | `model.head_weights: int8` (legacy `head_int8: true`) | `EXL2_HEAD_WEIGHTS=int8` | ~2× logits GEMV (decode + verify) | **−~50% head** (fp16 dropped) |
+| Q6 weight-only **lm_head** (HB16) | `model.head_weights: q6` | `EXL2_HEAD_WEIGHTS=q6` | between int8 and int4 | **−~62% head** |
 | INT4 weight-only **lm_head** (HB16) | `model.head_weights: int4` | `EXL2_HEAD_WEIGHTS=int4` | ~4× logits GEMV; coarser logits — A/B acceptance | **−~72% head** (fp16 dropped) |
 | MTP drafter INT8 **weights** | `draft_model.mtp_weights: int8` (legacy `mtp_int8_weights: true`) | `EXL2_MTP_WEIGHTS=int8` | +12% gen @25k | ~neutral |
-| MTP drafter INT4 **weights** | `draft_model.mtp_weights: int4` | `EXL2_MTP_WEIGHTS=int4` | ~4× less draft weight traffic; A/B acceptance | **−~72% drafter weights** (EAGLE) |
+| MTP drafter Q6/INT4 **weights** | `draft_model.mtp_weights: q6` \| `int4` | `EXL2_MTP_WEIGHTS=q6` \| `int4` | less draft weight traffic; A/B acceptance | **−~62% / −~72% drafter weights** |
 | MTP KV INT8 **primary** | `draft_model.mtp_int8_kv: true` | `EXL2_MTP_INT8_KV=1` | halved long-ctx draft KV read | **−~40% MTP shadow** |
+| EAGLE **own-KV** precision | `draft_model.mtp_kv_cache[_k\|_v]` | `EXL2_EAGLE_KV[_K\|_V]` | fp16/int8/q6/int4, per side | **−50…75% own KV** |
 | MoE expert offload | `model.moe_offload_experts: N` | `EXL2_MOE_OFFLOAD=N` | fit big MoE on small cards | experts → host RAM |
 | MoE expert TP sharding (experimental) | — | `EXL2_MOE_TP_SHARD=1` | split experts across ranks | ~world× less expert VRAM/RAM |
 
@@ -813,14 +950,18 @@ draft_model:
 Or purely via environment (no TabbyAPI): `EXL2_KV_INT8=1 EXL2_MTP_INT8_W=1
 EXL2_MTP_INT8_KV=1 EXL2_MOE_OFFLOAD=8`.
 
-**Which INT8 KV mode to pick:** the *target* shadow (`kv_cache_int8`) is **speed-only** —
-it keeps fp16 primary because FlashInfer prefill/verify still read fp16, so it *adds*
-~50% KV VRAM; use it when you want faster base decode and have VRAM headroom. The *MTP*
-shadow (`mtp_int8_kv`) is **INT8-primary** — it drops the fp16 copy and *reduces* VRAM
-~40%; use it to save drafter VRAM (small short-ctx speed cost until the INT8 attention
-kernel is tuned). Making the **target** cache INT8-primary (VRAM-reducing) requires a
-competitive INT8 verify/prefill attention kernel and is tracked as future work — see
-`newplan.md` (P10b).
+**Which KV mode to pick:** both the *target* cache (`kv_cache_int8` / `kv_cache`) and the
+*MTP* shadow (`mtp_int8_kv`) are **PRIMARY** — the quantized copy replaces the fp16 one,
+so both **reduce** VRAM (target ~−50% at int8, MTP shadow ~−40%). Neither keeps an fp16
+shadow alongside. (The old "target INT8 is speed-only and adds ~50% VRAM" design was
+replaced on 2026-11-24; fp16 full-depth buffers now exist only as transient prefill
+staging.)
+
+For a finer VRAM/quality trade than int8, use `kv_cache: q6` (~−62%) or `int4` (~−75%),
+and set the sliding-window rings separately with `swa_kv_cache`. K and V can differ —
+`kv_cache_k: fp16` + `kv_cache_v: q6` keeps the attention logits exact while compressing
+the value read. See [Quantized KV cache](#quantized-kv-cache-opt-in-default-fp16) for the
+kernel-dispatch caveat (q6/int4 verify runs on CUDA cores, not the tensor-core FA2 path).
 
 ### Priority prompt scheduler (opt-in, MP + MTP multi-batch)
 
@@ -906,9 +1047,17 @@ The same reference lives in
 | `EXL2_MTP_BONUS_ELIM` | 1 | Eliminate the separate 1-token bonus forward; 0 = old protocol |
 | `EXL2_MTP_TARGET_NORM` | 1 | Built-in drafter: apply the target's final norm to piped states |
 | `EXL2_MTP_WARMUP` | 1 | Pre-compile FlashInfer kernels at load (dummy prefill + draft step) |
-| `EXL2_MTP_WEIGHTS` | fp16 (tabby `mtp_weights`) | Drafter weight precision: fp16/int8/int4 (overrides `EXL2_MTP_INT8_W`) |
+| `EXL2_MTP_WEIGHTS` | fp16 (tabby `mtp_weights`) | Drafter weight precision: fp16/int8/q6/int4 (overrides `EXL2_MTP_INT8_W`) |
 | `EXL2_MTP_INT8_W` | 0 (tabby `mtp_int8_weights`) | Legacy INT8 drafter GEMV weights (= `EXL2_MTP_WEIGHTS=int8`) |
-| `EXL2_MTP_INT8_KV` | 0 (tabby `mtp_int8_kv`) | INT8-primary gathered shadow / built-in own-KV |
+| `EXL2_MTP_INT8_KV` | 0 (tabby `mtp_int8_kv`) | INT8-primary gathered shadow / built-in own-KV / legacy EAGLE own-KV int8 |
+| `EXL2_EAGLE_KV` | unset (tabby `mtp_kv_cache`) | EAGLE own-KV precision, both sides: fp16/int8/q6/int4 |
+| `EXL2_EAGLE_KV_K` / `EXL2_EAGLE_KV_V` | unset (tabby `mtp_kv_cache_k` / `_v`) | One side of EAGLE's own KV, overrides `EXL2_EAGLE_KV` |
+| `EXL2_EAGLE_KV_GROUP` | 32 | EAGLE int8 own-KV scale group along head_dim (0 = per-head) |
+| `EXL2_EAGLE_KV_Q_GROUP` | 32 | EAGLE q6/int4 own-KV scale group |
+| `EXL2_EAGLE_VERIFY` | 0 | Load-time EAGLE verify warmup (implementation-fault vs finetune-mismatch localizer) |
+| `EXL2_EAGLE_DEBUG_TOKENS` | 0 | Per-round draft-vs-target token log + prefill state / own-KV RMS fingerprints |
+| `EXL2_EAGLE_TORCH_ATTN` | 0 | A/B: torch-reference draft attention instead of the INT8 decode kernel |
+| `EXL2_EAGLE_HEAD_CHECK` | 0 | Periodic draft/head top-5 + own-KV RMS dump |
 | `EXL2_VERIFY_PREFILL` | 1 | hd512 verify via single-pass paged prefill; 0 = per-row split-KV decode (slower at long ctx) |
 | `EXL2_VERIFY_HD512_SPLIT` | 0 | Custom hd512 split-KV verify kernel (A/B; measured slower than FI) |
 | `EXL2_BATCH_DRAFT_PERROW` | 0 | A/B: per-row batch draft FI wrappers |
@@ -920,6 +1069,7 @@ The same reference lives in
 | Variable | Default | Purpose |
 |---|---|---|
 | `EXL2_SPARSE_DRAFT_HEAD` | 0 (tabby `sparse_draft_head` sets it) | Sparse vocab-subset size for the draft head |
+| `EXL2_SPARSE_MIN_OBSERVED` | 256 | Observed-token threshold before the head activates (was 4096; lower it for very short prompts) |
 | `EXL2_SPARSE_REENABLE_TOKENS` | 8192 | New-token cooldown before a miss-gate-disabled head re-enables |
 | `EXL2_SPARSE_REBUILD_MIN_CHANGE` | 0.02 | Min frequency-subset change to trigger a rebuild |
 
@@ -927,8 +1077,14 @@ The same reference lives in
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `EXL2_KV_INT8` | 0 (tabby `kv_cache_int8`) | INT8-primary target KV cache |
-| `EXL2_HEAD_WEIGHTS` | fp16 (tabby `head_weights`) | lm_head weight precision: fp16/int8/int4 (HB16; overrides `EXL2_HEAD_INT8`) |
+| `EXL2_KV_INT8` | 0 (tabby `kv_cache_int8`) | Legacy INT8-primary target KV (= `EXL2_KV=int8` when nothing explicit is set) |
+| `EXL2_KV` | unset (tabby `kv_cache`) | Full-attention KV precision, both sides: fp16/int8/q6/int4 |
+| `EXL2_KV_K` / `EXL2_KV_V` | unset (tabby `kv_cache_k` / `_v`) | One side of the full-attention KV, overrides `EXL2_KV` |
+| `EXL2_KV_SWA` | unset (tabby `swa_kv_cache`) | Sliding-window ring precision, both sides (default fp16) |
+| `EXL2_KV_SWA_K` / `EXL2_KV_SWA_V` | unset (tabby `swa_kv_cache_k` / `_v`) | One side of the SWA rings, overrides `EXL2_KV_SWA` |
+| `EXL2_KV_INT8_GROUP` | 0 | Target int8 KV scale group along head_dim (0 = per-(token,head)) |
+| `EXL2_KV_Q_GROUP` | 32 | Target q6/int4 KV scale group (must divide hd and be a multiple of hd/32) |
+| `EXL2_HEAD_WEIGHTS` | fp16 (tabby `head_weights`) | lm_head weight precision: fp16/int8/q6/int4 (HB16; overrides `EXL2_HEAD_INT8`) |
 | `EXL2_HEAD_INT8` | 0 (tabby `head_int8`) | Legacy INT8 weight-only lm_head (= `EXL2_HEAD_WEIGHTS=int8`; load-time quantize, fp16 dropped) |
 | `EXL2_INT8_FA2` | 1 | FA2-style INT8 verify kernel dispatch gate (shape-gated); 0 disables the stage |
 | `EXL2_INT8_HMMA` | 1 | HMMA INT8 verify kernel dispatch gate; 0 disables the stage |
@@ -1029,7 +1185,10 @@ runs behind an OpenAI-compatible API with:
 - TP CUDA graphs (`tp_graphs`) and FlashInfer controls,
 - Gemma-4 **thinking** (thought-channel `reasoning_content`) and **tool calls** (`gemma4` tool
   format), plus `reasoning_effort` on chat completions,
-- the experimental features above (multi-batch, prompt-cache RAM offload, DFlash).
+- **structured output** (grammar / JSON schema) on the MP + MTP speculative path, not just
+  single-process,
+- per-side / per-layer-class **KV precision**, weight-only head/drafter quantization, LoRA,
+- the experimental features above (multi-batch, prompt-cache RAM + disk offload, DFlash).
 
 See the TabbyAPI repo's
 [docs/11.-ReadyArt-ExLlamaV2-Fork.md](https://github.com/Ready-Art/tabbyAPI-Fork/blob/ReadyArt/docs/11.-ReadyArt-ExLlamaV2-Fork.md)
@@ -1043,6 +1202,22 @@ and `-crs on` (shard calibration rows), or run several conversions in parallel o
 ```sh
 python convert.py -i <hf_fp16_model> -o <work_dir> -cf <out_dir> \
     -b 6.0 -hb 16 -d 0,1,2,3 -crs on
+```
+
+**Multi-GPU quantization** (`-d 0,1,2,3`) distributes *independent tensors* across devices
+— tensors are never split. The first entry is the primary. Quantization workers release the
+GIL so the devices actually run concurrently (they previously serialized on it), and
+Hessian inversion is sharded by group across the `-d` devices instead of running entirely on
+the primary. `-crs on` additionally shards *calibration rows* across devices (one module
+replica each); it is **off by default** because it needs VRAM for a replica per device, and
+a device that cannot hold one is dropped.
+
+**Very large models (e.g. 128B):** split measurement from quantization so the measurement
+pass does not have to co-reside with the quant working set:
+
+```sh
+python convert.py -i <hf_model> -o <work> -om measurement.json ...   # pass 1: measure only
+python convert.py -i <hf_model> -o <work> -cf <out> -m measurement.json ...  # pass 2: quantize
 ```
 
 See **[doc/convert.md](doc/convert.md)** for all arguments, the multi-GPU process, parallel
