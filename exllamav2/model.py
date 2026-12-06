@@ -2524,7 +2524,7 @@ class ExLlamaV2:
                     # landed collective corrupts the drafter's own-KV prefill (the
                     # MP-only EAGLE whitespace-attractor collapse; single-process
                     # forwards, which have no cross-rank collective, are unaffected).
-                    if self.tp_context is not None:
+                    if self.tp_context is not None and x.is_cuda:
                         torch.cuda.current_stream(x.device).synchronize()
                     r["states"][idx] = x.clone()
                     if idx == self.head_layer_idx - 1:
@@ -2563,6 +2563,12 @@ class ExLlamaV2:
                           f"len={len(x) if isinstance(x, (list, tuple)) else '-'} "
                           f"shapes={[tuple(t.shape) for t in x] if isinstance(x, (list, tuple)) else '-'}",
                           flush=True)
+
+                if os.environ.get("EXL2_RESIDUAL_TRACE") and isinstance(x, torch.Tensor):
+                    _xf = x.float()
+                    print(f"[res-trace] {idx} {getattr(module, 'key', type(module).__name__)} "
+                          f"rms={_xf.pow(2).mean().sqrt().item():.5f} "
+                          f"sum={_xf.sum().item():.3f}", flush=True)
 
                 if preprocess_only and idx == self.last_kv_layer_idx:
                     x = None

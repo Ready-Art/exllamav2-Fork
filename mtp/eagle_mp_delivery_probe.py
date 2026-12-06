@@ -1,13 +1,13 @@
 """MP multiprocess EAGLE prefill-state delivery probe (real Behemoth).
 
-Replicates the SERVING prefill path exactly: TPProcessGroup workers +
-pg.forward_row_states -> drafter.prefill_target_row -> draft_window. The
-single-process TP probe (eagle_real_features_probe PROBE_TP=1) is CLEAN
-(states rms 0.7432, own-KV [2.22,2.20], drafts [1317,1058,1095], first token
-matches target). If THIS multiprocess run collapses / differs, the corruption
-is in the MP worker/pipe state delivery, not the TP compute.
+Replicates the SERVING prefill path: TPProcessGroup workers +
+pg.forward_row_states -> drafter.prefill_row -> draft_window, then judges the
+drafts against the TARGET'S OWN greedy continuation (draft quality, not mere
+diversity). PROBE_T varies the prompt length to A/B the EXL2.5 shared-input
+transform gate in mlp.forward_tp_old (applied only for rows <= 256; longer
+prefills fall back to the GEMM's internal per-GEMM transform).
 
-Usage: venv/bin/python mtp/eagle_mp_delivery_probe.py
+Usage: PROBE_T=512 venv/bin/python mtp/eagle_mp_delivery_probe.py
 """
 import os, sys
 import torch
@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 BEHEMOTH = "/home/westfox35/exl2work/models/Behemoth-128B-v3-EXL25-4U-HAD-AWQ-HB16"
 EAGLE = "/home/westfox35/exl2work/models/Mistral-Medium-3.5-128B-EAGLE"
 TEXT = "/home/westfox35/exl2work/behemoth_sample.txt"
-T = 512
+T = int(os.environ.get("PROBE_T", "512"))
 
 
 def main():
@@ -45,24 +45,36 @@ def main():
         drafter.reset_row(0)
         pg.mtp_set_seq_len_row(0, 0)
         lg, rs = pg.forward_row_states(0, ids)
-        rsf = rs.float()
-        print(f"[mp-delivery] forward_row_states rs shape={tuple(rs.shape)} "
-              f"rms={rsf.pow(2).mean().sqrt().item():.4f} sum={rsf.sum().item():.3f} "
-              f"(single-process TP ref: rms 0.7432 sum -27858.6)", flush=True)
+        rsf = rs.float().cpu()
+        torch.save(rsf, f"/tmp/mp_states_{T}.pt")
+        print(f"[mp-delivery] T={T} rs shape={tuple(rs.shape)} "
+              f"rms={rsf.pow(2).mean().sqrt().item():.4f} "
+              f"sum={rsf.sum().item():.3f}", flush=True)
         bonus = lg[:, -1:].argmax(-1).view(1, 1)
-        print(f"[mp-delivery] target greedy bonus={int(bonus[0,0])} (ref 6370)", flush=True)
-        drafter.prefill_row(0, ids, rs.float().cpu(), 0)
-        ft = drafter.draft_window(bonus, rs[:, -1:].float().cpu(), T, 3)
-        drafts = ft[0].tolist() if isinstance(ft, tuple) else ft[0].tolist()
-        print(f"[mp-delivery] EAGLE drafts={drafts} (single-process TP ref [1317,1058,1095])", flush=True)
-        ws = {1032, 1319, 1044, 1045, 1049, 1058, 1109, 1110}
-        nws = sum(t in ws for t in drafts)
-        if nws >= 2 or drafts[0] != 1317:
-            print("[mp-delivery] VERDICT: MP delivery DIFFERS from clean single-process TP "
-                  "-> corruption in MP worker/pipe state delivery", flush=True)
+        drafter.prefill_row(0, ids, rsf, 0)
+        ft = drafter.draft_window(bonus, rsf[:, -1:], T, 3)
+        if isinstance(ft, tuple):
+            ft = ft[0]
+        drafts = ft[0].tolist()
+        # Target's OWN greedy continuation = the correctness reference for drafts.
+        cur = bonus
+        tgt = []
+        for _ in range(3):
+            lg2, _st = pg.forward_state_row(0, cur, last_id_only=True)
+            nxt = int(lg2.float().argmax(-1).item())
+            tgt.append(nxt)
+            cur = torch.tensor([[nxt]], dtype=torch.long)
+        match = [d == t for d, t in zip(drafts, tgt)]
+        print(f"[mp-delivery] T={T} bonus={int(bonus[0,0])} drafts={drafts} "
+              f"target_cont={tgt} match={match}", flush=True)
+        if match[0]:
+            print(f"[mp-delivery] T={T} VERDICT: first draft CORRECT "
+                  f"(rows={'<=256 shared-transform' if T <= 256 else '>256 per-GEMM transform'})",
+                  flush=True)
         else:
-            print("[mp-delivery] VERDICT: MP delivery MATCHES clean single-process TP "
-                  "-> collapse is elsewhere in the serving round protocol", flush=True)
+            print(f"[mp-delivery] T={T} VERDICT: first draft WRONG "
+                  f"(rows={'<=256 shared-transform' if T <= 256 else '>256 per-GEMM transform'})",
+                  flush=True)
     pg.close()
 
 

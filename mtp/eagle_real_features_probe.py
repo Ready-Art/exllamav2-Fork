@@ -43,7 +43,10 @@ def main():
         logits, states = out[0], out[1]
         states = states.float().cpu()
         base_lg = logits[0, -1].float()
-    print(f"[real] states rms={states.pow(2).mean().sqrt().item():.4f} (pre-norm); "
+    _tag = "tp" if os.environ.get("PROBE_TP", "0") != "0" else "naive"
+    torch.save(states, f"/tmp/ref_states_{_tag}.pt")
+    print(f"[real] states rms={states.pow(2).mean().sqrt().item():.4f} "
+          f"sum={states.sum().item():.3f} (pre-norm); "
           f"target greedy top5={base_lg.topk(5).indices.tolist()}", flush=True)
     d = EagleMistralDrafter(model, EAGLE, device=0, num_draft_tokens=3,
                             max_seq_len=T + 8, max_batch=1)
