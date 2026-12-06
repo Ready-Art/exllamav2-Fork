@@ -194,12 +194,15 @@ class EagleMistralDrafter:
         # EXL2_EAGLE_KV_V override one side (fp16 / int8 / q6 / int4). The legacy
         # EXL2_MTP_INT8_KV=1 still means int8/int8 when nothing explicit is set.
         from exllamav2.cache import kv_resolve_modes
-        # EAGLE own-KV defaults to FP16 (not the legacy INT8 fallback). The drafter
-        # free-runs its recurrence over the WHOLE prompt's own-KV (1292+ slots);
-        # INT8 per-group quantization error compounds through that recurrence and
-        # the head logits collapse to low-confidence byte tokens (layer-debug
-        # 2026-12-06: norm_out half-scale, logits top5 all 0-255). The own-KV is
-        # only 2 layers (a few MB), so fp16 is cheap. EXL2_EAGLE_KV still overrides.
+        # EAGLE own-KV defaults to Q6. Empirically (user A/B 2026-12-06) the fp16
+        # own-KV GQA-12 attention path (FI decode / torch fallback) AND the int8
+        # path both collapse the free-run recurrence to a byte/space attractor
+        # (acc 0/3, p_tgt~0), while q6 via kvq_decode restores real-word drafts
+        # (acc 1-3/3, p_tgt 0.8-1.0). kvq_decode infers per-side granularity from
+        # the scale shapes and handles GQA-12; the draft graph uses it too
+        # (a03fe9f). q6 own-KV is tiny (2 layers). Explicit EXL2_EAGLE_KV /
+        # EXL2_EAGLE_KV_K/_V / mtp_kv still override this default.
+        os.environ.setdefault("EXL2_EAGLE_KV", "q6")
         self._kv_bits, _ = kv_resolve_modes("EXL2_EAGLE_KV", "EXL2_EAGLE_KV_SWA",
                                             False)
         self._int8_kv = self._kv_bits != (16, 16)
