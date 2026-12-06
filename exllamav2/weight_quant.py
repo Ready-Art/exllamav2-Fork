@@ -26,13 +26,13 @@ INT4_GROUP = 32
 
 
 def resolve_weight_mode(new_env: str, legacy_env: str) -> str:
-    """Resolve 'fp16' / 'int8' / 'int4' from the string gate + legacy bool gate."""
+    """Resolve 'fp16' / 'int8' / 'int4' / 'q6' from the string gate + legacy bool gate."""
     v = os.environ.get(new_env, "").strip().lower()
     if v:
         if v in ("fp16", "f16", "float16", "half"):
             return "fp16"
-        if v in ("int8", "int4"):
-            return v
+        if v in ("int8", "int4", "q6", "int6", "6bit"):
+            return "q6" if v in ("q6", "int6", "6bit") else v
         print(f"[weight-quant] unrecognized {new_env}={v!r}; staying fp16", flush=True)
         return "fp16"
     return "int8" if os.environ.get(legacy_env, "0") != "0" else "fp16"
@@ -66,6 +66,66 @@ def quantize_int4(w: torch.Tensor, group: int) -> tuple[torch.Tensor, torch.Tens
         q[i:i + blk.shape[0]] = lo | (hi << 4)
         s[i:i + blk.shape[0]] = sc.squeeze(-1).half()
     return q.contiguous(), s.contiguous()
+
+
+Q6_GROUP = 32
+
+
+def q6_group_for(K: int) -> int:
+    """Group size for a K-wide Q6 weight: 32 when it divides K, else per-row (K).
+    Returns 0 when K % 4 != 0 (4-weights-per-3-bytes packing needs K divisible by 4).
+    The mtp_q6_gemm kernel requires group % 4 == 0 and K % group == 0."""
+    if K % 4 != 0:
+        return 0
+    if K % Q6_GROUP == 0:
+        return Q6_GROUP
+    return K
+
+
+def quantize_q6(w: torch.Tensor, group: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric per-group Q6 (range -31..31). w (N, K) fp16/fp32 -> (packed uint8
+    (N, K*3/4), fp16 scales (N, K/group)). Four 6-bit weights pack into 3 bytes:
+      b0 = v0[5:0] | v1[1:0]<<6
+      b1 = v1[5:2] | v2[3:0]<<4
+      b2 = v2[5:4] | v3[5:0]<<2
+    Requires K % group == 0, group % 4 == 0, K % 4 == 0."""
+    N, K = w.shape
+    assert K % group == 0 and group % 4 == 0 and K % 4 == 0, \
+        f"quantize_q6: group {group} must divide K {K} and be a multiple of 4"
+    ng = K // group
+    q = torch.empty((N, K * 3 // 4), dtype=torch.uint8, device=w.device)
+    s = torch.empty((N, ng), dtype=torch.half, device=w.device)
+    for i in range(0, N, 4096):
+        blk = w[i:i + 4096].float().view(-1, ng, group)
+        sc = blk.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 31.0
+        v = torch.round(blk / sc).clamp_(-31, 31).to(torch.int32).view(-1, K // 4, 4)
+        v0, v1, v2, v3 = v[:, :, 0], v[:, :, 1], v[:, :, 2], v[:, :, 3]
+        b0 = (v0 & 63) | ((v1 & 3) << 6)
+        b1 = ((v1 >> 2) & 15) | ((v2 & 15) << 4)
+        b2 = ((v2 >> 4) & 3) | ((v3 & 63) << 2)
+        packed = torch.stack((b0, b1, b2), dim=-1).to(torch.uint8).view(-1, K * 3 // 4)
+        q[i:i + blk.shape[0]] = packed
+        s[i:i + blk.shape[0]] = sc.squeeze(-1).half()
+    return q.contiguous(), s.contiguous()
+
+
+def dequant_q6(q: torch.Tensor, s: torch.Tensor, group: int) -> torch.Tensor:
+    """fp16 reconstruction of packed Q6 rows (cold paths only). q (n, K*3/4) uint8,
+    s (n, K/group) fp16 -> (n, K) fp16."""
+    n, K34 = q.shape
+    K = K34 * 4 // 3
+    out = torch.empty((n, K), dtype=torch.half, device=q.device)
+    for i in range(0, n, 32768):
+        qb = q[i:i + 32768].view(-1, K // 4, 3).to(torch.int32)
+        b0, b1, b2 = qb[:, :, 0], qb[:, :, 1], qb[:, :, 2]
+        v0 = b0 & 63
+        v1 = (b0 >> 6) | ((b1 & 15) << 2)
+        v2 = (b1 >> 4) | ((b2 & 3) << 4)
+        v3 = (b2 >> 2) & 63
+        v = torch.stack((v0, v1, v2, v3), dim=-1).view(-1, K)
+        v = torch.where(v >= 32, v - 64, v)  # sign-extend 6-bit
+        out[i:i + qb.shape[0]] = v.half() * s[i:i + qb.shape[0]].repeat_interleave(group, dim=1)
+    return out
 
 
 def dequant_int4(q: torch.Tensor, s: torch.Tensor, group: int) -> torch.Tensor:

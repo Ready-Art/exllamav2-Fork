@@ -293,6 +293,69 @@ class DFlashDrafter:
             ))
         self.fused_kv = torch.cat(kv_rows, dim = 0)   # (L*2*nkv*hd, hidden)
 
+        # Q6 weight-only option (EXL2_MTP_WEIGHTS=q6). DFlash's parallel block pass
+        # has m > 16, so it uses a block-dequant fp16 GEMM (not the m<=16 GEMV).
+        from exllamav2.weight_quant import resolve_weight_mode
+        self._w_mode = resolve_weight_mode("EXL2_MTP_WEIGHTS", "EXL2_MTP_INT8_W")
+        self._q6_w = self._w_mode == "q6"
+        self._w6 = {}
+        if self._q6_w:
+            self._quantize_q6()
+
+    def _quantize_q6(self):
+        from exllamav2.weight_quant import quantize_q6, q6_group_for
+        n = 0
+        with torch.inference_mode(False):
+            def pack(w):
+                nonlocal n
+                grp = q6_group_for(w.shape[1])
+                if grp == 0:
+                    return None
+                q, s = quantize_q6(w, grp)
+                self._w6[id(q)] = (q, s, grp)
+                n += 1
+                return q
+            self.fc = pack(self.fc)
+            for L in self.layers:
+                for attr in ("q_proj", "k_proj", "v_proj", "o_proj", "gate", "up", "down"):
+                    setattr(L, attr, pack(getattr(L, attr)))
+            if self.fc is None or any(getattr(L, a) is None for L in self.layers
+                                      for a in ("q_proj", "k_proj", "v_proj", "o_proj",
+                                                "gate", "up", "down")):
+                print("[dflash] Q6 needs K % 4 == 0; staying fp16", flush=True)
+                self._q6_w = False
+                self._w6 = {}
+                return
+            # fused_kv = concat of packed k/v rows; scales concat along dim 0 (all
+            # k/v share K=hidden, group 32), so per-row dequant stays correct.
+            kv_rows, kv_scales = [], []
+            for L in self.layers:
+                for attr in ("k_proj", "v_proj"):
+                    q, s, g = self._w6[id(getattr(L, attr))]
+                    kv_rows.append(q); kv_scales.append(s)
+            self.fused_kv = torch.cat(kv_rows, dim=0)
+            self._w6[id(self.fused_kv)] = (self.fused_kv, torch.cat(kv_scales, dim=0),
+                                         q6_group_for(self.fused_kv.shape[1] * 4 // 3))
+        print(f"[dflash] Q6 weight-only block-dequant GEMMs enabled ({n} matrices)", flush=True)
+
+    def _mm(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        """x @ w.t(); Q6 block-dequant fp16 GEMM when w is a packed Q6 tensor."""
+        if self._q6_w:
+            e = self._w6.get(id(w))
+            if e is not None:
+                from exllamav2.weight_quant import dequant_q6
+                q, s, g = e
+                n = q.shape[0]
+                out = torch.empty((x.shape[0], n), dtype=torch.half, device=x.device)
+                blk = 2048
+                for i in range(0, n, blk):
+                    j = min(i + blk, n)
+                    wb = dequant_q6(q[i:j], s[i:j], g)
+                    out[:, i:j] = x @ wb.t()
+                    del wb
+                return out
+        return x @ w.t()
+
     def set_head(self, weight: torch.Tensor, padding: int):
         """Full target lm_head (vocab, hidden) fp16 + tail padding row count.
         Supplied by TPProcessGroup.enable_mtp (gathered vocab shards)."""
@@ -303,7 +366,7 @@ class DFlashDrafter:
             self.sparse = SparseHead(
                 self.head, self.sparse_head_columns,
                 stats_key_for(getattr(self.tcfg, "model_dir", "model"), self.vocab_size),
-                self.vocab_size, self.dev)
+                self.vocab_size, self.dev, int8=False, q6=getattr(self, "_q6_w", False))
 
     # ------------------------------------------------------------------ KV cache / rope
 
@@ -391,8 +454,8 @@ class DFlashDrafter:
         for s in range(0, rows, _CTX_CHUNK):
             e = min(s + _CTX_CHUNK, rows)
             a = aux[s:e].to(self.dev, dtype = torch.half, non_blocking = True)
-            fused = _rmsnorm(a @ self.fc.t(), self.hidden_norm, self.rms_norm_eps)
-            kv = (fused @ self.fused_kv.t()).view(e - s, L, 2, nkv, hd)
+            fused = _rmsnorm(self._mm(a, self.fc), self.hidden_norm, self.rms_norm_eps)
+            kv = self._mm(fused, self.fused_kv).view(e - s, L, 2, nkv, hd)
             for li in range(L):
                 k = kv[:, li, 0].contiguous()
                 _head_rmsnorm(k, self.layers[li].k_norm, self.rms_norm_eps)
@@ -530,13 +593,13 @@ class DFlashDrafter:
         nq, nkv, hd = self.num_q_heads, self.num_kv_heads, self.head_dim
         for li, layer in enumerate(self.layers):
             y = _rmsnorm(x, layer.input_ln, self.rms_norm_eps)
-            q = (y @ layer.q_proj.t()).view(1, q_len, nq, hd)
+            q = self._mm(y, layer.q_proj).view(1, q_len, nq, hd)
             _head_rmsnorm(q, layer.q_norm, self.rms_norm_eps)
             self._rope(q, pos, nq)
-            k = (y @ layer.k_proj.t()).view(1, q_len, nkv, hd)
+            k = self._mm(y, layer.k_proj).view(1, q_len, nkv, hd)
             _head_rmsnorm(k, layer.k_norm, self.rms_norm_eps)
             self._rope(k, pos, nkv)
-            v = (y @ layer.v_proj.t()).view(1, q_len, nkv, hd)
+            v = self._mm(y, layer.v_proj).view(1, q_len, nkv, hd)
             # Block (noise) K/V into the position-indexed cache; the attention
             # below reads context [0, pos) + block [pos, pos+q_len). The next
             # round's context feed overwrites the accepted prefix.
@@ -546,10 +609,10 @@ class DFlashDrafter:
             k_pages = self.k_cache[li].view(-1, _PAGE, nkv, hd)
             v_pages = self.v_cache[li].view(-1, _PAGE, nkv, hd)
             out = wrap.run(q.view(q_len, nq, hd), (k_pages, v_pages))
-            a = out.view(1, q_len, nq * hd) @ layer.o_proj.t()
+            a = self._mm(out.view(1, q_len, nq * hd), layer.o_proj)
             x = x + a
             y = _rmsnorm(x, layer.post_attn_ln, self.rms_norm_eps)
-            x = x + (F.silu(y @ layer.gate.t()) * (y @ layer.up.t())) @ layer.down.t()
+            x = x + self._mm(F.silu(self._mm(y, layer.gate)) * self._mm(y, layer.up), layer.down)
 
         x = _rmsnorm(x, self.final_norm, self.rms_norm_eps)
         # Sparse head probe (miss gate) on the last mask row's hidden state.
@@ -561,7 +624,7 @@ class DFlashDrafter:
             # excludes padding rows, so neither post-processing step is needed.
             logits = self.sparse.logits(x)            # (1, q_len, columns)
         else:
-            logits = x @ self.head.t()                # (1, q_len, vocab)
+            logits = self._mm(x, self.head)           # (1, q_len, vocab)
             if self.softcap:
                 ext_c.softcap_(logits, float(self.softcap))
             if self.head_padding > 0:

@@ -749,7 +749,10 @@ def _worker_head_rows(ctx, ids):
             # corrupting the sparse subset under TP + head_int8. INT4 heads store
             # packed nibbles (N, K/2) -> unpack via the shared dequant.
             g = head._head_int8_group
-            if getattr(head, "_head_bits", 8) == 4:
+            if getattr(head, "_head_bits", 8) == 6:
+                from exllamav2.weight_quant import dequant_q6
+                rows = dequant_q6(w[idx], head._w8_scale[idx], g).detach().cpu()
+            elif getattr(head, "_head_bits", 8) == 4:
                 from exllamav2.weight_quant import dequant_int4
                 rows = dequant_int4(w[idx], head._w8_scale[idx], g).detach().cpu()
             else:

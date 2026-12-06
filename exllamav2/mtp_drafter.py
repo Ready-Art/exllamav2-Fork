@@ -192,9 +192,11 @@ class Gemma4AssistantDrafter:
         self._w_mode = resolve_weight_mode("EXL2_MTP_WEIGHTS", "EXL2_MTP_INT8_W")
         self._int8_w = self._w_mode == "int8"
         self._int4_w = self._w_mode == "int4"
+        self._q6_w = self._w_mode == "q6"
         self._int8_kv = os.environ.get("EXL2_MTP_INT8_KV", "0") != "0"
         self._w8 = {}          # id(fp16 weight) -> (int8 (N,K), fp16 scale (N,))
         self._w4 = {}          # id(fp16 weight) -> (packed uint8 (N,K/2), fp16 scale (N,K/grp), grp)
+        self._w6 = {}          # id(fp16 weight) -> (packed uint8 (N,K*3/4), fp16 scale (N,K/grp), grp)
         self._i8bufs = {}      # (B, nq, splits) -> (po, pl) persistent partials
         self._e_kvl = None     # eager scalar's persistent (1,) int32 kv_len
         self._g_kvl = None     # scalar graph's persistent (1,) int32 kv_len
@@ -219,13 +221,13 @@ class Gemma4AssistantDrafter:
                 self.sparse = SparseHead(
                     None, self.sparse_head_columns,
                     stats_key_for(getattr(self.tcfg, "model_dir", "model"), self.vocab_size),
-                    self.vocab_size, self.dev, int8 = self._int8_w, int4 = self._int4_w,
+                    self.vocab_size, self.dev, int8 = self._int8_w, int4 = self._int4_w, q6 = self._q6_w,
                     full_logits_fn = self._tp_head_logits, full_rows_fn = self._tp_head_rows)
             else:
                 self.sparse = SparseHead(
                     self.head, self.sparse_head_columns,
                     stats_key_for(getattr(self.tcfg, "model_dir", "model"), self.head.shape[0]),
-                    self.vocab_size, self.dev, int8 = self._int8_w, int4 = self._int4_w)
+                    self.vocab_size, self.dev, int8 = self._int8_w, int4 = self._int4_w, q6 = self._q6_w)
 
         # Per-round gathered target K/V (None until gather_target runs).
         self.kv_full = None   # (1, L, num_global_kv_heads, global_head_dim)
@@ -400,6 +402,20 @@ class Gemma4AssistantDrafter:
         ws = [w for w in [self.pre_projection, self.post_projection, self.head] if w is not None]
         for L in self.layers:
             ws += [L.q_proj, L.o_proj, L.gate, L.up, L.down]
+        if self._q6_w:
+            from exllamav2.weight_quant import quantize_q6, q6_group_for
+            with torch.inference_mode(False):
+                for w in ws:
+                    grp = q6_group_for(w.shape[1])
+                    if grp == 0:
+                        print(f"[mtp-drafter] Q6 needs K % 4 == 0 (got {w.shape[1]}); "
+                              f"staying fp16", flush = True)
+                        self._q6_w = False
+                        return
+                    self._w6[id(w)] = (*quantize_q6(w, grp), grp)
+            print(f"[mtp-drafter] Q6 weight-only GEMVs enabled ({len(ws)} matrices, "
+                  f"per-group(32))", flush = True)
+            return
         if self._int4_w:
             from exllamav2.weight_quant import quantize_int4, int4_group_for
             with torch.inference_mode(False):
@@ -424,7 +440,13 @@ class Gemma4AssistantDrafter:
         """x @ w.t() with the INT8/INT4 weight-only kernel when quantized (m <= 8)."""
         shp = x.shape
         if x.numel() // shp[-1] <= 8:
-            if self._int4_w:
+            if self._q6_w:
+                e = self._w6.get(id(w))
+                if e is not None:
+                    return ext_c.mtp_q6_gemm(
+                        x.reshape(-1, shp[-1]).contiguous(), e[0], e[1],
+                        e[2]).view(*shp[:-1], w.shape[0])
+            elif self._int4_w:
                 e = self._w4.get(id(w))
                 if e is not None:
                     return ext_c.mtp_int4_gemm(

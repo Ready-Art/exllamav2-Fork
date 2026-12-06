@@ -84,7 +84,7 @@ class SparseHead:
 
     def __init__(self, full_head: torch.Tensor, columns: int, stats_key: str,
                  vocab_size: int, device: torch.device, int8: bool = False,
-                 int4: bool = False,
+                 int4: bool = False, q6: bool = False,
                  full_logits_fn=None, full_rows_fn=None):
         # full_head may be None when the full head is DISTRIBUTED across TP ranks
         # (multi-GPU drafter): full_logits_fn(hidden)->(B,vocab) and
@@ -103,6 +103,7 @@ class SparseHead:
         # raw fp16 `full` is only the rebuild source and may be host-resident.
         self.int8 = bool(int8)
         self.int4 = bool(int4)
+        self.q6 = bool(q6)
         self.subset8 = None
         self.subset_s = None
         # NORMAL tensor: constructed under the loader's InferenceMode, but observe()
@@ -226,7 +227,17 @@ class SparseHead:
             if self.int8:
                 w = self.subset
                 N, K = w.shape
-                if self.int4:
+                if self.q6:
+                    from exllamav2.weight_quant import quantize_q6, q6_group_for
+                    grp = q6_group_for(K)
+                    if grp == 0:
+                        print(f"[sparse-head] Q6 needs K % 4 == 0 (got {K}); "
+                              f"subset stays fp16", flush = True)
+                        self.subset8 = self.subset_s = None
+                    else:
+                        self._group = grp
+                        self.subset8, self.subset_s = quantize_q6(w, grp)
+                elif self.int4:
                     # Per-group(32) symmetric INT4, packed two nibbles/byte. Finer
                     # groups than INT8's 128 (the 4-bit range is 16x coarser per
                     # step); same outlier-row rationale as the INT8 subset fix.
@@ -273,6 +284,10 @@ class SparseHead:
         shp = x.shape
         if self.subset8 is not None and x.numel() // shp[-1] <= 8:
             from exllamav2.ext import exllamav2_ext as ext_c
+            if self.q6:
+                return ext_c.mtp_q6_gemm(
+                    x.reshape(-1, shp[-1]).contiguous(),
+                    self.subset8, self.subset_s, self._group).view(*shp[:-1], self.subset.shape[0])
             if self.int4:
                 return ext_c.mtp_int4_gemm(
                     x.reshape(-1, shp[-1]).contiguous(),

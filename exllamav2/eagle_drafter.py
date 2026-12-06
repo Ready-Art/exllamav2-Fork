@@ -102,7 +102,7 @@ class EagleMistralDrafter:
         # drop them; the INT8 steady state is only ~5 GB (INT4 less).
         from exllamav2.weight_quant import resolve_weight_mode
         self._w_mode = resolve_weight_mode("EXL2_MTP_WEIGHTS", "EXL2_MTP_INT8_W")
-        self._w_bits = 4 if self._w_mode == "int4" else 8
+        self._w_bits = 4 if self._w_mode == "int4" else 6 if self._w_mode == "q6" else 8
         self._int8_w = self._w_mode != "fp16"
         self._load_device = torch.device("cpu") if self._int8_w else self.device
 
@@ -174,7 +174,7 @@ class EagleMistralDrafter:
         #   EXL2_MTP_INT8_KV -- INT8-primary own KV (no fp16 shadow), transient
         #                       fp16 prefill staging only.
         self._w_mode = resolve_weight_mode("EXL2_MTP_WEIGHTS", "EXL2_MTP_INT8_W")
-        self._w_bits = 4 if self._w_mode == "int4" else 8
+        self._w_bits = 4 if self._w_mode == "int4" else 6 if self._w_mode == "q6" else 8
         self._int8_w = self._w_mode != "fp16"
         self._int8_kv = os.environ.get("EXL2_MTP_INT8_KV", "0") != "0"
         # Per-group INT8 KV along head_dim (EXL2_EAGLE_KV_GROUP, default 32). EAGLE's
@@ -199,7 +199,7 @@ class EagleMistralDrafter:
             if self._tp_head:
                 self.sparse = SparseHead(
                     None, sparse_head_columns, _skey, self.cfg.vocab_size,
-                    self.device, int8=self._int8_w, int4=(self._w_bits == 4),
+                    self.device, int8=self._int8_w, int4=(self._w_bits == 4), q6=(self._w_bits == 6),
                     full_logits_fn=self._tp_full_logits, full_rows_fn=self._tp_full_rows)
             else:
                 if self._full_head is None:
@@ -214,7 +214,7 @@ class EagleMistralDrafter:
                         stats_key_for(getattr(self.cfg, "model_dir", "model"),
                                       self._full_head.shape[0]),
                         self.cfg.vocab_size, self.device, int8=self._int8_w,
-                        int4=(self._w_bits == 4),
+                        int4=(self._w_bits == 4), q6=(self._w_bits == 6),
                         # Probe through the serving head path: _full_head may stay
                         # on CPU (quant-load mode), so the raw x @ full.t() probe
                         # would be a GPUxCPU matmul.
@@ -443,6 +443,13 @@ class EagleMistralDrafter:
                 g4 = int4_group_for(K)
                 q4, sc = quantize_int4(w, g4)
                 return q4.to(self.device), sc.to(self.device), g4
+            if self._w_bits == 6:
+                from exllamav2.weight_quant import quantize_q6, q6_group_for
+                g6 = q6_group_for(K)
+                if g6 == 0:
+                    raise ValueError(f"q6 weight K={K} not a multiple of 4")
+                q6, sc = quantize_q6(w, g6)
+                return q6.to(self.device), sc.to(self.device), g6
             ng = K // grp
             q8 = torch.empty((N, K), dtype=torch.int8, device=w.device)
             sc = torch.empty((N, ng), dtype=torch.half, device=w.device)
@@ -522,6 +529,8 @@ class EagleMistralDrafter:
                 if m <= 16:
                     if self._w_bits == 4:
                         return ext_c.mtp_int4_gemm(x2.contiguous(), e[0], e[1], grp).view(*shp[:-1], e[0].shape[0])
+                    if self._w_bits == 6:
+                        return ext_c.mtp_q6_gemm(x2.contiguous(), e[0], e[1], grp).view(*shp[:-1], e[0].shape[0])
                     return ext_c.mtp_int8_gemm(x2.contiguous(), e[0], e[1], grp).view(*shp[:-1], e[0].shape[0])
                 return self._w8a16_mm(x2, e[0], e[1], grp, self._w_bits).view(*shp[:-1], e[0].shape[0])
         return F.linear(x, w)
@@ -550,6 +559,9 @@ class EagleMistralDrafter:
             if bits == 4:
                 from exllamav2.weight_quant import dequant_int4
                 wb = dequant_int4(w8[i:j], ws[i:j], group)
+            elif bits == 6:
+                from exllamav2.weight_quant import dequant_q6
+                wb = dequant_q6(w8[i:j], ws[i:j], group)
             else:
                 wb = w8[i:j].half() * ws[i:j].repeat_interleave(group, dim=1)
             out[:, i:j] = x @ wb.t()

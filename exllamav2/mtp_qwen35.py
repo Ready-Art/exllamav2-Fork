@@ -157,6 +157,7 @@ class Qwen35MTPDrafter:
         self._w_mode = resolve_weight_mode("EXL2_MTP_WEIGHTS", "EXL2_MTP_INT8_W")
         self._int8_w = self._w_mode == "int8"
         self._int4_w = self._w_mode == "int4"
+        self._q6_w = self._w_mode == "q6"
         self._int8_kv = os.environ.get("EXL2_MTP_INT8_KV", "0") != "0"
         # Per-group INT8 KV along head_dim (EXL2_MTP_KV_GROUP, default 0 = legacy
         # per-(token,head)). Same granularity fix as the target's EXL2_KV_INT8_GROUP
@@ -169,6 +170,7 @@ class Qwen35MTPDrafter:
         self._kv_ng = self.hd // self._kv_group if self._kv_group else 1
         self._w8 = {}
         self._w4 = {}
+        self._w6 = {}
 
         # Sparse draft head (opt-in): frequency-subset vocab columns for the draft
         # argmax; verification keeps the target's full head. Needs a full fp16 head
@@ -182,7 +184,7 @@ class Qwen35MTPDrafter:
                 # workers' vocab shards (no full copy on master).
                 self.sparse = SparseHead(
                     None, sparse_head_columns, _skey, self.cfg.vocab_size,
-                    self.device, int8=self._int8_w, int4=self._int4_w,
+                    self.device, int8=self._int8_w, int4=self._int4_w, q6=self._q6_w,
                     full_logits_fn=self._tp_full_logits, full_rows_fn=self._tp_full_rows)
             else:
                 if self._full_head is None:
@@ -197,7 +199,7 @@ class Qwen35MTPDrafter:
                         stats_key_for(getattr(self.cfg, "model_dir", "model"),
                                       self._full_head.shape[0]),
                         self.cfg.vocab_size, self.device, int8=self._int8_w,
-                        int4=self._int4_w)
+                        int4=self._int4_w, q6=self._q6_w)
                 else:
                     print("[mtp-builtin] sparse_draft_head needs an fp16 lm_head in the "
                           "checkpoint; staying full head", flush=True)
@@ -379,6 +381,20 @@ class Qwen35MTPDrafter:
         )]
         if getattr(self, "_full_head", None) is not None:
             ws.append(self._full_head)
+        if self._q6_w:
+            from exllamav2.weight_quant import quantize_q6, q6_group_for
+            with torch.inference_mode(False):
+                for w in ws:
+                    grp = q6_group_for(w.shape[1])
+                    if grp == 0:
+                        print(f"[mtp-builtin] Q6 needs K % 4 == 0 (got {w.shape[1]}); "
+                              f"staying fp16", flush=True)
+                        self._q6_w = False
+                        return
+                    self._w6[id(w)] = (*quantize_q6(w, grp), grp)
+            print(f"[mtp-builtin] Q6 weight-only GEMVs enabled ({len(ws)} matrices, "
+                  f"per-group(32))", flush=True)
+            return
         if self._int4_w:
             from exllamav2.weight_quant import quantize_int4, int4_group_for
             with torch.inference_mode(False):
@@ -403,7 +419,13 @@ class Qwen35MTPDrafter:
         """x @ w.t() with the INT8/INT4 weight-only kernel when quantized (m <= 8)."""
         shp = x.shape
         if x.numel() // shp[-1] <= 8:
-            if self._int4_w:
+            if self._q6_w:
+                e = self._w6.get(id(w))
+                if e is not None:
+                    return ext_c.mtp_q6_gemm(
+                        x.reshape(-1, shp[-1]).contiguous(), e[0], e[1],
+                        e[2]).view(*shp[:-1], w.shape[0])
+            elif self._int4_w:
                 e = self._w4.get(id(w))
                 if e is not None:
                     return ext_c.mtp_int4_gemm(

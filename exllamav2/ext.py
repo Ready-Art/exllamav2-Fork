@@ -249,6 +249,8 @@ if build_jit:
         "cuda/int8_hmma.cu",
         "cuda/int8_fa2.cu",
         "cuda/mtp_int8.cu",
+        "cuda/mtp_int4.cu",
+        "cuda/mtp_q6.cu",
         "cuda/util.cu",
         "cuda/softcap.cu",
         "cuda/tp.cu",

@@ -799,12 +799,26 @@ class ExLlamaV2Linear(ExLlamaV2Module):
             return
         if not self.key.endswith("lm_head"):
             return
-        from exllamav2.weight_quant import resolve_weight_mode, quantize_int4, int4_group_for
+        from exllamav2.weight_quant import (resolve_weight_mode, quantize_int4, int4_group_for,
+                                            quantize_q6, q6_group_for)
         mode = resolve_weight_mode("EXL2_HEAD_WEIGHTS", "EXL2_HEAD_INT8")
         if mode == "fp16":
             return
         w = self.linear.weight.data
         N, K = w.shape
+        if mode == "q6":
+            grp = q6_group_for(K)
+            if grp == 0:
+                print(f"[head-q6] K={K} not a multiple of 4; staying fp16", flush=True)
+                return
+            self._head_int8_group = grp
+            with torch.inference_mode(False):
+                q, s = quantize_q6(w, grp)
+                self.linear.weight = nn.Parameter(q, requires_grad = False)
+                self._w8_scale = s
+            self._head_bits = 6
+            self._head_int8 = True
+            return
         if mode == "int4":
             # Per-group(32) symmetric INT4, packed two nibbles/byte. Finer groups
             # than INT8's 128: the 4-bit range is 16x coarser per step, and the
@@ -854,6 +868,12 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         s = self._w8_scale
         g = self._head_int8_group
         m = x.shape[0]
+        if getattr(self, "_head_bits", 8) == 6:
+            if m <= 16:
+                return ext_c.mtp_q6_gemm(x, w8, s, g)
+            return torch.cat(
+                [ext_c.mtp_q6_gemm(x[a:a + 16], w8, s, g) for a in range(0, m, 16)],
+                dim = 0)
         if getattr(self, "_head_bits", 8) == 4:
             if m <= 16:
                 return ext_c.mtp_int4_gemm(x, w8, s, g)
@@ -874,6 +894,9 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         w8 = self.linear.weight
         s = self._w8_scale
         g = self._head_int8_group
+        if getattr(self, "_head_bits", 8) == 6:
+            from exllamav2.weight_quant import dequant_q6
+            return dequant_q6(w8, s, g)
         if getattr(self, "_head_bits", 8) == 4:
             from exllamav2.weight_quant import dequant_int4
             return dequant_int4(w8, s, g)
