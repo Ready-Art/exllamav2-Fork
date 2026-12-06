@@ -833,6 +833,32 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                     vs[r] if vs is not None else None,
                     kdst, vdst, fill, seq - fill, kvh, hd)
 
+    def invalidate_swa_staging(self):
+        """The quantized SWA primary was rewritten underneath any live fp16
+        staging ring (prompt-boundary ring restore, offload restore, row clone).
+        Drop the restored-once marker and refresh every live staging ring, so a
+        prefill chunk cannot attend the ring's PREVIOUS content. No-op when the
+        SWA rings are fp16 (they are their own staging) or nothing is staged."""
+        if not getattr(self, "swa_quant", False):
+            return
+        self._swa_stage_done.clear()
+        depth = self.kv_state_size
+        with torch.inference_mode():
+            for i in range(self.num_hidden_layers):
+                if not self.is_swa_layer[i] or i not in self.kv_i8:
+                    continue
+                stage_k, stage_v = self._stage_sides(i)
+                if not (stage_k or stage_v):
+                    continue
+                kb, vb = self.key_states[i], self.value_states[i]
+                if kb is not None and vb is not None and kb.shape[1] >= depth:
+                    for r in range(self.batch_size):
+                        self._stage_dequant(i, r, 0, depth, kb[r], vb[r])
+                for r, sk in self._i8_stage_k.items():
+                    sv = self._i8_stage_v.get(r, {})
+                    if i in sk and i in sv:
+                        self._stage_dequant(i, r, 0, depth, sk[i][0], sv[i][0])
+
     def begin_prefill_staging(self, needed: int, row: int | None = None):
         """Allocate (or grow) the fp16 prefill staging for the quantized sides and
         fill the prefix [0, current_seq_len) of the prefilled row(s) from the

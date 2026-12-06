@@ -1262,6 +1262,9 @@ def _restore_swa_ring(cache, backup, seq, wb):
             for t, s in zip(ts, snaps):
                 t.copy_(s, non_blocking = True)
         torch.cuda.synchronize()
+    # The primary ring just changed underneath any live fp16 staging ring.
+    if hasattr(cache, "invalidate_swa_staging"):
+        cache.invalidate_swa_staging()
     cache.current_seq_len = seq
     cache.window_beg = wb
 
@@ -1417,6 +1420,7 @@ def _restore_row_offload(cache, row, flat, meta, p, wb):
     pos0, wb0, blocks = meta
     assert wb <= p <= pos0, f"restore_row_offload: bad position {p} (wb {wb}, pos0 {pos0})"
     ring = getattr(cache, "kv_state_size", 0)
+    _is_swa_r = getattr(cache, "is_swa_layer", None)
     o = 0
     with torch.inference_mode():
         for (l, rows, kh, hd, kind) in blocks:
@@ -1424,7 +1428,11 @@ def _restore_row_offload(cache, row, flat, meta, p, wb):
                 # Layout (dtype, packed width, scale granularity) comes from the
                 # LIVE tensors: the bundle was packed by this same deployment, so
                 # a byte-exact per-side copy restores any precision combination.
-                take = min(p, rows)
+                # SWA rings were packed ring-relative, so a truncated restore
+                # takes p - wb rows, not p (same rule as the fp16 branch below).
+                _swa_l = bool(_is_swa_r[l]) if _is_swa_r is not None else False
+                take = min(p - wb, rows) if _swa_l else min(p, rows)
+                take = max(0, take)
                 for t in cache.kv_i8[l]:
                     if t is None:
                         continue
@@ -1464,6 +1472,8 @@ def _restore_row_offload(cache, row, flat, meta, p, wb):
     if cache.batch_size == 1:
         cache.current_seq_len = p
         cache.window_beg = wb
+    if hasattr(cache, "invalidate_swa_staging"):
+        cache.invalidate_swa_staging()
 
 
 def _detach_ring_snapshot(ctx, row, entry_id):
@@ -1485,8 +1495,11 @@ def _detach_ring_snapshot(ctx, row, entry_id):
     else:
         return 0
     cold[entry_id] = (backup, wb, seq)
-    return sum(k.numel() * k.element_size() + v.numel() * v.element_size()
-               for k, v in backup.values())
+    # A snapshot is a variable-length tuple of tensors per layer: fp16 K/V, or
+    # the quantized primary's packed stripes + per-side scales (a fp16 side of a
+    # mixed-precision layer has no scale tensor). Sum generically.
+    return sum(t.numel() * t.element_size()
+               for snaps in backup.values() for t in snaps)
 
 
 def _detach_gdn_snapshot(ctx, row, entry_id):
@@ -1519,7 +1532,7 @@ def _attach_ring_snapshot(ctx, row, entry_id):
             ctx.setdefault("ring_backup_rows_seq", {})[row] = seq
 
 
-def _i8_gather_mode(ctx, drafter_i8):
+def _i8_gather_mode(ctx, drafter_i8, lf=None, ls=None):
     """MTP gather wire format for this rank: "i8" = pipe the INT8 primary directly
     (drafter stores INT8, half the pipe bytes); "deq" = dequantize to fp16 first
     (drafter keeps an fp16 shadow -- GQA-incompatible drafters); "fp16" = legacy.
@@ -1529,6 +1542,15 @@ def _i8_gather_mode(ctx, drafter_i8):
     quantized SWA) dequantizes to fp16 for the gather, which the drafter's fp16
     shadow already handles."""
     cache = ctx["cache"]
+    _i8 = getattr(cache, "kv_i8", {})
+    _quant = getattr(cache, "int8_primary", False) or getattr(cache, "swa_quant", False)
+    # Per-layer reality check: the head-dim gate can leave a source layer fp16
+    # even when the cache-wide mode is int8, and a quantized SWA source has no
+    # fp16 ring to pipe. Either way the direct INT8 wire format does not apply.
+    if lf is not None and lf not in _i8:
+        return "deq" if _quant else "fp16"
+    if ls is not None and ls in _i8:
+        return "deq"
     if not getattr(cache, "int8_primary", False):
         return "deq" if getattr(cache, "swa_quant", False) else "fp16"
     if getattr(cache, "kv_modes_full", (8, 8)) != (8, 8) \
@@ -3306,7 +3328,8 @@ class TPProcessGroup:
         sw = self._kv_head_widths(ls)
         df = seq_len - st["fl"]
         ds = swa_len - swa_start
-        mode = _i8_gather_mode(self.master_ctx, getattr(d, "_int8_kv", False))
+        mode = _i8_gather_mode(self.master_ctx, getattr(d, "_int8_kv", False),
+                               getattr(d, "t_last_full", None), getattr(d, "t_last_swa", None))
         # issue every request first (workers copy in parallel), then collect
         for device, w in sorted(self.workers.items()):
             w.send("kv-pack", (lf, st["fl"], seq_len, ls, swa_start, swa_len, mode))
@@ -3470,7 +3493,8 @@ class TPProcessGroup:
             specs.append((r, fl0, seq_len, swa_start, swa_len))
             meta.append((seq_len, swa_len, swa_start, df, ds))
 
-        mode = _i8_gather_mode(self.master_ctx, getattr(d, "_int8_kv", False))
+        mode = _i8_gather_mode(self.master_ctx, getattr(d, "_int8_kv", False),
+                               getattr(d, "t_last_full", None), getattr(d, "t_last_swa", None))
         for device, w in sorted(self.workers.items()):
             w.send("kv-pack-batch", (lf, ls, specs, mode))
 
@@ -3842,8 +3866,12 @@ class TPProcessGroup:
         assert p >= wb, f"clone_row: prefix {p} below src ring origin {wb}"
         for device, w in sorted(self.workers.items()):
             w.send("clone-row", (src, dst, p))
+        _i8m = getattr(mc, "kv_i8", {})
+        _is_swa_m = getattr(mc, "is_swa_layer", None)
         with torch.inference_mode():
             for l in range(len(mc.key_states)):
+                if l in _i8m:
+                    continue
                 kc, vc = mc.key_states[l], mc.value_states[l]
                 if kc is None:
                     continue
@@ -3854,11 +3882,13 @@ class TPProcessGroup:
                 else:
                     kc[dst, :p].copy_(kc[src, :p])
                     vc[dst, :p].copy_(vc[src, :p])
-            for l, (ki, vi, ks, vs) in getattr(mc, "kv_i8", {}).items():
-                ki[dst, :p].copy_(ki[src, :p])
-                vi[dst, :p].copy_(vi[src, :p])
-                ks[dst, :p].copy_(ks[src, :p])
-                vs[dst, :p].copy_(vs[src, :p])
+            # Quantized primary: copy each side at its own precision (a fp16 side
+            # has no scale tensor). SWA rings copy the ring-relative prefix.
+            for l, pair in _i8m.items():
+                rows = (p - wb) if (_is_swa_m is not None and _is_swa_m[l]) else p
+                for t in pair:
+                    if t is not None:
+                        t[dst, :rows].copy_(t[src, :rows])
         mc.seq_lens[dst] = p
         mc.window_begs[dst] = wb
         # LoRA identity travels with the cloned lineage (§13).
