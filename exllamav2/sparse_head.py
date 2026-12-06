@@ -31,7 +31,16 @@ import torch
 
 
 _STATS_DIR = os.path.join(os.path.expanduser("~"), ".cache", "exllamav2-fork", "token_stats")
-_MIN_OBSERVED = 4096      # tokens observed before the subset is trusted
+# Tokens observed before the subset is trusted. Lowered 4096 -> 256 so the head
+# activates right after the FIRST prompt (observe_tokens(prompt_ids) runs before
+# refresh_sparse_head at job begin): under TP the EAGLE/assistant draft graph is
+# gated on an active sparse head (master-local subset GEMV is capturable; the full
+# TP-head fanout is not), so a high threshold kept the draft graph eager for any
+# run shorter than 4096 tokens. Correctness is unaffected by an early/rough subset
+# -- verification always uses the target's FULL head and the miss-gate probe
+# disables the subset if it degrades -- only draft acceptance rate is at stake.
+# EXL2_SPARSE_MIN_OBSERVED overrides (set lower for very short prompts).
+_MIN_OBSERVED = int(os.environ.get("EXL2_SPARSE_MIN_OBSERVED", "256"))
 _SAVE_EVERY = 8192        # observations between persistence writes
 _PROBE_EVERY = 64         # draft windows between miss-rate probes
 # At 16 probes a SINGLE noise miss (1/16 = 6.25%) trips the 5% gate; even a true 2%

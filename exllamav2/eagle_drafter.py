@@ -1018,9 +1018,29 @@ class EagleMistralDrafter:
         drafts = []
         sp = self.sparse
         probe = sp is not None and sp.should_probe()
+        # Scalar B=1 rides the SAME whole-window graph as the batch path (keyed B=1).
+        # The gate previously lived only in draft_window_batch, so the scalar driver
+        # ran eager forever. Under TP the graph needs the master-local sparse subset
+        # GEMV (the full-head fanout's .cpu()+pipe per step is not capturable);
+        # sparse-inactive / probe windows stay eager, exactly like the batch path.
+        _sparse_local = sp is not None and sp.active
+        if self._draft_graph_enabled and (not self._tp_head or _sparse_local) and not probe \
+                and num_tokens == self.num_draft_tokens:
+            g = self._draft_window_graph(base_tok, base_state, [pos], 1)
+            if g is not None:
+                self.kv_len = kv_save
+                return g, None
         slot = pos - 1
+        _dbg = os.environ.get("EXL2_EAGLE_HEAD_CHECK", "0") != "0"
         for i in range(num_tokens):
             logits, h = self._step(tok, h, slot)
+            if _dbg:
+                _hr = h.float().pow(2).mean().sqrt().item()
+                _lf = logits.float()
+                print(f"[draft-step] i={i} slot={slot} tok={int(_lf.argmax(-1).item())} "
+                      f"h_rms={_hr:.4f} logit_max={float(_lf.max().item()):.3f} "
+                      f"in_tok={int(tok[0,0]) if torch.is_tensor(tok) else int(tok)}",
+                      flush=True)
             if i == 0 and probe:
                 sp.probe(h)
             tok = self._argmax_draft(logits)
