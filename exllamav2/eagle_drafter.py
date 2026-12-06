@@ -939,6 +939,15 @@ class EagleMistralDrafter:
         if T == 0:
             return
         r = self._row
+        if os.environ.get("EXL2_EAGLE_DEBUG_TOKENS", "0") != "0":
+            _ts = target_states.float()
+            _hn = self._target_hidden(target_states.to(self.device)).float()
+            print(f"[eagle-prefill-dbg] row={r} start={start_pos} T={T} "
+                  f"states_rms={_ts.pow(2).mean().sqrt().item():.4f} "
+                  f"states_sum={_ts.sum().item():.3f} "
+                  f"normed_rms={_hn.pow(2).mean().sqrt().item():.4f} "
+                  f"last_normed_rms={_hn[:, -1:].pow(2).mean().sqrt().item():.4f}",
+                  flush=True)
         h_all = self._target_hidden(target_states.to(self.device))
         self._ensure_hist()
         # Pair hiddens: [ring[start_pos-1]] + h_all[0:T-1] (append), or h_all[0:T-1]
@@ -967,6 +976,20 @@ class EagleMistralDrafter:
         self.kv_len = start_pos + T
         self._last_tok[r] = int(ids[0, -1])
         self._hist_valid_from[r] = min(self._hist_valid_from[r], start_pos)
+        if os.environ.get("EXL2_EAGLE_DEBUG_TOKENS", "0") != "0":
+            _n = min(self.kv_len, self.max_seq_len)
+            _kvr = []
+            for _l in range(self.num_layers):
+                if self._int8_kv:
+                    _ks = self.ks[_l][r, :_n].float()
+                    if self._kv_group:
+                        _ks = _ks.repeat_interleave(self._kv_group, dim=-1)
+                    _kk = self.k8[_l][r, :_n].float() * _ks
+                else:
+                    _kk = self.k_cache[_l][r, :_n].float()
+                _kvr.append(round(_kk.pow(2).mean().sqrt().item(), 4))
+            print(f"[eagle-prefill-dbg] row={r} own-KV rms per layer={_kvr} kv_len={self.kv_len}",
+                  flush=True)
 
     def gather_target(self, cache):
         pass

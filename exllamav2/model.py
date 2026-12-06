@@ -2516,6 +2516,16 @@ class ExLlamaV2:
                     x = x.narrow(-2, -1, 1)
 
                 if idx in extract_state_indices:
+                    # BUG 114 same-stream contract: the residual at the export point
+                    # is produced by TP collectives (row-parallel allreduce / seqpar
+                    # gather_residual) whose NCCL work may still be in flight on a
+                    # separate stream. Synchronize before cloning so the exported
+                    # MTP/EAGLE prefill state is the COMPLETED residual -- a partially
+                    # landed collective corrupts the drafter's own-KV prefill (the
+                    # MP-only EAGLE whitespace-attractor collapse; single-process
+                    # forwards, which have no cross-rank collective, are unaffected).
+                    if self.tp_context is not None:
+                        torch.cuda.current_stream(x.device).synchronize()
                     r["states"][idx] = x.clone()
                     if idx == self.head_layer_idx - 1:
                         if return_row_states:

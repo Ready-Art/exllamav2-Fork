@@ -26,7 +26,13 @@ def main():
     from exllamav2 import ExLlamaV2, ExLlamaV2Config, ExLlamaV2Tokenizer
     from exllamav2.eagle_drafter import EagleMistralDrafter
     cfg = ExLlamaV2Config(MODEL); cfg.max_seq_len = T + 8; cfg.no_graphs = True
-    model = ExLlamaV2(cfg); model.load(gpu_split=[16, 22, 22, 22])
+    model = ExLlamaV2(cfg)
+    if os.environ.get("PROBE_TP", "0") != "0":
+        model.load_tp(gpu_split=[16, 22, 22, 22])
+        print("[real] loaded via load_tp (TPContext collective forward)", flush=True)
+    else:
+        model.load(gpu_split=[16, 22, 22, 22])
+        print("[real] loaded via load (naive device-map, plain forward)", flush=True)
     tok = ExLlamaV2Tokenizer(cfg)
     ids = tok.encode(open(TEXT).read()).tolist()
     if isinstance(ids[0], list): ids = ids[0]
