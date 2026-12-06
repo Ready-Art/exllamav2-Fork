@@ -194,8 +194,14 @@ class EagleMistralDrafter:
         # EXL2_EAGLE_KV_V override one side (fp16 / int8 / q6 / int4). The legacy
         # EXL2_MTP_INT8_KV=1 still means int8/int8 when nothing explicit is set.
         from exllamav2.cache import kv_resolve_modes
+        # EAGLE own-KV defaults to FP16 (not the legacy INT8 fallback). The drafter
+        # free-runs its recurrence over the WHOLE prompt's own-KV (1292+ slots);
+        # INT8 per-group quantization error compounds through that recurrence and
+        # the head logits collapse to low-confidence byte tokens (layer-debug
+        # 2026-12-06: norm_out half-scale, logits top5 all 0-255). The own-KV is
+        # only 2 layers (a few MB), so fp16 is cheap. EXL2_EAGLE_KV still overrides.
         self._kv_bits, _ = kv_resolve_modes("EXL2_EAGLE_KV", "EXL2_EAGLE_KV_SWA",
-                                            self._int8_kv)
+                                            False)
         self._int8_kv = self._kv_bits != (16, 16)
         # q6/int4 sides get their own per-group granularity (default 32); int8
         # keeps EXL2_EAGLE_KV_GROUP above. A fp16 side has no scales.
