@@ -62,6 +62,44 @@ import threading
 import torch
 
 
+# EXL2_EAGLE_DEBUG_TOKENS=1: per-round draft-vs-target token comparison. Prints what
+# the drafter proposed, what the target's argmax wanted, the target's probability mass
+# on each draft token, and what was actually emitted. Diagnoses acceptance collapse
+# (feature-transfer vs structural misalignment) without a fine-tune run. p_tgt(draft)
+# near 0 at EVERY position => the drafter is in a different distribution; pos-1 high
+# then falling => free-run recurrence divergence; all positions moderate but sampled
+# rejection => normal temp-0.7 speculative loss.
+_DBG_TOKENS = None
+
+
+def _dbg_tokens_on():
+    global _DBG_TOKENS
+    if _DBG_TOKENS is None:
+        _DBG_TOKENS = os.environ.get("EXL2_EAGLE_DEBUG_TOKENS", "0") == "1"
+    return _DBG_TOKENS
+
+
+def _eagle_dbg_round(tag, pos, mode_b, W, draft, tgt_pred, p_draft, m_acc,
+                     bonus_id, emitted, tokenizer):
+    def dec(ids):
+        ids = list(ids)
+        for arg in (ids, torch.tensor(ids, dtype=torch.long)):
+            try:
+                return tokenizer.decode(arg)
+            except Exception:
+                continue
+        return str(ids)
+    mask = "".join("+" if draft[k] == tgt_pred[k] else "-" for k in range(W))
+    ps = " ".join(f"{p:.4f}" for p in p_draft)
+    print(f"[eagle-dbg]{tag} pos={pos} mode={'B' if mode_b else 'A'} "
+          f"acc={m_acc}/{W} match={mask}\n"
+          f"  draft : {draft} {dec(draft)!r}\n"
+          f"  target: {tgt_pred} {dec(tgt_pred)!r}\n"
+          f"  p_tgt(draft)=[{ps}]\n"
+          f"  emit  : {emitted} {dec(emitted)!r} "
+          f"bonus={bonus_id} {dec([bonus_id])!r}", flush=True)
+
+
 class MTPMPDriver:
     """One-token-at-a-time MTP speculation over a ``TPProcessGroup`` target."""
 
@@ -482,6 +520,17 @@ class MTPMPDriver:
         self.t_rewind += self._time.perf_counter() - _t
         _t = self._time.perf_counter()
         self.pending_tokens = draft_flat[:m_acc] + [bonus_id]
+        if _dbg_tokens_on():
+            with torch.no_grad():
+                if mode_b:
+                    _rows = vlogits[0, :W]
+                else:
+                    _rows = torch.cat([self.base_logits[0, :1], vlogits[0, :W - 1]], dim=0)
+                _tgt = _rows.argmax(dim=-1).tolist()
+                _p = _rows.softmax(dim=-1).gather(
+                    1, torch.tensor(draft_flat, dtype=torch.long).unsqueeze(1)).squeeze(1).tolist()
+            _eagle_dbg_round("", pos, mode_b, W, draft_flat, _tgt, _p, m_acc,
+                             bonus_id, self.pending_tokens, tokenizer)
         # Sparse draft head: count the round's committed tokens (accepted drafts + bonus).
         if hasattr(self.d, "observe_tokens"):
             self.d.observe_tokens(torch.tensor([self.pending_tokens], dtype=torch.long))
@@ -1229,6 +1278,14 @@ class MTPMPBatchDriver:
             rewind = p + m_acc + 1
             new_lens[r] = rewind
             row["pending"] = d[:m_acc] + [bonus_id]
+            if _dbg_tokens_on():
+                with torch.no_grad():
+                    _rows = vl[:W]
+                    _tgt = _rows.argmax(dim=-1).tolist()
+                    _p = _rows.softmax(dim=-1).gather(
+                        1, torch.tensor(d, dtype=torch.long).unsqueeze(1)).squeeze(1).tolist()
+                _eagle_dbg_round(f"[r{r}]", p, True, W, d, _tgt, _p, m_acc,
+                                 bonus_id, row["pending"], tokenizer)
             row["pending_bonus"] = bonus_id
             row["last_state"] = last_state
             row["expected_pos"] = rewind
