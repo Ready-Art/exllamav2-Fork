@@ -1383,6 +1383,25 @@ class EagleMistralDrafter:
                         step_fn()
 
                 k_step = 0
+                # The capture warmup + capture run full_fn 4x, and each step WRITES
+                # provisional KV (kv_quant_new / kv_write) at ent["pos"], which starts
+                # at 1. That overwrites the drafter's COMMITTED prefill KV at slots
+                # 1..4W with garbage (zero id_in/state), so every subsequent replay
+                # attends corrupted early slots -> the MP-only whitespace-attractor
+                # collapse (scalar/eager paths never capture, hence clean). Snapshot
+                # the KV region the warmup will touch and restore it after capture.
+                _save_n = min(4 * W + 2, self.max_seq_len)
+                _kv_save = None
+                if self._int8_kv:
+                    _kv_save = [(self.k8[l][:, :_save_n].clone(),
+                                 self.v8[l][:, :_save_n].clone(),
+                                 self.ks[l][:, :_save_n].clone(),
+                                 self.vs[l][:, :_save_n].clone())
+                                for l in range(self.num_layers)]
+                else:
+                    _kv_save = [(self.k_cache[l][:, :_save_n].clone(),
+                                 self.v_cache[l][:, :_save_n].clone())
+                                for l in range(self.num_layers)]
                 with torch.cuda.device(dev):
                     s = torch.cuda.Stream(dev)
                     s.wait_stream(torch.cuda.current_stream(dev))
@@ -1394,6 +1413,19 @@ class EagleMistralDrafter:
                     with torch.cuda.graph(g, pool=torch.cuda.graph_pool_handle()):
                         full_fn()
                 ent["graph"] = g
+                if self._int8_kv:
+                    for l in range(self.num_layers):
+                        sk, sv, sks, svs = _kv_save[l]
+                        self.k8[l][:, :_save_n].copy_(sk)
+                        self.v8[l][:, :_save_n].copy_(sv)
+                        self.ks[l][:, :_save_n].copy_(sks)
+                        self.vs[l][:, :_save_n].copy_(svs)
+                else:
+                    for l in range(self.num_layers):
+                        sk, sv = _kv_save[l]
+                        self.k_cache[l][:, :_save_n].copy_(sk)
+                        self.v_cache[l][:, :_save_n].copy_(sv)
+                del _kv_save
             self._draft_graphs[B] = ent
             print(f"[eagle] captured {W}-step batch draft graph (B={B}, "
                   f"{self.num_layers} layers)", flush=True)
