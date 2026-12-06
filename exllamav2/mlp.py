@@ -535,10 +535,18 @@ class ExLlamaV2MLP(ExLlamaV2Module):
             _ua = getattr(self.up_proj, "_exl25_awq", None)
             if (_gh or _ga is not None) and _gh == _uh \
                     and (_ga is not None) == (_ua is not None):
+                # AWQ scales are per-projection; gate/up sharing is only valid when
+                # the scales are IDENTICAL (see attn.py q/k/v gate). Hadamard-only
+                # is safe to share. Cache the verdict once.
+                _share_ok = getattr(self, "_x25_gu_share_ok", None)
+                if _share_ok is None:
+                    _share_ok = True if _ga is None else \
+                        bool(_ua is not None and torch.equal(_ga, _ua))
+                    self._x25_gu_share_ok = _share_ok
                 _rows = post_norm.view(-1, post_norm.shape[-1])
                 _dev = _rows.device
                 _awq_ref = _ga if _ga is not None else torch.empty(0, device = _dev)
-                if _awq_ref.device == _dev and _rows.shape[0] <= 256:
+                if _share_ok and _awq_ref.device == _dev and _rows.shape[0] <= 256:
                     _sc_cache = ctx.__dict__.setdefault("_x25in_scratch", {})
                     _sc = _sc_cache.get(_dev)
                     if _sc is None or _sc.shape[1] < _rows.shape[1]:

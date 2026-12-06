@@ -2056,10 +2056,25 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             _va = getattr(self.v_proj, "_exl25_awq", None) if self.v_proj is not None else _qa
             if (_qh or _qa is not None) and _qh == _kh == _vh \
                     and (_qa is not None) == (_ka is not None) == (_va is not None):
+                # AWQ protection scales are PER-PROJECTION (q/k/v have distinct
+                # per-input-channel scales). Sharing q's transform with k/v is only
+                # valid when the scales are IDENTICAL -- presence-only gating applied
+                # q's scale to k/v and skipped their own, corrupting the attention
+                # residual. The target's argmax survives the small perturbation, but
+                # EAGLE's free-run feature recurrence (seeded once via fc_in) diverges
+                # to a whitespace attractor. Hadamard-only (no AWQ) is safe to share:
+                # H is the same orthogonal rotation for every projection. Cache the
+                # equality verdict once (torch.equal would sync every decode step).
+                _share_ok = getattr(self, "_x25_qkv_share_ok", None)
+                if _share_ok is None:
+                    _share_ok = True if _qa is None else \
+                        bool(_ka is not None and _va is not None
+                             and torch.equal(_qa, _ka) and torch.equal(_qa, _va))
+                    self._x25_qkv_share_ok = _share_ok
                 _rows = post_norm.view(-1, post_norm.shape[-1])
                 _dev = _rows.device
                 _awq_ref = _qa if _qa is not None else torch.empty(0, device = _dev)
-                if _awq_ref.device == _dev and _rows.shape[0] <= 256:
+                if _share_ok and _awq_ref.device == _dev and _rows.shape[0] <= 256:
                     _sc_cache = _ctx.__dict__.setdefault("_x25in_scratch", {})
                     _sc = _sc_cache.get(_dev)
                     if _sc is None or _sc.shape[1] < _rows.shape[1]:
