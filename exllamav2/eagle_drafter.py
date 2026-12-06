@@ -1433,12 +1433,16 @@ class EagleMistralDrafter:
 
             def mk_wrap():
                 if _pf_attn:
+                    # FI 0.7.4 prefill wrapper graph buffers use the *_buf suffix
+                    # (the decode wrapper uses *_buffer); max_total_num_rows freezes
+                    # the schedule for capture (q_len=1 per row -> B total q rows).
                     return flashinfer.BatchPrefillWithPagedKVCacheWrapper(
                         ws, "NHD", use_cuda_graph=True, backend="fa2",
-                        qo_indptr_buffer=torch.arange(B + 1, dtype=torch.int32, device=dev),
-                        paged_kv_indptr_buffer=torch.zeros(B + 1, dtype=torch.int32, device=dev),
-                        paged_kv_indices_buffer=torch.empty(B * self.npages, dtype=torch.int32, device=dev),
-                        paged_kv_last_page_len_buffer=torch.zeros(B, dtype=torch.int32, device=dev))
+                        qo_indptr_buf=torch.arange(B + 1, dtype=torch.int32, device=dev),
+                        paged_kv_indptr_buf=torch.zeros(B + 1, dtype=torch.int32, device=dev),
+                        paged_kv_indices_buf=torch.empty(B * self.npages, dtype=torch.int32, device=dev),
+                        paged_kv_last_page_len_buf=torch.zeros(B, dtype=torch.int32, device=dev),
+                        max_total_num_rows=B)
                 return flashinfer.BatchDecodeWithPagedKVCacheWrapper(
                     ws, "NHD", use_cuda_graph=True, backend="fa2",
                     paged_kv_indptr_buffer=torch.zeros(B + 1, dtype=torch.int32, device=dev),
