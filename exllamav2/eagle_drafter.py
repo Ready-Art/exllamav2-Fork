@@ -1493,11 +1493,17 @@ class EagleMistralDrafter:
                             ext_c.kv_quant_new(kk, vv, self.k8[l], self.v8[l], self.ks[l], self.vs[l],
                                                p, B, 1, self.nkv, self.hd, none_tensor, self._kv_group)
                             ao = torch.empty(B, self.nq, self.hd, device=dev, dtype=torch.half)
-                            ext_c.int8_decode(q.view(B, self.nq, self.hd).contiguous(),
-                                              self.k8[l], self.v8[l], self.ks[l], self.vs[l], ao,
-                                              self._i8_po[:B], self._i8_pl[:B], ent["kvl"],
-                                              B, self.nq, self.nkv, self._i8_splits,
-                                              self.hd ** -0.5, self.hd, none_tensor, self._kv_group)
+                            # kvq_decode (NOT int8_decode): infers per-side granularity
+                            # from the scale shapes, so q6/int4 own-KV is read correctly
+                            # (int8_decode would reinterpret q6/int4 bytes as int8 ->
+                            # garbage attention -> attractor). Same call as the eager
+                            # _i8_attn_decode; static po/pl/kvl buffers are graph-safe.
+                            from exllamav2.cache import kvq_decode
+                            kvq_decode(q.view(B, self.nq, self.hd).contiguous(),
+                                       self.k8[l], self.v8[l], self.ks[l], self.vs[l], ao,
+                                       self._i8_po[:B], self._i8_pl[:B], ent["kvl"],
+                                       B, self.nq, self.nkv, self._i8_splits,
+                                       self.hd ** -0.5, self.hd, none_tensor)
                         ao = ao.view(B, 1, self.nq * self.hd)
                         x = self._lin(ao, L["o"], key=f"{l}.o") + residual
                         residual = x
