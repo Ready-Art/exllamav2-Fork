@@ -1,5 +1,6 @@
 #include "kvq.cuh"
 #include "int8_decode.cuh"
+#include <cstdio>
 
 // Generic quantized KV: independent per-side precision (fp16 / int8 / q6 / int4).
 // See kvq.cuh for the storage layout. The bits=8 path is byte-identical to the
@@ -402,7 +403,17 @@ kvq_attn_kernel
     const int br = row_map ? row_map[b] : b;
     // Verify: row r's causal frontier is kv_len - q_len + r + 1 (kv_len_dev holds
     // the frontier AFTER all q_len rows were written). Decode (q_len=1): kv_len.
-    const int kv_len = kv_len_dev[b] - q_len + r + 1;
+    int kv_len = kv_len_dev[b] - q_len + r + 1;
+    // DIAGNOSTIC (2026-12-06): a kv_len beyond the buffer depth is impossible in
+    // valid state -- it means kv_len_dev was corrupted, and the unclamped loop
+    // below would run ~forever (GPU pegged 100%). Print and clamp.
+    if (kv_len > depth || kv_len < 0)
+    {
+        if (threadIdx.x == 0)
+            printf("[kvq-badlen] b %d r %d q_len %d kv_len_dev %d depth %d\n",
+                   b, r, q_len, kv_len_dev[b], depth);
+        kv_len = kv_len > depth ? depth : 0;
+    }
     const int lane = threadIdx.x & 31;
     const int d0 = lane * DPL;
     const int kvh = h / (num_qo_heads / num_kv_heads);

@@ -1,5 +1,6 @@
 #include "p2p.cuh"
 #include <cuda_fp16.h>
+#include <cstdio>
 
 // One block, 256 threads. Small messages only (<= 1 MB): a single block keeps the
 // flag protocol trivial and the launch overhead minimal. All ranks run the same
@@ -7,6 +8,37 @@
 // makes the protocol graph-replay-safe (no host state, no ABA).
 
 #define P2P_THREADS 256
+
+// DIAGNOSTIC (2026-12-06 warmup-deadlock hunt): bounded flag/ack spin. After
+// 2^24 reads (~seconds) print the exact wait state and BREAK so the kernel
+// completes (flushing the printf buffer) and the launch queue drains. Warmup
+// numerics are disposable, so a timed-out warmup rendezvous is harmless; the
+// printed chain identifies which rank/round/peer stalled first.
+__device__ __forceinline__ unsigned long long p2p_spin_read
+(
+    unsigned long long* ptr,
+    unsigned long long need,
+    int rank,
+    int peer,
+    int kind,
+    unsigned long long round,
+    int foff
+)
+{
+    unsigned long long v = atomicAdd_system(ptr, 0ULL);
+    unsigned long long spins = 0;
+    while (v < need)
+    {
+        if (++spins == (1ULL << 24))
+        {
+            printf("[p2p-spin] rank %d kind %d round %llu peer %d val %llu need %llu foff %d\n",
+                   rank, kind, round, peer, v, need, foff);
+            break;
+        }
+        v = atomicAdd_system(ptr, 0ULL);
+    }
+    return v;
+}
 
 __device__ __forceinline__ float p2p_to_float(half v) { return __half2float(v); }
 __device__ __forceinline__ float p2p_to_float(float v) { return v; }
@@ -77,7 +109,7 @@ __global__ void p2p_allgather_kernel
                 (unsigned long long*)((char*)peer_ptrs[p] + flags_off) + rank;
             atomicExch_system(f, r);
             unsigned long long* myf = (unsigned long long*)(arena + flags_off);
-            while (atomicAdd_system(&myf[p], 0ULL) < r) {}
+            p2p_spin_read(&myf[p], r, rank, p, 0, r, flags_off);
         }
     }
     __syncthreads();
@@ -102,7 +134,7 @@ __global__ void p2p_allgather_kernel
             if (wait_ack)
             {
                 unsigned long long* mya = (unsigned long long*)(arena + acks_off);
-                while (atomicAdd_system(&mya[p], 0ULL) < r) {}
+                p2p_spin_read(&mya[p], r, rank, p, 1, r, acks_off);
             }
         }
     }
@@ -129,7 +161,7 @@ __global__ void p2p_barrier_kernel
             atomicAdd((unsigned long long*)(arena + counter_off), 0ULL);
         unsigned long long* mya = (unsigned long long*)(arena + acks_off);
         for (int p = 0; p < world; p++)
-            while (atomicAdd_system(&mya[p], 0ULL) < c) {}
+            p2p_spin_read(&mya[p], c, rank, p, 2, c, acks_off);
     }
     __syncthreads();
 }
@@ -198,7 +230,7 @@ __global__ void p2p_ag_norm_res_kernel
                 (unsigned long long*)((char*)peer_ptrs[p] + flags_off) + rank;
             atomicExch_system(f, r);
             unsigned long long* myf = (unsigned long long*)(arena + flags_off);
-            while (atomicAdd_system(&myf[p], 0ULL) < r) {}
+            p2p_spin_read(&myf[p], r, rank, p, 0, r, flags_off);
         }
     }
     __syncthreads();
@@ -213,7 +245,7 @@ __global__ void p2p_ag_norm_res_kernel
             if (wait_ack)
             {
                 unsigned long long* mya = (unsigned long long*)(arena + acks_off);
-                while (atomicAdd_system(&mya[p], 0ULL) < r) {}
+                p2p_spin_read(&mya[p], r, rank, p, 1, r, acks_off);
             }
         }
     }
@@ -296,7 +328,7 @@ __global__ void p2p_allreduce_kernel
                 (unsigned long long*)((char*)peer_ptrs[p] + flags_off) + rank;
             atomicExch_system(f, r);
             unsigned long long* myf = (unsigned long long*)(arena + flags_off);
-            while (atomicAdd_system(&myf[p], 0ULL) < r) {}
+            p2p_spin_read(&myf[p], r, rank, p, 0, r, flags_off);
         }
     }
     __syncthreads();
@@ -326,7 +358,7 @@ __global__ void p2p_allreduce_kernel
             if (wait_ack)
             {
                 unsigned long long* mya = (unsigned long long*)(arena + acks_off);
-                while (atomicAdd_system(&mya[p], 0ULL) < r) {}
+                p2p_spin_read(&mya[p], r, rank, p, 1, r, acks_off);
             }
         }
     }

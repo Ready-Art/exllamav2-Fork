@@ -1385,13 +1385,16 @@ def _pack_row_offload(ctx, row, pos, wb):
             continue
         blocks.append((l, 1, t.shape[1] * t.shape[2], t.shape[3], "gs"))
         total += 4 * t.shape[1] * t.shape[2] * t.shape[3]
-    # Transient pinned staging, freed once the caller clones the returned view.
-    # NOT cached grow-only: a persistent page-locked buffer sized to the largest
-    # context ever offloaded holds GBs/rank of unswappable host RAM for the whole
-    # server life and pressures the OOM killer (a worker died mid-offload ->
-    # EOFError -> BrokenPipe FATAL cascade). Re-page-locking per offload is cheap
-    # between rounds.
-    stag = torch.empty(max(total, 1), dtype = torch.uint8, pin_memory = True)
+    # Transient PAGEABLE staging, freed once the caller clones the returned view.
+    # NOT pinned: page-locked host RAM is unswappable, so on a near-full shared box
+    # the kernel cannot reclaim it and OOM-kills a rank mid-offload instead (2026-12-06
+    # 07:50 master killed: anon 17GB + shmem 18GB, "master packed took 17.86s" = the
+    # cudaHostAlloc page-locking stall under pressure; same class as the 2026-11-26
+    # worker OOM). Pageable staging is reclaimable under pressure; the D2H is a touch
+    # slower but offload runs on the low-priority background stream, so it yields to
+    # MTP anyway. NOT cached grow-only either (a persistent buffer sized to the largest
+    # context ever offloaded holds GBs/rank for the whole server life).
+    stag = torch.empty(max(total, 1), dtype = torch.uint8, pin_memory = False)
     o = 0
     for (l, rows, kh, hd, kind) in blocks:
         if kind == "q":

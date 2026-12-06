@@ -205,6 +205,17 @@ class P2PComm:
             base = self._proto_off + e * self._proto_block
             self.arena[base : base + self._proto_block].zero_()
             torch.cuda.synchronize(self.rank)
+            # Group rendezvous AFTER zeroing, BEFORE any rank enters the epoch's
+            # collectives. The zeroing is rank-local: without a barrier a fast rank
+            # can run its round-1 collective and write its flag into a peer's block
+            # that the peer is about to zero (or has not zeroed yet), so the peer's
+            # round-1 flag wait sees 0 and the graph-start rendezvous stalls (the
+            # B=1..4 warmup hang at splits!=256 geometry). All ranks call begin_graph
+            # in lockstep (forward fan-out + group-agreed capture retry) and P2P
+            # enablement is group-agreed, so this barrier is symmetric.
+            import torch.distributed as _dist
+            if _dist.is_available() and _dist.is_initialized():
+                _dist.barrier(device_ids = [self.rank])
         return self._epoch
 
     def end_graph(self):
