@@ -1262,6 +1262,12 @@ runs behind an OpenAI-compatible API with:
 - **structured output** (grammar / JSON schema) on the MP + MTP speculative path, not just
   single-process,
 - per-side / per-layer-class **KV precision**, weight-only head/drafter quantization, LoRA,
+- **built-in [BeaverNet](https://net.beaverai.org) sharing** (opt-in `beavernet:` config):
+  serve your model to the community compute pool over one outgoing WebSocket — no public URL,
+  tunnel or open port; API-key-only, never the admin key. Implemented against agent protocol v1
+  and mock-server tested, but **untested against the live BeaverNet service** — it should be
+  wired in right; see the TabbyAPI fork's
+  [Sharing docs](https://github.com/Ready-Art/tabbyAPI-Fork/blob/ReadyArt/docs/06.-Sharing.md),
 - the experimental features above (multi-batch, prompt-cache RAM + disk offload, DFlash).
 
 See the TabbyAPI repo's
