@@ -1359,7 +1359,14 @@ def _pack_row_offload(ctx, row, pos, wb):
             nb = 0
             for t in i8[l]:
                 if t is not None:
-                    nb += rows * t.shape[1] * t.shape[2] * t.element_size()
+                    # kv_i8 tensors are (batch, DEPTH, kvh, hd_packed): per-row packed
+                    # bytes = kvh * hd_packed (shape[2]*shape[3]), NOT depth * kvh.
+                    # shape[1] is the full cache depth (e.g. 102400), so the old
+                    # product over-allocated staging ~200x for full-attention layers
+                    # -- a 2183-token lineage packed to 52.5 GB instead of ~3 GB, a
+                    # 10 s host copy froze every prompt change, and the transient
+                    # OOM-killed the master on a shared box (2026-12-06).
+                    nb += rows * t.shape[2] * t.shape[3] * t.element_size()
             blocks.append((l, rows, 0, 0, "q"))
             total += nb
             continue
@@ -1439,7 +1446,12 @@ def _restore_row_offload(cache, row, flat, meta, p, wb):
                 for t in cache.kv_i8[l]:
                     if t is None:
                         continue
-                    row_bytes = t.shape[1] * t.shape[2] * t.element_size()
+                    # Per-row packed bytes = kvh * hd_packed (shape[2]*shape[3]);
+                    # shape[1] is the cache DEPTH. Must match _pack_row_offload's
+                    # block sizing exactly or the flat offsets desync (the old
+                    # depth*kvh product both over-read the bundle and mis-shaped
+                    # the destination reshape).
+                    row_bytes = t.shape[2] * t.shape[3] * t.element_size()
                     if take > 0:
                         dst = t[row, :take].view(torch.uint8).reshape(take, row_bytes)
                         dst.copy_(flat[o:o + take * row_bytes].view(take, row_bytes),
