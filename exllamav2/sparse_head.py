@@ -49,8 +49,19 @@ _PROBE_EVERY = 64         # draft windows between miss-rate probes
 # cooldown never completed within a reply. 64 probes require >=4 misses to trip:
 # noise (1-3 misses) never disables, genuine degradation (e.g. 18.75%) still trips
 # fast (~21 probes). Threshold and cadence unchanged.
-_PROBE_MIN = 64           # probes before the gate may disable
+_PROBE_MIN = 64           # probes before the steady-state gate may disable
 _MISS_RATE_MAX = 0.05     # disable above this probe miss rate
+# Early validation: a freshly built subset (especially a COLD one seeded only by
+# the prompt's ~1k tokens) can be badly wrong -- its top-frequency columns are
+# mostly zero-count low-id fill, so the draft argmax falls back to punctuation and
+# acceptance collapses to ~0. The steady-state gate (1 probe / 64 windows, 64
+# probes) needs ~4096 rounds to notice, far longer than a typical reply. Probe
+# EVERY window for the first _PROBE_EARLY windows after a rebuild and disable
+# immediately on a clearly-bad subset (>50% miss -- far above noise), so the full
+# head resumes within the first reply instead of drafting garbage for thousands of
+# rounds. The noise-resistant 64-probe/5% steady-state gate is unchanged.
+_PROBE_EARLY = int(os.environ.get("EXL2_SPARSE_PROBE_EARLY", "16"))
+_EARLY_MISS_MAX = 0.5
 # Minimum fraction of columns that must turn over before a rebuild swaps the subset
 # (and invalidates captured draft graphs). Debounces per-reply tie-boundary churn.
 _REBUILD_MIN_CHANGE = float(os.environ.get("EXL2_SPARSE_REBUILD_MIN_CHANGE", "0.02"))
@@ -110,6 +121,7 @@ class SparseHead:
         self.disabled = False
         self._disabled_at = None     # observed count when the miss gate last disabled
         self.window_count = 0
+        self._windows_at_rebuild = 0
         self._observed_at_rebuild = 0
         # Provider mode (distributed full head): defer the first rebuild to the
         # job-boundary refresh — the process group is wired after construction.
@@ -248,6 +260,7 @@ class SparseHead:
         self.misses = 0
         self.disabled = False
         self._disabled_at = None
+        self._windows_at_rebuild = self.window_count
         return True
 
     @property
@@ -279,7 +292,13 @@ class SparseHead:
 
     def should_probe(self) -> bool:
         self.window_count += 1
-        return self.active and self.window_count % _PROBE_EVERY == 0
+        if not self.active:
+            return False
+        # Dense early validation right after a rebuild (catch a bad cold subset
+        # within the first reply), then the steady-state cadence.
+        if self.window_count - self._windows_at_rebuild <= _PROBE_EARLY:
+            return True
+        return self.window_count % _PROBE_EVERY == 0
 
     def probe(self, x: torch.Tensor):
         """Full-vs-sparse argmax on the same hidden state (the exl3 'probe' flag)."""
@@ -295,7 +314,9 @@ class SparseHead:
         sparse_id = self.argmax(x)
         self.probes += int(full_id.numel())
         self.misses += int((full_id != sparse_id).sum())
-        if self.probes >= _PROBE_MIN and self.misses / self.probes > _MISS_RATE_MAX:
+        _rate = self.misses / max(1, self.probes)
+        _early_bad = self.probes >= _PROBE_EARLY and _rate > _EARLY_MISS_MAX
+        if _early_bad or (self.probes >= _PROBE_MIN and _rate > _MISS_RATE_MAX):
             self.disabled = True
             self._disabled_at = self.observed
             print(f"[sparse-head] miss rate {self.misses}/{self.probes} > "
