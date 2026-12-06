@@ -973,7 +973,8 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         # then predate the row rewrite, so the fill marker is no longer a valid
         # "already dequantized" watermark: re-dequantize every layer's prefix from
         # the authoritative primary instead of attending stale staging.
-        _rewound = self.seq_lens[row] < self._i8_stage_fill.get(row, 0)
+        _rewound = self.seq_lens[row] < (
+            self._i8_stage_fill[row] if row < len(self._i8_stage_fill) else 0)
         with torch.inference_mode():
             for i in range(self.num_hidden_layers):
                 if i not in self.kv_i8:
