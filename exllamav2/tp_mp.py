@@ -374,7 +374,13 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
             elif cmd == "forward-row-states":
                 # Eager prefill chunk returning (logits, per-position row_states):
                 # (row, input_ids). Built-in MTP drafter prefill state source.
-                result = _worker_forward_row_states(ctx, *args)
+                # BUG 114 same-stream contract: the seqpar gather_residual that
+                # reassembles the row states returns a SHARED cached _gather_nccl
+                # buffer; it must run on the compute/TP stream like forward-batch,
+                # not the legacy default stream (races the workers' collectives ->
+                # corrupted prefill states -> EAGLE drafter collapse).
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    result = _worker_forward_row_states(ctx, *args)
                 conn.send(("ok", result))
             elif cmd == "set-seqlens":
                 # Distributed per-row rewind: replace the whole seq_lens list.
@@ -3627,7 +3633,14 @@ class TPProcessGroup:
         drafter prefill needs the target's per-position states over the prompt."""
         for device, w in sorted(self.workers.items()):
             w.send("forward-row-states", (row, input_ids))
-        out = _worker_forward_row_states(self.master_ctx, row, input_ids)
+        # BUG 114 same-stream contract: run the master's row-state forward on the
+        # compute/TP stream (matches forward_state / forward-batch). The seqpar
+        # gather_residual returns a shared cached collective buffer; on the legacy
+        # default stream it races the workers and corrupts the prefill row states
+        # the EAGLE/built-in drafter seeds from (whitespace-attractor collapse).
+        with torch.cuda.stream(_compute_stream(self.master_ctx["device"])):
+            out = _worker_forward_row_states(self.master_ctx, row, input_ids)
+            torch.cuda.current_stream().synchronize()
         for device, w in sorted(self.workers.items()):
             w.recv()
         return out
