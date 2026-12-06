@@ -642,6 +642,11 @@ rounds — **no VRAM allocation, no graph disturbance**. The RAM cap is **global
 server** (master + all workers), enforced by the scheduler's cold store with LRU eviction.
 Thought-stripped and long conversations restore their document via the prompt-boundary ring
 snapshot. Failure-soft: a failed restore drops the entry and re-prefills.
+**Duplicate lineages are never stored twice** (RAM or disk tier): an offload identical to an
+already-cached sequence — same tokens, LoRA identity and cache state — is skipped and the
+existing entry's LRU clock refreshed, so greedy retries / identical concurrent prompts don't
+burn 2× cold-tier space; a same prompt with a different generation is a distinct lineage and
+is kept.
 
 **Built-in Qwen3.5/Qwen3.8 MTP is supported**: the bundle carries the drafter's own-KV row
 and, for hybrid GDN backbones, the recurrent state (live frontier + prompt-boundary
