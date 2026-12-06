@@ -65,8 +65,27 @@ _coll_events: list = []
 
 
 class _CollTimer:
-    def __init__(self, on: bool):
+    """Times one collective's GPU-side duration, and records its payload + kind.
+
+    IMPORTANT: a NCCL kernel's duration INCLUDES time spent spinning for peers to
+    arrive, so a large "coll" number is NOT proof of a transfer bottleneck. The
+    payload accounting below exists to separate the two:
+
+      * achieved payload rate far below the PCIe floor  -> stall / rendezvous /
+        rank imbalance, NOT bandwidth. A faster transport kernel cannot help.
+      * rate near the floor on every rank               -> genuinely transfer-bound.
+      * large max-min spread ACROSS ranks               -> the early arriver is
+        waiting on a late one; fix the imbalance, not the wire.
+
+    `nbytes` is the per-rank payload the call operates on (the local shard for an
+    allgather, the full partial for a reduce-scatter / all-reduce), not the raw
+    ring wire volume -- compare like with like across ranks.
+    """
+
+    def __init__(self, on: bool, nbytes: int = 0, kind: str = ""):
         self.on = on
+        self.nbytes = nbytes
+        self.kind = kind
 
     def __enter__(self):
         if self.on:
@@ -78,7 +97,7 @@ class _CollTimer:
     def __exit__(self, *exc):
         if self.on:
             self.e.record()
-            _coll_events.append((self.s, self.e))
+            _coll_events.append((self.s, self.e, self.nbytes, self.kind))
         return False
 
 
@@ -86,9 +105,41 @@ def prefill_trace_coll_ms() -> float:
     if not _coll_events:
         return 0.0
     torch.cuda.synchronize()
-    ms = sum(s.elapsed_time(e) for s, e in _coll_events)
+    ms = sum(s.elapsed_time(e) for s, e, _n, _k in _coll_events)
     _coll_events.clear()
     return ms
+
+
+def prefill_trace_coll_stats() -> dict:
+    """Per-chunk collective breakdown for the transfer-vs-stall discriminator.
+    Drains the same event list as prefill_trace_coll_ms (call ONE of them).
+
+    Returns sum/min/max duration, payload bytes, achieved GB/s, and a per-kind
+    split so the dominant collective is identifiable. `min_ms` is the least-
+    contended call; a max/min ratio well above 1 means some calls waited on peers.
+    """
+    if not _coll_events:
+        return {}
+    torch.cuda.synchronize()
+    durs = [s.elapsed_time(e) for s, e, _n, _k in _coll_events]
+    total_ms = sum(durs)
+    nbytes = sum(n for _s, _e, n, _k in _coll_events)
+    per_kind = {}
+    for (_s, _e, n, k), d in zip(_coll_events, durs):
+        e = per_kind.setdefault(k or "?", [0.0, 0, 0])
+        e[0] += d
+        e[1] += n
+        e[2] += 1
+    _coll_events.clear()
+    return {
+        "n": len(durs),
+        "sum_ms": total_ms,
+        "min_ms": min(durs),
+        "max_ms": max(durs),
+        "bytes": nbytes,
+        "gbps": (nbytes / 1e9) / (total_ms / 1e3) if total_ms > 0 else 0.0,
+        "kind": {k: {"ms": v[0], "bytes": v[1], "n": v[2]} for k, v in per_kind.items()},
+    }
 
 
 def tp_reuse_buffers(cache: dict, specs: list, key_rows: bool = False,
@@ -1722,7 +1773,8 @@ class TPContext:
             if local.data_ptr() >= out.data_ptr() and \
                local.data_ptr() < out.data_ptr() + out.numel() * out.element_size():
                 local = local.clone()
-            with _CollTimer(_PREFILL_TRACE and rows > 32 and not self.graph_mode):
+            with _CollTimer(_PREFILL_TRACE and rows > 32 and not self.graph_mode,
+                            local.numel() * local.element_size(), "ag"):
                 dist.all_gather(parts[i], local)
             for r in range(world):
                 out[:, r * w:(r + 1) * w].copy_(parts[i][r])
@@ -1742,7 +1794,8 @@ class TPContext:
             padded, parts = ent
         padded.zero_()
         padded[:, :local.shape[1]] = local
-        with _CollTimer(_PREFILL_TRACE and rows > 32 and not self.graph_mode):
+        with _CollTimer(_PREFILL_TRACE and rows > 32 and not self.graph_mode,
+                        padded.numel() * padded.element_size(), "ag_pad"):
             dist.all_gather(parts, padded)
         trimmed = [parts[d][:, :widths[d]] for d in range(world) if widths[d] > 0]
         return torch.cat(trimmed, dim = 1)
@@ -1851,10 +1904,12 @@ class TPContext:
         if len(widths) == world and len(set(widths)) == 1 and h == world * widths[0]:
             pt = partial.t().contiguous()
             out = torch.empty((widths[0], rows), dtype = partial.dtype, device = partial.device)
-            with _CollTimer(_trace):
+            with _CollTimer(_trace,
+                            partial.numel() * partial.element_size(), "rs"):
                 dist.reduce_scatter_tensor(out, pt)
             return out.t().contiguous()
-        with _CollTimer(_trace):
+        with _CollTimer(_trace,
+                        partial.numel() * partial.element_size(), "ar_rs"):
             dist.all_reduce(partial, op = dist.ReduceOp.SUM)
         _, a, b = self.get_split(BROADCAST_RS)[0]
         return partial[:, a:b].contiguous()
@@ -1875,7 +1930,8 @@ class TPContext:
         p2p = self.p2p
         if p2p is not None and p2p.enabled and p2p.allreduce(partial, key):
             return partial
-        with _CollTimer(_PREFILL_TRACE and partial.shape[0] > 32 and not self.graph_mode):
+        with _CollTimer(_PREFILL_TRACE and partial.shape[0] > 32 and not self.graph_mode,
+                        partial.numel() * partial.element_size(), "ar_hidden"):
             dist.all_reduce(partial, op = dist.ReduceOp.SUM)
         return partial
 

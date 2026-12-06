@@ -225,6 +225,37 @@ Caveats:
   distribution — no recommit cost. Every emitted token on both backends comes from the target's
   verified logits: the output distribution is exactly target-autoregressive.
 
+### Diagnosing prefill: transfer-bound vs stall-bound
+
+Prefill on PCIe TP is dominated by collectives, but **a large "coll" number is not proof
+of a bandwidth bottleneck**: a NCCL kernel's duration includes time spent spinning for
+peers to arrive. Rank imbalance or a rendezvous stall therefore shows up as "coll" too,
+and a faster transport kernel cannot fix it.
+
+`EXL2_PREFILL_TRACE=1` (default) prints two lines per chunk on **every rank**:
+
+```
+[prefill] 2048/65536 (2361 ms/chunk; coll 1780 attn 310 gemm+other 271)
+[prefill-coll] rank 0 n=180 min 0.4 max 41.2 ms payload 1830 MB rate 1.0 GB/s | ag:980ms/900MB rs:600ms/700MB ar_hidden:200ms/230MB
+```
+
+Read it as:
+
+- **`rate` near the PCIe floor on every rank** → genuinely transfer-bound. A faster
+  transport (P2P reduce-scatter / allgather) pays.
+- **`rate` far below the floor** → the time is wait, not wire. Look for the imbalance or
+  stall instead; new kernels will not help.
+- **large spread between ranks' `max`/`sum`** → the early arriver is waiting on a late
+  one. Compare the per-rank lines to find which rank is late.
+- **the per-kind split** (`ag` allgather, `ag_pad` padded/uneven allgather, `rs`
+  reduce-scatter, `ar_rs` its allreduce fallback, `ar_hidden` the row-parallel allreduce)
+  names which collective to attack.
+
+`min`/`max` are the least- and most-contended single calls within the chunk. `payload` is
+the per-rank bytes the calls operate on (local shard for an allgather, full partial for a
+reduce-scatter/all-reduce), not the raw ring wire volume — compare like with like across
+ranks.
+
 ---
 
 ## Multi-GPU inference
@@ -1102,7 +1133,7 @@ The same reference lives in
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `EXL2_PREFILL_TRACE` | 1 | Per-chunk `[prefill]` coll/attn/gemm trace (exllamav2) |
+| `EXL2_PREFILL_TRACE` | 1 | Per-chunk `[prefill]` coll/attn/gemm trace + `[prefill-coll]` transfer-vs-stall discriminator (exllamav2) |
 | `EXL2_PREFILL_DECODE_INTERLEAVE` | 512 | Batch prefill step cap so decode rounds interleave; 0 = full chunks |
 | `EXL2_ADMIT_VRAM_HEADROOM_MB` | 1500 | Batch-admission VRAM headroom gate; 0 disables |
 | `EXL2_OFFLOAD_RAM_MARGIN_MB` | 8192 | MemAvailable margin required before an offload |

@@ -1494,12 +1494,30 @@ class ExLlamaV2:
                 # host). One sync here at the chunk boundary drains the event pairs.
                 from exllamav2 import tensor_p as _tp_mod
                 from exllamav2 import attn_backend as _ab_mod
-                _coll_ms = _tp_mod.prefill_trace_coll_ms()
+                _cs = _tp_mod.prefill_trace_coll_stats()
+                _coll_ms = _cs.get("sum_ms", 0.0)
                 _attn_ms = _ab_mod.prefill_trace_attn_ms()
                 _chunk_ms = 1000 * (_time.perf_counter() - _chunk_t0)
+                # Transfer-vs-stall discriminator: a NCCL kernel's duration includes
+                # spinning for peers, so "coll" alone cannot tell a bandwidth bound
+                # from a rendezvous/imbalance bound. Compare THIS rank's GB/s against
+                # the PCIe floor and the max/min spread against the OTHER ranks' lines
+                # (every rank prints its own). Rate near the floor everywhere =
+                # transfer-bound (a faster transport kernel pays); rate far below it,
+                # or a large cross-rank spread = stall/imbalance (it does not).
+                _kind = " ".join(
+                    f"{k}:{v['ms']:.0f}ms/{v['bytes'] / 1e6:.0f}MB"
+                    for k, v in sorted(_cs.get("kind", {}).items(),
+                                       key=lambda kv: -kv[1]["ms"]))
                 print(f"[prefill] {chunk_end}/{q_len} ({_chunk_ms:.0f} ms/chunk; "
                       f"coll {_coll_ms:.0f} attn {_attn_ms:.0f} "
                       f"gemm+other {max(0.0, _chunk_ms - _coll_ms - _attn_ms):.0f})", flush=True)
+                if _cs:
+                    _rk = getattr(self.tp_context, "rank", None)
+                    print(f"[prefill-coll] rank {_rk if _rk is not None else 0} n={_cs['n']} "
+                          f"min {_cs['min_ms']:.1f} max {_cs['max_ms']:.1f} ms "
+                          f"payload {_cs['bytes'] / 1e6:.0f} MB "
+                          f"rate {_cs['gbps']:.1f} GB/s | {_kind}", flush=True)
 
             if not _preprocess_only:
                 if cpu_logits:
