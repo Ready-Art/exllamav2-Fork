@@ -15,3 +15,90 @@ class ExLlamaV2PostSamplingResult:
     feed_filters: bool = True
 
 ExLlamaV2PostSamplingHook = Callable[[ExLlamaV2PostSamplingResult], None]
+
+
+class ExLlamaV2ReasoningBudget:
+    """Caps the tokens a model may spend inside its thought (reasoning) channel.
+
+    Once `reasoning_budget_tokens` reasoning tokens have been emitted, the channel
+    closer tag followed by `reasoning_budget_message` is FORCED into the stream one
+    token per step, and normal sampling resumes on the answer. Forcing at the
+    token-accept point means the KV advances normally -- no re-prefill, no second
+    job, and the forced text is part of the sequence the model then continues from.
+
+    Tags are model/template specific and supplied by the caller (e.g. Gemma-4
+    `<|channel>` / `<channel|>` with header `thought\\n`, or `</think>`).
+    Disabled (budget 0) -> `apply` is a pass-through and nothing is tracked.
+    """
+
+    def __init__(self, tokenizer, gen_settings):
+        self.tokenizer = tokenizer
+        self.budget = int(getattr(gen_settings, "reasoning_budget_tokens", 0) or 0)
+        self.message = getattr(gen_settings, "reasoning_budget_message", "") or ""
+        self.start_tag = getattr(gen_settings, "reasoning_start_tag", None)
+        self.end_tag = getattr(gen_settings, "reasoning_end_tag", None)
+        self.in_reasoning = bool(getattr(gen_settings, "reasoning_budget_start_open", False))
+        self.count = 0
+        self.spent = False
+        self.force_ids: list = []
+        self.force_pos = 0
+        self.tail: list = []
+
+    @property
+    def enabled(self) -> bool:
+        return self.budget > 0 and bool(self.end_tag)
+
+    def _prepare_force(self):
+        enc = self.tokenizer.encode(self.end_tag + self.message)
+        ids = enc.view(-1).tolist() if hasattr(enc, "view") else list(enc)
+        # encode() may prepend BOS; drop it so only the intended text is forced.
+        bos = getattr(self.tokenizer, "bos_token_id", None)
+        if bos is not None and ids and ids[0] == bos:
+            ids = ids[1:]
+        self.force_ids = [int(i) for i in ids]
+        self.force_pos = 0
+
+    def _next_forced(self, device):
+        tid = self.force_ids[self.force_pos]
+        self.force_pos += 1
+        if self.force_pos >= len(self.force_ids):
+            self.spent = True
+            self.in_reasoning = False
+        return torch.tensor([[tid]], dtype = torch.long, device = device)
+
+    def apply(self, token: torch.Tensor) -> torch.Tensor:
+        """Return the token to accept, overriding it while forcing the closer."""
+        if not self.enabled:
+            return token
+
+        if self.force_pos < len(self.force_ids):
+            return self._next_forced(token.device)
+        if self.spent:
+            return token
+
+        tid = int(token.view(-1)[0])
+        self.tail.append(tid)
+        if len(self.tail) > 32:
+            del self.tail[0]
+
+        if not self.in_reasoning:
+            if self.start_tag and self.start_tag in self.tokenizer.decode(self.tail):
+                self.in_reasoning = True
+                self.count = 0
+                self.tail = [tid]
+            return token
+
+        self.count += 1
+        window = self.tokenizer.decode(self.tail)
+        if self.end_tag in window:
+            # Model closed the channel itself -- the budget no longer applies.
+            self.in_reasoning = False
+            self.spent = True
+            return token
+        if self.count >= self.budget:
+            self._prepare_force()
+            if self.force_ids:
+                return self._next_forced(token.device)
+            self.spent = True
+            self.in_reasoning = False
+        return token

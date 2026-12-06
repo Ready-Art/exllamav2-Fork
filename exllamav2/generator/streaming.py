@@ -18,7 +18,8 @@ from exllamav2.generator.ngram import NgramCache
 import torch
 import random
 import threading
-from exllamav2.generator.hooks import ExLlamaV2PostSamplingHook, ExLlamaV2PostSamplingResult
+from exllamav2.generator.hooks import ExLlamaV2PostSamplingHook, ExLlamaV2PostSamplingResult, \
+    ExLlamaV2ReasoningBudget
 from exllamav2.embedding import EMBEDDING_INDEX
 from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
 import numpy as np
@@ -733,6 +734,10 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
     def _gen_begin(self, in_tokens, gen_settings):
 
         self.sequence_ids = in_tokens.clone()
+        # Reasoning-budget state is per-stream: a new job (or a reuse restart)
+        # gets a fresh counter. None when the budget is off -> zero overhead.
+        self._reasoning_budget = ExLlamaV2ReasoningBudget(self.model.tokenizer, gen_settings) \
+            if getattr(gen_settings, 'reasoning_budget_tokens', 0) else None
         self.cache.current_seq_len = 0
 
         # Built-in MTP (Qwen3.5): the drafter owns a one-layer KV cache that must be
@@ -798,6 +803,11 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
         if self.sequence_ids is None or self.cache.current_seq_len == 0:
             self._gen_begin(in_tokens, gen_settings)
             return
+
+        # Reasoning-budget state is per-stream: a new job (or a reuse restart)
+        # gets a fresh counter. None when the budget is off -> zero overhead.
+        self._reasoning_budget = ExLlamaV2ReasoningBudget(self.model.tokenizer, gen_settings) \
+            if getattr(gen_settings, 'reasoning_budget_tokens', 0) else None
 
         reuse = 0
         while reuse < self.sequence_ids.shape[-1] and reuse < in_tokens.shape[-1] and self.sequence_ids[0, reuse] == in_tokens[0, reuse]:
@@ -922,9 +932,18 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
             for h in gen_settings.post_sampling_hooks:
                 h(p)
             token = p.sampled_token
-            if p.feed_filters:
-                for f in self.filters: f.feed(token)
+            _feed = p.feed_filters
         else:
+            _feed = True
+
+        # Reasoning budget: once the thought-channel token budget is spent, force
+        # the closer tag + budget message into the stream. Applied after the hooks
+        # (final say on the token) and before the filters (they see what is accepted).
+        _rb = getattr(self, "_reasoning_budget", None)
+        if _rb is not None and _rb.enabled:
+            token = _rb.apply(token)
+
+        if _feed:
             for f in self.filters: f.feed(token)
 
         # Accept token
@@ -1191,6 +1210,8 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
             #    argmax + resync protocol below.
             decided = (not self.filters
                        and not gen_settings.post_sampling_hooks
+                       and not (getattr(self, "_reasoning_budget", None) is not None
+                                and self._reasoning_budget.enabled)
                        and prefix_token is None)
             if decided:
                 m_acc, bonus_id, pending_probs = self._mtp_accept_probabilistic(

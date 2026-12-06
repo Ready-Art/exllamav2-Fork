@@ -83,6 +83,20 @@ class ExLlamaV2Sampler:
 
         post_sampling_hooks: list[ExLlamaV2PostSamplingHook] = field(default_factory = list)
 
+        # Reasoning (thought-channel) budget. 0 = off, behaviour byte-identical.
+        # When the model has spent `reasoning_budget_tokens` inside the thought
+        # channel, the closer tag + `reasoning_budget_message` are FORCED into the
+        # stream token-by-token and sampling resumes on the answer. The tags are
+        # supplied by the caller (they are model/template specific).
+        reasoning_budget_tokens: int = 0
+        reasoning_budget_message: str = ""
+        reasoning_start_tag: str | None = None
+        reasoning_end_tag: str | None = None
+        reasoning_suppress_header: str | None = None
+        # True when the prompt already opened the thought channel (template
+        # prefill / forced opener), so counting starts immediately.
+        reasoning_budget_start_open: bool = False
+
         dry_allowed_length: int = 2
         dry_base: float = 1.75
         dry_multiplier: float = 0.0  # 0 to disable

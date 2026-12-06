@@ -900,6 +900,42 @@ Multi-batch applies a **per-row adapter mask**, so different slots can carry dif
 adapters (or none) in the same batch. LoRA identity travels with a cloned lineage.
 LoRA replacement `lm_head`s stay fp16 (the weight-only head quantization is skipped).
 
+### Reasoning budget (opt-in, default off)
+
+Caps the tokens a model may spend inside its thought/reasoning channel, then makes it
+answer. Set on `ExLlamaV2Sampler.Settings`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `reasoning_budget_tokens` | 0 | Reasoning-token cap; 0 = unlimited (feature off) |
+| `reasoning_budget_message` | `""` | Text forced after the closer when the cap is hit |
+| `reasoning_start_tag` / `reasoning_end_tag` | None | Channel tags (model/template specific) |
+| `reasoning_suppress_header` | None | Header stripped from the channel (e.g. `thought\n`) |
+| `reasoning_budget_start_open` | False | Prompt already opened the channel → count immediately |
+
+Once the cap is reached, the closer tag followed by the message is **forced into the
+stream one token per step**, then normal sampling resumes on the answer. Forcing happens
+at the token-accept point (`ExLlamaV2ReasoningBudget` in `generator/hooks.py`), so the KV
+advances normally — **no re-prefill, no second request**, and the forced text is part of
+the sequence the model continues from. If the model closes the channel itself before the
+cap, nothing is forced.
+
+```python
+settings.reasoning_budget_tokens = 512
+settings.reasoning_budget_message = "\n\nI have reached my reasoning limit. Final answer:"
+settings.reasoning_start_tag = "<|channel>"     # Gemma-4
+settings.reasoning_end_tag = "<channel|>"
+settings.reasoning_suppress_header = "thought\n"
+```
+
+**Cost:** an active budget overrides the sampled token, so MTP **probabilistic speculative
+acceptance is disabled for that request** (the exact argmax + resync protocol is used, the
+same rule as filters and post-sampling hooks). Expect lower MTP throughput while enabled.
+With the budget off there is no hook, no tracking and no behaviour change.
+
+Through TabbyAPI: `model.reasoning_budget_tokens` / `model.reasoning_budget_message`, with
+per-request overrides of the same names on chat completions.
+
 ### MoE expert CPU/RAM offload (opt-in, by expert count)
 
 `EXL2_MOE_OFFLOAD=N` (TabbyAPI: `model.moe_offload_experts: N`) keeps the **last N
