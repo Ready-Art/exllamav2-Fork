@@ -968,6 +968,12 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         sv = self._i8_stage_v.setdefault(row, {})
         _devs = set()
         _grew = False
+        # An external rewind (prompt-boundary restore / overshoot trim / clone)
+        # moves seq_lens BELOW the staged fill marker. The staged fp16 prefix may
+        # then predate the row rewrite, so the fill marker is no longer a valid
+        # "already dequantized" watermark: re-dequantize every layer's prefix from
+        # the authoritative primary instead of attending stale staging.
+        _rewound = self.seq_lens[row] < self._i8_stage_fill.get(row, 0)
         with torch.inference_mode():
             for i in range(self.num_hidden_layers):
                 if i not in self.kv_i8:
@@ -1009,7 +1015,7 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                     # authoritative prefix source -- re-dequant from 0.
                     self._i8_stage_fill[row] = 0
                 seq = min(self.seq_lens[row], idepth)
-                fill = self._i8_stage_fill[row]
+                fill = 0 if _rewound else self._i8_stage_fill[row]
                 if seq > fill:
                     self._stage_dequant(i, row, fill, seq,
                                         sk[i][0, fill:seq], sv[i][0, fill:seq])
@@ -1583,7 +1589,9 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
                     seq = self.seq_lens[r] if (row is not None and hasattr(self, "seq_lens")) \
                         else self.current_seq_len
                     seq = min(seq, depth)
-                    fill = self._i8_stage_fill[r]
+                    # Rewind (restore/trim/clone) invalidates the fill watermark:
+                    # re-dequantize the prefix from the primary, not stale staging.
+                    fill = 0 if seq < self._i8_stage_fill[r] else self._i8_stage_fill[r]
                     if seq > fill:
                         ext_c.kv_dequant(ki[r], vi[r], ks[r], vs[r],
                                          self.key_states[i][r, fill:seq],
