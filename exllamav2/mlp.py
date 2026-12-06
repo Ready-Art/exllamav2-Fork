@@ -450,6 +450,41 @@ class ExLlamaV2MLP(ExLlamaV2Module):
         ext_c.rms_norm(x, w, out, norm.variance_epsilon)
         return out
 
+    def _down_row_lora_delta(self, partial, x_shard, loras):
+        """Add this rank's row-parallel down_proj LoRA delta to its full-hidden partial.
+
+        DOWN_RS / ROW_REPL down: each rank holds only its gate/up activation shard
+        (x_shard, natural logical columns [a,b)) and produces a full-hidden partial that
+        the caller reduce-scatters (prefill) or all-reduces (decode_repl). The LoRA delta
+        is row-parallel too: delta_shard = (x_shard @ A[a:b]) @ B (B full, out=hidden).
+        Adding it to the partial BEFORE the collective lets the existing RS/AR sum every
+        rank's contribution exactly once -> the complete delta. Mirrors forward_tp_row's
+        natural lora_a[a:b] input geometry and the o_proj O_RS per-row mask handling.
+        Graph-safe: matmul/addmm into the reused partial buffer (no dynamic shapes)."""
+        ctx = self.model.tp_context
+        rng = getattr(self.down_proj, "_tp_row_range", None)
+        if not loras or rng is None or not ctx.lora_masks:
+            return partial
+        a, b = rng
+        rows = x_shard.shape[0]
+        q_len = ctx.lora_q_len or 1
+        for _lora in loras:
+            if not ctx.graph_mode and not ctx.lora_host_active.get(_lora, True):
+                continue
+            _la = self.down_proj.lora_a_tensors.get(_lora)
+            _lb = self.down_proj.lora_b_tensors.get(_lora)
+            _lm = ctx.lora_masks.get(_lora)
+            if _la is None or _lb is None or _lm is None:
+                continue
+            _m = _lm[:rows // q_len].repeat_interleave(q_len).unsqueeze(-1)
+            _t = torch.matmul(x_shard.to(_la.dtype), _la[a:b])
+            _t = _t * _m.to(_t.dtype)
+            if partial.dtype == _t.dtype:
+                torch.addmm(partial, _t, _lb, out = partial)
+            else:
+                partial += torch.matmul(_t, _lb).to(partial.dtype)
+        return partial
+
     def forward_tp_old(
         self,
         hidden_states: torch.Tensor,
@@ -534,12 +569,13 @@ class ExLlamaV2MLP(ExLlamaV2Module):
             outputs.append(output)
 
         if ctx.seqpar and ctx.decode_repl and q_len <= 32 \
-                and getattr(self, "_down_row_repl", False) and not loras:
+                and getattr(self, "_down_row_repl", False):
             # Stage 3 row-parallel down (EXL2_TP_ROW_REPL=1): outputs[0] is this rank's
             # gate/up shard remapped into down's row-shard input order (output_map=down_perm
             # baked at load); the quantized row GEMM runs locally -> full-hidden partial ->
             # one allreduce. Eliminates the intermediate AG + the RS-shard AG (2 -> 1).
-            partial = self.down_proj.forward(outputs[0], loras = loras)
+            partial = self.down_proj.forward(outputs[0])
+            partial = self._down_row_lora_delta(partial, outputs[0], loras)
             out_full = ctx.all_reduce_hidden(partial, "down")
             if self.post_layernorm is not None:
                 out_full = self.post_layernorm.forward(out_full)
@@ -554,11 +590,8 @@ class ExLlamaV2MLP(ExLlamaV2Module):
                 # is ALLREDUCED to full width (not allgathered as an RS shard -- that was
                 # the [1,1504] vs [5888] shape crash when DOWN_RS defaulted ON). Post-norm
                 # full-width + full residual, mirroring the o_proj O_RS decode_repl path.
-                if loras:
-                    raise NotImplementedError(
-                        "LoRA is not supported with EXL2_TP_DOWN_RS / EXL2_TP_ROW_REPL_DOWN "
-                        "row-parallel down_proj; use the default column-parallel down layout")
-                partial = self.down_proj.forward(outputs[0], loras = loras)
+                partial = self.down_proj.forward(outputs[0])
+                partial = self._down_row_lora_delta(partial, outputs[0], loras)
                 out_full = ctx.all_reduce_hidden(partial, "__down_rs__")
                 if self.post_layernorm is not None:
                     out_full = self.post_layernorm.forward(out_full)
@@ -592,13 +625,8 @@ class ExLlamaV2MLP(ExLlamaV2Module):
             # input slice (output_map remap), so the quantized row GEMM runs locally (no
             # intermediate allgather). Full-hidden partial reduce-scattered to the residual
             # shard. Serves prefill (q_len>32); decode_repl ROW_REPL uses the allreduce branch.
-            if loras:
-                # The row handle cannot serve the column-parallel LoRA fallthrough, and the
-                # remapped-input A geometry is unverified -- fail loud instead of silent salad.
-                raise NotImplementedError(
-                    "LoRA is not supported with EXL2_TP_DOWN_RS / EXL2_TP_ROW_REPL_DOWN "
-                    "row-parallel down_proj; use the default column-parallel down layout")
-            partial = self.down_proj.forward(outputs[0], loras = loras)
+            partial = self.down_proj.forward(outputs[0])
+            partial = self._down_row_lora_delta(partial, outputs[0], loras)
             out_shard = ctx.reduce_scatter_hidden(partial)
             if self.post_layernorm is not None:
                 out_shard = self.post_layernorm.forward_tp_sharded(out_shard)

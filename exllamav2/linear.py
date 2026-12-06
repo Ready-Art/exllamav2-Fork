@@ -1398,6 +1398,10 @@ class ExLlamaV2Linear(ExLlamaV2Module):
 
         _, a, b = target[0]
         s = b - a
+        # Logical input range this rank owns (row-parallel). The LoRA A slice for the
+        # DOWN_RS / ROW_REPL down path uses the SAME natural [a,b) geometry as
+        # forward_tp_row (lora_a[a:b]); stored so mlp can build the shard delta.
+        self._tp_row_range = (a, b)
 
         # Load the full tensor to HOST.
         prev_device = getattr(self, "device_idx", None)
