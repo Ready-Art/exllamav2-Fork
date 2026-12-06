@@ -928,10 +928,17 @@ settings.reasoning_end_tag = "<channel|>"
 settings.reasoning_suppress_header = "thought\n"
 ```
 
-**Cost:** an active budget overrides the sampled token, so MTP **probabilistic speculative
-acceptance is disabled for that request** (the exact argmax + resync protocol is used, the
-same rule as filters and post-sampling hooks). Expect lower MTP throughput while enabled.
-With the budget off there is no hook, no tracking and no behaviour change.
+**MTP cost is confined to the forcing window.** While the budget is merely *counting* it
+never alters a token, so MTP **probabilistic speculative acceptance stays enabled** and
+runs at full speed for all the reasoning tokens and the whole answer. Only the handful of
+injected closer/message tokens override the sampled token; each such override clears
+`mtp_pending_decided` so the existing deviation/resync path rewinds and recommits (the
+cached draft rows were conditioned on the overridden prefix). The gate is on `forcing`,
+not `enabled` — the budget costs a few resyncs, not a slower request.
+
+**Limitation:** built-in MTP (Qwen3.5/3.8) is greedy-only and cannot rewind its GDN
+recurrent state across a forced deviation, so the budget is skipped there with a logged
+notice. With the budget off there is no tracking and no behaviour change.
 
 Through TabbyAPI: `model.reasoning_budget_tokens` / `model.reasoning_budget_message`, with
 per-request overrides of the same names on chat completions.

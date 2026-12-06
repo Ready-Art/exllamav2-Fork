@@ -738,6 +738,14 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
         # gets a fresh counter. None when the budget is off -> zero overhead.
         self._reasoning_budget = ExLlamaV2ReasoningBudget(self.model.tokenizer, gen_settings) \
             if getattr(gen_settings, 'reasoning_budget_tokens', 0) else None
+        if self._reasoning_budget is not None and self.mtp_drafter is not None \
+                and hasattr(self.mtp_drafter, 'commit'):
+            # Built-in MTP (Qwen3.5/3.8) is greedy-only: its GDN recurrent state
+            # cannot be rewound across a forced deviation, and the resync path
+            # raises. Skip the budget there rather than crash mid-generation.
+            print('[reasoning-budget] ignored: built-in MTP is greedy-only and cannot '
+                  'resync across a forced token', flush=True)
+            self._reasoning_budget = None
         self.cache.current_seq_len = 0
 
         # Built-in MTP (Qwen3.5): the drafter owns a one-layer KV cache that must be
@@ -808,6 +816,14 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
         # gets a fresh counter. None when the budget is off -> zero overhead.
         self._reasoning_budget = ExLlamaV2ReasoningBudget(self.model.tokenizer, gen_settings) \
             if getattr(gen_settings, 'reasoning_budget_tokens', 0) else None
+        if self._reasoning_budget is not None and self.mtp_drafter is not None \
+                and hasattr(self.mtp_drafter, 'commit'):
+            # Built-in MTP (Qwen3.5/3.8) is greedy-only: its GDN recurrent state
+            # cannot be rewound across a forced deviation, and the resync path
+            # raises. Skip the budget there rather than crash mid-generation.
+            print('[reasoning-budget] ignored: built-in MTP is greedy-only and cannot '
+                  'resync across a forced token', flush=True)
+            self._reasoning_budget = None
 
         reuse = 0
         while reuse < self.sequence_ids.shape[-1] and reuse < in_tokens.shape[-1] and self.sequence_ids[0, reuse] == in_tokens[0, reuse]:
@@ -941,7 +957,16 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
         # (final say on the token) and before the filters (they see what is accepted).
         _rb = getattr(self, "_reasoning_budget", None)
         if _rb is not None and _rb.enabled:
+            _before = int(token.view(-1)[0])
             token = _rb.apply(token)
+            if int(token.view(-1)[0]) != _before and self.mtp_pending_decided:
+                # The budget overrode a token that probabilistic acceptance had
+                # already decided AND cached. Clear the decided flag so the
+                # existing deviation/resync path below rewinds and recommits: the
+                # remaining pending rows were conditioned on the overridden prefix.
+                # Only the forcing window pays this; observing never deviates.
+                self.mtp_pending_decided = False
+                self.mtp_pending_probs = []
 
         if _feed:
             for f in self.filters: f.feed(token)
@@ -1208,10 +1233,15 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
             #    cached, so consumption never resyncs (the temp-1 killer of the old path).
             #    Greedy, filters, post-sampling hooks and token healing keep the exact
             #    argmax + resync protocol below.
+            # A reasoning budget only alters tokens while it is FORCING the closer
+            # (a handful of tokens); while merely counting it is a pure observer, so
+            # probabilistic acceptance stays valid. Gate on `forcing`, not `enabled`,
+            # and let an actual override trigger the resync at the accept point --
+            # the budget then costs a few resyncs instead of slowing every round.
             decided = (not self.filters
                        and not gen_settings.post_sampling_hooks
                        and not (getattr(self, "_reasoning_budget", None) is not None
-                                and self._reasoning_budget.enabled)
+                                and self._reasoning_budget.forcing)
                        and prefix_token is None)
             if decided:
                 m_acc, bonus_id, pending_probs = self._mtp_accept_probabilistic(

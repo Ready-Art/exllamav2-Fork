@@ -48,6 +48,14 @@ class ExLlamaV2ReasoningBudget:
     def enabled(self) -> bool:
         return self.budget > 0 and bool(self.end_tag)
 
+    @property
+    def forcing(self) -> bool:
+        """True ONLY while the closer/message tokens are being injected. The rest
+        of the time the budget is a pure observer (it counts but never alters the
+        token), so MTP probabilistic acceptance stays valid and fast. This is what
+        lets the budget cost a few resyncs instead of slowing the whole request."""
+        return self.enabled and self.force_pos < len(self.force_ids)
+
     def _prepare_force(self):
         enc = self.tokenizer.encode(self.end_tag + self.message)
         ids = enc.view(-1).tolist() if hasattr(enc, "view") else list(enc)
