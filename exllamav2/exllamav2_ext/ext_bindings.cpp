@@ -35,10 +35,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 
     m.def("pack_rows_4", &pack_rows_4, "pack_rows_4");
     m.def("pack_columns", &pack_columns, "pack_columns");
-    m.def("quantize", &quantize, "quantize");
-    m.def("quantize_err", &quantize_err, "quantize_err");
-    m.def("quantize_range", &quantize_range, "quantize_range");
-    m.def("quantize_range_inplace", &quantize_range_inplace, "quantize_range_inplace");
+    // Release the GIL for the quantization kernels: the multi-GPU quantizer
+    // (conversion/schedule.py run_on_devices) runs one worker thread per device,
+    // and the GPTQ recursion (quantize_range) is a long C++ loop of per-row CUDA
+    // launches. Holding the GIL across it serialized the workers -> only one GPU
+    // quantized at a time (round-robin). These are pure C++/ATen/CUDA calls with no
+    // Python callback, so releasing the GIL lets the per-device recursions run
+    // concurrently. pybind reacquires it on return / exception translation.
+    m.def("quantize", &quantize, "quantize", py::call_guard<py::gil_scoped_release>());
+    m.def("quantize_err", &quantize_err, "quantize_err", py::call_guard<py::gil_scoped_release>());
+    m.def("quantize_range", &quantize_range, "quantize_range", py::call_guard<py::gil_scoped_release>());
+    m.def("quantize_range_inplace", &quantize_range_inplace, "quantize_range_inplace", py::call_guard<py::gil_scoped_release>());
     m.def("sim_anneal", &sim_anneal, "sim_anneal");
 
     // sampling

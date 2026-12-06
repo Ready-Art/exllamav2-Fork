@@ -26,7 +26,7 @@ import torch.nn.functional as F
 import gc
 from exllamav2.conversion.bot_status import print_stage
 from exllamav2.conversion.devices import resolve_devices
-from exllamav2.conversion.schedule import quantize_tensor_set
+from exllamav2.conversion.schedule import quantize_tensor_set, run_on_devices
 from exllamav2.conversion.stager import WeightStager, free_stage_bufs
 from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
 
@@ -225,6 +225,47 @@ def quant_linear(job: dict,
     source.linear.weight.data = recons_w.T.to(lq.apply_dev())
 
 
+def _prepare_hessian_groups(quantizers, groups, devices):
+    """Invert a module's independent Hessian groups across devices concurrently.
+
+    Each group is (leader_key, [follower_keys]): the leader's H is inverted once
+    (prepare_hessian) and the followers adopt its inverse (reuse_h_hessian) -- q/k/v
+    share one H, gate/up share one H. Groups have DISTINCT Hessians, so they invert
+    concurrently on different devices. A single inverse is never split across devices
+    (numerically unsafe); the parallel unit is one whole group inversion.
+
+    VRAM: the largest H (e.g. 128B MLP down_proj 28672^2 fp32 ~3.3 GB + Cholesky
+    workspace) lands on its own device instead of every inversion serializing on the
+    primary -- relieving device 0, which also holds the layer weights + calibration.
+    The inverse is CPU-stored and moved to each tensor's quant device later, so Hessian
+    placement is independent of quant placement. One device => original serial-on-
+    primary behavior, bit-identical output.
+    """
+    devices = devices or [0]
+    if len(devices) <= 1:
+        for leader, followers in groups:
+            quantizers[leader].hessian_device = devices[0]
+            quantizers[leader].prepare_hessian()
+            for f in followers:
+                quantizers[f].reuse_h_hessian(quantizers[leader])
+        return
+
+    # Round-robin groups over devices: independent inversions spread, and the big
+    # down_proj H (not the first group) lands on a non-primary device.
+    buckets = [[] for _ in devices]
+    for i, g in enumerate(groups):
+        buckets[i % len(devices)].append(g)
+
+    def worker(dev, bucket):
+        for leader, followers in bucket:
+            quantizers[leader].hessian_device = dev
+            quantizers[leader].prepare_hessian()
+            for f in followers:
+                quantizers[f].reuse_h_hessian(quantizers[leader])
+
+    run_on_devices(buckets, devices, worker)
+
+
 def _quant_group(job, tasks, devices, kind, stager):
     """
     Quantize a set of independent (linear, quantizer, qparams) tasks across ``devices``.
@@ -258,17 +299,15 @@ def quant_attn(job, module, hidden_states, target_states, quantizers, attn_param
 
     # --- Phase 1: Hessians, serial, on the primary device ---
 
-    quantizers["q_proj"].hessian_device = primary
-    quantizers["o_proj"].hessian_device = primary
-
-    quantizers["q_proj"].prepare_hessian()
     # v_proj is None for attention_k_eq_v layers (Gemma-4 full attention): V is K,
     # so there is no separate matrix to quantize. PLAN.md §2.5.
     has_v = "v_proj" in quantizers
-    quantizers["k_proj"].reuse_h_hessian(quantizers["q_proj"])
-    if has_v:
-        quantizers["v_proj"].reuse_h_hessian(quantizers["q_proj"])
-    quantizers["o_proj"].prepare_hessian()
+    # Independent Hessian groups (q/k/v share one H; o has its own) inverted
+    # concurrently across devices instead of serially on the primary.
+    _prepare_hessian_groups(quantizers, [
+        ("q_proj", ["k_proj"] + (["v_proj"] if has_v else [])),
+        ("o_proj", []),
+    ], devices)
 
     # --- Phase 2: weights + recursion + packing, parallel ---
 
@@ -299,14 +338,10 @@ def quant_gdn(job, module, hidden_states, target_states, quantizers, attn_params
     devices = devices or [0]
     primary = devices[0]
 
-    quantizers["in_proj_q"].hessian_device = primary
-    quantizers["out_proj"].hessian_device = primary
-
-    quantizers["in_proj_q"].prepare_hessian()
-    quantizers["in_proj_k"].reuse_h_hessian(quantizers["in_proj_q"])
-    quantizers["in_proj_v"].reuse_h_hessian(quantizers["in_proj_q"])
-    quantizers["in_proj_z"].reuse_h_hessian(quantizers["in_proj_q"])
-    quantizers["out_proj"].prepare_hessian()
+    _prepare_hessian_groups(quantizers, [
+        ("in_proj_q", ["in_proj_k", "in_proj_v", "in_proj_z"]),
+        ("out_proj", []),
+    ], devices)
 
     tasks = [
         (module.in_proj_q, quantizers["in_proj_q"], strat["in_proj_q"], 0),
@@ -334,19 +369,19 @@ def quant_mlp(job, module, hidden_states, target_states, quantizers, attn_params
 
     # --- Phase 1: Hessians, serial ---
 
-    quantizers["up_proj"].hessian_device = primary
-    quantizers["down_proj"].hessian_device = primary
-
     if reuse_h_up_proj is not None:
+        # up/gate adopt an already-inverted H from another module (serial); only
+        # down_proj needs a fresh inversion.
         quantizers["up_proj"].reuse_h_hessian(quantizers[reuse_h_up_proj])
         del quantizers[reuse_h_up_proj]
+        if has_mlp:
+            quantizers["gate_proj"].reuse_h_hessian(quantizers["up_proj"])
+        groups = [("down_proj", [])]
     else:
-        quantizers["up_proj"].prepare_hessian()
-
-    if has_mlp:
-        quantizers["gate_proj"].reuse_h_hessian(quantizers["up_proj"])
-
-    quantizers["down_proj"].prepare_hessian()
+        # up/gate share one H; down_proj has its own (the large one). Invert the two
+        # groups concurrently across devices -- down lands off the primary.
+        groups = [("up_proj", ["gate_proj"] if has_mlp else []), ("down_proj", [])]
+    _prepare_hessian_groups(quantizers, groups, devices)
 
     # --- Phase 2: weights + recursion + packing, parallel ---
 
@@ -374,16 +409,12 @@ def quant_moe_mlp(job, module, hidden_states, target_states, quantizers, attn_pa
 
     # --- Phase 1: Hessians, serial ---
 
-    for i in range(num_experts):
-        quantizers[f"w1.{i}"].hessian_device = primary
-        quantizers[f"w2.{i}"].hessian_device = primary
-        quantizers[f"w3.{i}"].hessian_device = primary
-
-    quantizers["w1.0"].prepare_hessian()
-    for i in range(num_experts):
-        if i > 0: quantizers[f"w1.{i}"].reuse_h_hessian(quantizers["w1.0"])
-        quantizers[f"w2.{i}"].prepare_hessian()
-        quantizers[f"w3.{i}"].reuse_h_hessian(quantizers["w1.0"])
+    # w1.0's H is shared by all w1/w3 experts; each w2.i has its own. Invert the
+    # w1 group + every w2 group concurrently across devices.
+    w1_followers = ([f"w1.{i}" for i in range(1, num_experts)]
+                    + [f"w3.{i}" for i in range(num_experts)])
+    groups = [("w1.0", w1_followers)] + [(f"w2.{i}", []) for i in range(num_experts)]
+    _prepare_hessian_groups(quantizers, groups, devices)
 
     # --- Phase 2: weights + recursion + packing, parallel ---
 
