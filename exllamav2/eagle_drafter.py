@@ -1941,7 +1941,16 @@ class EagleMistralDrafter:
                 continue  # head uses the target's vocab shard via head_fn, not _w8k
             w8, ws = e[0], e[1]
             grp = e[2] if len(e) > 2 else self._w8_group
-            N, K = w8.shape[0], w8.shape[1] * (2 if self._w_bits == 4 else 1)
+            # Logical K from the PACKED width: int4 = 2 nibbles/byte, q6 = 4
+            # values/3 bytes, int8 = 1 byte/value. Row-parallel shards slice K,
+            # so the packed-byte offsets must use the same expansion.
+            N = w8.shape[0]
+            if self._w_bits == 4:
+                K = w8.shape[1] * 2
+            elif self._w_bits == 6:
+                K = w8.shape[1] * 4 // 3
+            else:
+                K = w8.shape[1]
             is_col = col_keys.get(key, True)
             for r in range(world):
                 if is_col:
@@ -1953,6 +1962,8 @@ class EagleMistralDrafter:
                         f"EAGLE TP row shard {key} K[{ka}:{kb}] not group({grp})-aligned"
                     if self._w_bits == 4:
                         sw = w8[:, ka // 2:kb // 2].contiguous()
+                    elif self._w_bits == 6:
+                        sw = w8[:, ka * 3 // 4:kb * 3 // 4].contiguous()
                     else:
                         sw = w8[:, ka:kb].contiguous()
                     ss = ws[:, ka // grp:kb // grp].contiguous()

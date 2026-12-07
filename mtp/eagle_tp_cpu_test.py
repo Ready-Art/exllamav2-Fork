@@ -1,7 +1,7 @@
 """CPU-only correctness checks for the TP-sharded EAGLE drafter's NOVEL layout logic
 (no GPU / no model): (1) Megatron col/row weight sharding reconstructs the full
-GEMM (INT8 per-group + INT4 packed nibbles, scale slicing), (2) the uneven-VC
-head-logit allgather places each rank's rows at its vocab range.
+GEMM (INT8 per-group + INT4 packed nibbles + Q6 4-values/3-bytes, scale slicing),
+(2) the uneven-VC head-logit allgather places each rank's rows at its vocab range.
 
 Run: CUDA_VISIBLE_DEVICES="" venv/bin/python mtp/eagle_tp_cpu_test.py
 """
@@ -25,7 +25,13 @@ def check(name, ok, extra=""):
 
 def shard_weights(w8, ws, grp, is_col, bits, world):
     """Mirror EagleMistralDrafter.setup_tp's slicing exactly."""
-    N, K = w8.shape[0], w8.shape[1] * (2 if bits == 4 else 1)
+    N = w8.shape[0]
+    if bits == 4:
+        K = w8.shape[1] * 2
+    elif bits == 6:
+        K = w8.shape[1] * 4 // 3
+    else:
+        K = w8.shape[1]
     shards = []
     for r in range(world):
         if is_col:
@@ -33,7 +39,12 @@ def shard_weights(w8, ws, grp, is_col, bits, world):
             sw, ss = w8[a:b].contiguous(), ws[a:b].contiguous()
         else:
             ka, kb = K * r // world, K * (r + 1) // world
-            sw = (w8[:, ka // 2:kb // 2] if bits == 4 else w8[:, ka:kb]).contiguous()
+            if bits == 4:
+                sw = w8[:, ka // 2:kb // 2].contiguous()
+            elif bits == 6:
+                sw = w8[:, ka * 3 // 4:kb * 3 // 4].contiguous()
+            else:
+                sw = w8[:, ka:kb].contiguous()
             ss = ws[:, ka // grp:kb // grp].contiguous()
         shards.append((sw, ss, grp))
     return shards
@@ -43,6 +54,9 @@ def dequant(w8, ws, grp, bits):
     if bits == 4:
         from exllamav2.weight_quant import dequant_int4
         return dequant_int4(w8, ws, grp)
+    if bits == 6:
+        from exllamav2.weight_quant import dequant_q6
+        return dequant_q6(w8, ws, grp)
     return w8.half() * ws.repeat_interleave(grp, dim=1)
 
 
@@ -59,12 +73,20 @@ def test_sharding():
         ("fc (row, int8)", (H, 2 * H), grp8, False, 8),
         ("w2 (row, int4)", (H, inter), g4, False, 4),
         ("q (col, int4)", (H, H), g4, True, 4),
+        ("fc (row, q6)", (H, 2 * H), g4, False, 6),
+        ("o (row, q6)", (H, H), g4, False, 6),
+        ("w2 (row, q6)", (H, inter), g4, False, 6),
+        ("q (col, q6)", (H, H), g4, True, 6),
     ]
     for name, (N, K), grp, is_col, bits in cases:
         if bits == 4:
             from exllamav2.weight_quant import quantize_int4
             w = torch.randn(N, K).half()
             w8, ws = quantize_int4(w, grp)
+        elif bits == 6:
+            from exllamav2.weight_quant import quantize_q6
+            w = torch.randn(N, K).half()
+            w8, ws = quantize_q6(w, grp)
         else:
             w = torch.randn(N, K).half()
             ng = K // grp
