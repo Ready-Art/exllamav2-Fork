@@ -1744,10 +1744,19 @@ class EagleMistralDrafter:
                         self.v_cache[l][row, :npairs].copy_(st[f"v_{l}"][:npairs], non_blocking=True)
             torch.cuda.current_stream().synchronize()
         self._ensure_hist()
-        if n >= 1 and "hist_last" in st:
-            self._hist[row, n - 1].copy_(st["hist_last"])
-        if n >= 2 and "hist_prev" in st:
-            self._hist[row, n - 2].copy_(st["hist_prev"])
+        # Place the frontier hiddens at their EXPORTED positions (kv_full-1 /
+        # kv_full-2), clipped to the restored range n -- NOT at n-1 / n-2. On a
+        # trimmed continuation restore (n < kv_full: the drafter committed past the
+        # matched prompt boundary, overshoot > 0) the old placement shifted hist_last
+        # one slot early, so the frontier seed was the wrong target hidden ->
+        # near-zero acceptance on cached continuations (fresh prefills were fine).
+        # When trimmed by one, hist_prev (kv_full-2 == n-1) correctly becomes the
+        # frontier; hist_last falls outside the restored range and is dropped.
+        kv_full = st["kv_len"]
+        if "hist_last" in st and 0 <= kv_full - 1 < n:
+            self._hist[row, kv_full - 1].copy_(st["hist_last"])
+        if "hist_prev" in st and 0 <= kv_full - 2 < n:
+            self._hist[row, kv_full - 2].copy_(st["hist_prev"])
         self.kv_lens[row] = n
         self._last_tok[row] = st.get("last_tok")
         self._hist_valid_from[row] = max(0, n - 2)
