@@ -845,13 +845,41 @@ class EagleMistralDrafter:
         # Same decode-only GQA guard as _attn_own_kv (FI fa2 decode group sizes
         # {1,2,3,4,6,8,16}). T=1 per-row torch fallback here is memory-safe (no
         # T-broadcast); prefill never routes through this batched-decode path.
-        if not attn_backend.has_flashinfer or self.nq % self.nkv \
-                or (self.nq // self.nkv) not in (1, 2, 3, 4, 6, 8, 16):
+        if not attn_backend.has_flashinfer:
             outs = [self._attn_own_kv_torch(l, q[bi].view(1, 1, self.nq, self.hd),
                                             kv_lens[bi], row=bi)[0, 0]
                     for bi in range(B)]
             return torch.stack(outs, dim=0)
         self._fi_wrappers()
+        if self.nq % self.nkv or (self.nq // self.nkv) not in (1, 2, 3, 4, 6, 8, 16):
+            # GQA ratio unsupported by fa2 DECODE (e.g. Mistral 12): use paged
+            # PREFILL at q_len=1 per row (prefill.cuh has no group-size dispatch).
+            # Same kernel the draft graph uses; replaces the per-row torch outlier.
+            kc = self._pf_k[l] if self._int8_kv else self.k_cache[l]
+            vc = self._pf_v[l] if self._int8_kv else self.v_cache[l]
+            kp = kc.view(self.max_batch * self.npages, self.page_size, self.nkv, self.hd)
+            vp = vc.view(self.max_batch * self.npages, self.page_size, self.nkv, self.hd)
+            indptr = [0]
+            indices = []
+            lpl = []
+            for bi in range(B):
+                ln = max(1, kv_lens[bi])
+                pv = (ln + self.page_size - 1) // self.page_size
+                base = bi * self.npages
+                indices.extend(range(base, base + pv))
+                indptr.append(indptr[-1] + pv)
+                lpl.append(ln - (pv - 1) * self.page_size)
+            self._fi_prefill.plan(
+                qo_indptr=torch.arange(B + 1, dtype=torch.int32, device=self.device),
+                paged_kv_indptr=torch.tensor(indptr, dtype=torch.int32, device=self.device),
+                paged_kv_indices=torch.tensor(indices, dtype=torch.int32, device=self.device),
+                paged_kv_last_page_len=torch.tensor(lpl, dtype=torch.int32, device=self.device),
+                num_qo_heads=self.nq, num_kv_heads=self.nkv,
+                head_dim_qk=self.hd, head_dim_vo=self.hd,
+                page_size=self.page_size, causal=True, pos_encoding_mode="NONE",
+                logits_soft_cap=None, sm_scale=self.hd ** -0.5,
+                q_data_type=torch.half, kv_data_type=torch.half)
+            return self._fi_prefill.run(q.view(B, self.nq, self.hd), (kp, vp))
         kc = self._pf_k[l] if self._int8_kv else self.k_cache[l]
         vc = self._pf_v[l] if self._int8_kv else self.v_cache[l]
         kp = kc.view(self.max_batch * self.npages, self.page_size, self.nkv, self.hd)
