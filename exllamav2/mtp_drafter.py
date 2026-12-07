@@ -490,7 +490,7 @@ class Gemma4AssistantDrafter:
         ext_c.int8_decode(q.contiguous(), st["kf8"], st["vf8"], st["kfs"], st["vfs"],
                           o, po, pl, kv_len_dev, B, nq, nkv, splits, 1.0, hd,
                           row_map if row_map is not None else none_tensor,
-                          kv_i8_group(st["kfs"], hd))
+                          kv_i8_group(st["kfs"], hd, st["kf8"]))
         return o.view(B, 1, nq * hd)
 
     # ------------------------------------------------------------------ rope

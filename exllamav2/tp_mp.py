@@ -1750,7 +1750,7 @@ def _kv_attn_slice(q, kq, vq, ks, vs, o, po, pl, kvl, B, nq, nkv, splits, hd,
     _rm = row_map if row_map is not None else none_tensor
     if not window and kv_pair_bits((kq, vq, ks, vs), hd) == (8, 8):
         ext_c.int8_decode(q, kq, vq, ks, vs, o, po, pl, kvl, B, nq, nkv,
-                          splits, 1.0, hd, _rm, kv_i8_group(ks, hd))
+                          splits, 1.0, hd, _rm, kv_i8_group(ks, hd, kq))
     else:
         kvq_attn(q, kq, vq, ks, vs, o, po, pl, kvl, B, 1, nq, nkv,
                  splits, 1.0, hd, _rm, window=window)
@@ -2724,7 +2724,7 @@ class TPProcessGroup:
         _rm = rm if rm is not None else none_tensor
         if not window and kv_pair_bits((kq, vq, ks, vs), hd) == (8, 8):
             ext_c.int8_decode(q, kq, vq, ks, vs, o, po, pl, kvl, B, nq_r, kvh_r,
-                              splits, 1.0, hd, _rm, kv_i8_group(ks, hd))
+                              splits, 1.0, hd, _rm, kv_i8_group(ks, hd, kq))
         else:
             kvq_attn(q, kq, vq, ks, vs, o, po, pl, kvl, B, 1, nq_r, kvh_r,
                      splits, 1.0, hd, _rm, window=window)
@@ -3319,7 +3319,7 @@ class TPProcessGroup:
         ks = st["kfs"][row:row + 1] if row is not None else st["kfs"]
         vs = st["vfs"][row:row + 1] if row is not None else st["vfs"]
         from exllamav2.cache import kv_i8_group
-        _g = kv_i8_group(ks, hd)
+        _g = kv_i8_group(ks, hd, k8)
         for i in range(0, n, self._I8_STAGE):
             c = min(self._I8_STAGE, n - i)
             sk[:c].copy_(cpu_k[i:i + c])
@@ -3343,7 +3343,7 @@ class TPProcessGroup:
         lf = getattr(self.mtp_drafter, "t_last_full", None)
         if getattr(mc, "int8_primary", False) and lf is not None \
                 and lf in getattr(mc, "kv_i8", {}):
-            g = kv_i8_group(mc.kv_i8[lf][2], hd)
+            g = kv_i8_group(mc.kv_i8[lf][2], hd, mc.kv_i8[lf][0])
         ss = (B, sdepth, kvh, hd // g) if g else (B, sdepth, kvh)
         with torch.inference_mode(False):
             return {

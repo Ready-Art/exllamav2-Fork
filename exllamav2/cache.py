@@ -23,13 +23,25 @@ def kv_i8_group_env(hd: int) -> int:
     return g
 
 
-def kv_i8_group(ks: torch.Tensor, hd: int) -> int:
+def kv_i8_group(ks: torch.Tensor | None, hd: int, kq: torch.Tensor | None = None) -> int:
     """INT8 KV scale granularity derived from the scale tensor layout:
-    (B, depth, kvh) -> 0 (per-(token,head)); (B, depth, kvh, ng) -> hd // ng
-    (per-group along head_dim). The tensor shape is the single source of truth, so
-    clone / offload / IPC / gather paths carry the layout with the data -- every
-    quant / dequant / attention call derives its group_size from the scales it is
-    handed, never from a separately-plumbed flag that could drift out of sync."""
+    per-(token,head) scales have one FEWER dim than the storage tensor; per-group
+    scales (..., ng) have the SAME rank, at ANY view rank -- full (B, depth, kvh, ng)
+    vs (B, depth, kvh, packed), row view (depth, kvh, ng) vs (depth, kvh, packed).
+    The tensor shape is the single source of truth, so clone / offload / IPC /
+    gather paths carry the layout with the data -- every quant / dequant / attention
+    call derives its group_size from the scales it is handed, never from a
+    separately-plumbed flag that could drift out of sync. Pass the storage `kq`
+    whenever it is available: a fixed dim==4 test misreads 3-D row-view per-group
+    scales (restore staging / gather / EAGLE own-KV) as per-head."""
+    if ks is None:
+        return 0
+    if kq is not None:
+        if ks.dim() == kq.dim():
+            ng = int(ks.shape[-1])
+            if ng > 1 and hd % ng == 0:
+                return hd // ng
+        return 0
     if ks.dim() == 4:
         ng = int(ks.shape[3])
         if ng > 1 and hd % ng == 0:
@@ -179,7 +191,7 @@ def kvq_quant_new(src_k, src_v, kq, vq, ks, vs, pos, batch_size, q_len,
         ext_c.kv_quant_new(src_k, src_v, kq, vq, ks, vs, pos, batch_size, q_len,
                            kv_heads, head_dim,
                            row_map if row_map is not None else none_tensor,
-                           kv_i8_group(ks, head_dim))
+                           kv_i8_group(ks, head_dim, kq))
     else:
         ext_c.kvq_quant_new(src_k, src_v, kq, vq,
                             ks if ks is not None else none_tensor,
@@ -192,7 +204,7 @@ def kvq_quant_chunk(src_k, src_v, kq, vq, ks, vs, dst_row, n, kv_heads, head_dim
     from exllamav2.ext import exllamav2_ext as ext_c
     if not kv_quant_pair(kq, vq, ks, vs, head_dim):
         ext_c.kv_quant_chunk(src_k, src_v, kq, vq, ks, vs, dst_row, n,
-                             kv_heads, head_dim, kv_i8_group(ks, head_dim))
+                             kv_heads, head_dim, kv_i8_group(ks, head_dim, kq))
     else:
         ext_c.kvq_quant_chunk(src_k, src_v, kq, vq,
                               ks if ks is not None else none_tensor,
@@ -204,7 +216,7 @@ def kvq_dequant(kq, vq, ks, vs, dst_k, dst_v, start, n, kv_heads, head_dim):
     from exllamav2.ext import exllamav2_ext as ext_c
     if not kv_quant_pair(kq, vq, ks, vs, head_dim):
         ext_c.kv_dequant(kq, vq, ks, vs, dst_k, dst_v, start, n,
-                         kv_heads, head_dim, kv_i8_group(ks, head_dim))
+                         kv_heads, head_dim, kv_i8_group(ks, head_dim, kq))
     else:
         ext_c.kvq_dequant(kq, vq,
                           ks if ks is not None else none_tensor,
@@ -222,7 +234,7 @@ def kvq_decode(q, kq, vq, ks, vs, o, po, pl, kv_len_dev, batch_size,
     if not window and not kv_quant_pair(kq, vq, ks, vs, head_dim):
         ext_c.int8_decode(q, kq, vq, ks, vs, o, po, pl, kv_len_dev, batch_size,
                           num_qo_heads, num_kv_heads, num_splits, sm_scale,
-                          head_dim, _rm, kv_i8_group(ks, head_dim))
+                          head_dim, _rm, kv_i8_group(ks, head_dim, kq))
     else:
         kvq_attn(q, kq, vq, ks, vs, o, po, pl, kv_len_dev, batch_size, 1,
                  num_qo_heads, num_kv_heads, num_splits, sm_scale, head_dim,
@@ -241,7 +253,7 @@ def kvq_attn(q, kq, vq, ks, vs, o, po, pl, kv_len_dev, batch_size, q_len,
         ext_c.int8_attn_fast(q, kq, vq, ks, vs, o, po, pl, kv_len_dev,
                              batch_size, q_len, num_qo_heads, num_kv_heads,
                              num_splits, sm_scale, head_dim, _rm,
-                             kv_i8_group(ks, head_dim))
+                             kv_i8_group(ks, head_dim, kq))
     else:
         ext_c.kvq_attn(q, kq, vq,
                        ks if ks is not None else none_tensor,
@@ -1598,7 +1610,7 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
                                          self.key_states[i][r, fill:seq],
                                          self.value_states[i][r, fill:seq],
                                          fill, seq - fill, kvh, hd,
-                                         kv_i8_group(ks[r], hd))
+                                         kv_i8_group(ks[r], hd, ki[r]))
                     self._i8_stage_fill[r] = max(fill, seq)
                     self._i8_stage_rows.add(r)
         for _d in _devs:
@@ -1635,7 +1647,7 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
                     ext_c.kv_dequant(ki[row], vi[row], ks[row], vs[row],
                                      sk[i][0, fill:seq], sv[i][0, fill:seq],
                                      fill, seq - fill, kvh, hd,
-                                     kv_i8_group(ks[row], hd))
+                                     kv_i8_group(ks[row], hd, ki[row]))
                 self._i8_stage_fill[row] = max(fill, seq)
                 self._i8_stage_rows.add(row)
         for _d in _devs:

@@ -3293,7 +3293,7 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         # Per-group KV scales: FA2 dequantizes whole 16-dim k-steps with one scale,
         # so it serves group_size 0 or a multiple of 16; the HMMA kernel is per-head
         # only. Any other granularity falls to the warp kernel (per-lane group index).
-        _g = kv_i8_group(ks, hd) if ks is not None else 0
+        _g = kv_i8_group(ks, hd, ki) if ks is not None else 0
         _fa2_ok = (_g == 0 or _g % 16 == 0)
         # The tensor-core verify kernels are symmetric-INT8 only. Any other
         # precision combination (q6, int4, mixed K/V) or a sliding-window ring

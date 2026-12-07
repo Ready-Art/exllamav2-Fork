@@ -1053,12 +1053,18 @@ static inline int kvq_bits_of(const torch::Tensor& t, int head_dim)
     return 0;
 }
 
-static inline int kvq_group_of(const torch::Tensor& s, int head_dim)
+static inline int kvq_group_of(const torch::Tensor& s, const torch::Tensor& q, int head_dim)
 {
     if (!kvq_defined(s)) return 0;
-    if (s.dim() == 4)
+    // Per-group scales carry one extra trailing dim (ng) vs the storage tensor at
+    // ANY view rank: full (B,depth,kvh,ng) vs (B,depth,kvh,packed), row view
+    // (depth,kvh,ng) vs (depth,kvh,packed). Per-head scales have one FEWER dim.
+    // A fixed dim==4 test misread every 3-D row-view scale (restore staging,
+    // dequant gather, EAGLE own-KV) as per-head -> wrong scale stride + one scale
+    // per head -> corrupted restored history. The rank relationship is the layout.
+    if (s.dim() == q.dim())
     {
-        const int ng = (int) s.size(3);
+        const int ng = (int) s.size(-1);
         if (ng > 1 && head_dim % ng == 0) return head_dim / ng;
     }
     return 0;
@@ -1110,7 +1116,7 @@ void kvq_quant_new
         (const int32_t*) pos.data_ptr(), row_map_ptr,
         batch_size, q_len, kv_heads, head_dim, (int) kq.size(1),
         kvq_bits_of(kq, head_dim), kvq_bits_of(vq, head_dim),
-        kvq_group_of(k_scale, head_dim), kvq_group_of(v_scale, head_dim)
+        kvq_group_of(k_scale, kq, head_dim), kvq_group_of(v_scale, vq, head_dim)
     );
 }
 
@@ -1143,7 +1149,7 @@ void kvq_quant_chunk
         kvq_scale_ptr(k_scale), kvq_scale_ptr(v_scale),
         dst_row, n, kv_heads, head_dim, (int) kq.size(1),
         kvq_bits_of(kq, head_dim), kvq_bits_of(vq, head_dim),
-        kvq_group_of(k_scale, head_dim), kvq_group_of(v_scale, head_dim)
+        kvq_group_of(k_scale, kq, head_dim), kvq_group_of(v_scale, vq, head_dim)
     );
 }
 
@@ -1175,7 +1181,7 @@ void kvq_dequant
         (half*) dst_k.data_ptr(), (half*) dst_v.data_ptr(),
         start, n, kv_heads, head_dim,
         kvq_bits_of(kq, head_dim), kvq_bits_of(vq, head_dim),
-        kvq_group_of(k_scale, head_dim), kvq_group_of(v_scale, head_dim)
+        kvq_group_of(k_scale, kq, head_dim), kvq_group_of(v_scale, vq, head_dim)
     );
 }
 
@@ -1229,7 +1235,7 @@ void kvq_attn
         (int) kq.size(1), batch_size, q_len, num_qo_heads, num_kv_heads, num_splits,
         (float) sm_scale, head_dim,
         kvq_bits_of(kq, head_dim), kvq_bits_of(vq, head_dim),
-        kvq_group_of(k_scale, head_dim), kvq_group_of(v_scale, head_dim),
+        kvq_group_of(k_scale, kq, head_dim), kvq_group_of(v_scale, vq, head_dim),
         window, stream
     );
 }

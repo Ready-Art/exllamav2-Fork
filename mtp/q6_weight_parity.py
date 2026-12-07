@@ -1,7 +1,9 @@
-"""Q6 weight-only GEMV parity: quantize_q6 -> mtp_q6_gemm vs fp32 torch reference.
+"""Q6 weight-only GEMV parity: quantize_q6 -> mtp_q6_gemm vs the DEQUANTIZED weights.
 
-Gates rel_l2 < 0.01 (Q6 per-group(32) quant error ~0.5% + fp16 accumulation floor).
-Tests m=1..16, group 32 and per-row, outlier-heavy weights (the lm_head/drafter case).
+Gates rel_l2 < 0.003 (fp16 accumulation floor). The reference is dequant_q6 output,
+not the fp16 original: Q6 per-group(32) quant error on outlier-heavy rows is ~2%,
+which is a property of the format, not the kernel (the old 0.012 vs-fp16 gate
+false-failed a sound kernel). Tests m=1..16, group 32 and per-row.
 
 Usage: venv/bin/python mtp/q6_weight_parity.py
 """
@@ -31,10 +33,10 @@ def case(N, K, group, seed=0):
     ok = True
     for m in (1, 2, 3, 4, 8, 16):
         x = torch.randn(m, K, generator=g, device=DEV, dtype=torch.float).half()
-        ref = (x.float() @ w.float().t()).half()
+        ref = (x.float() @ dq.float().t()).half()
         y = ext_c.mtp_q6_gemm(x, q, s, group)
         e = rel_l2(y, ref)
-        gate = 0.012
+        gate = 0.003
         if e > gate:
             print(f"  FAIL N={N} K={K} g={group} m={m}: rel_l2={e:.6f} (gate {gate})")
             ok = False
