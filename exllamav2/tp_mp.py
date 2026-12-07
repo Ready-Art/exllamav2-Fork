@@ -2632,7 +2632,7 @@ class TPProcessGroup:
         are already in lockstep. Returns full (B, vocab) on the master device."""
         from exllamav2.eagle_drafter import _eagle_tp_head_gather
         from exllamav2.tensor_p import BROADCAST_VC
-        split = sorted(self.model.tp_context.get_split(BROADCAST_VC), key=lambda t: t[0])
+        split = sorted(self.model.tp_context.get_split_full(BROADCAST_VC), key=lambda t: t[0])
         return _eagle_tp_head_gather(hl, self.master_ctx["draft_group"], split,
                                      self.config.vocab_size, hl.device)
 

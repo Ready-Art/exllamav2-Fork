@@ -1902,7 +1902,9 @@ class EagleMistralDrafter:
         self._tp_rank = 0
         self._tp_nkv_loc = self.nkv // world
         nq_loc, nkv_loc = self.nq // world, self._tp_nkv_loc
-        self._tp_split = sorted(self.model.tp_context.get_split(BROADCAST_VC),
+        # get_split_full: ALL ranks' VC slices (get_split returns only the local
+        # rank's slice in MP mode -- BUG 71). The allgather needs every width.
+        self._tp_split = sorted(self.model.tp_context.get_split_full(BROADCAST_VC),
                                 key=lambda t: t[0])
         self._tp_vocab = self.cfg.vocab_size
         # column-parallel (split output N) vs row-parallel (split input K)
