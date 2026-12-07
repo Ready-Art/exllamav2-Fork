@@ -132,20 +132,27 @@ def quantize_q6(w: torch.Tensor, group: int) -> tuple[torch.Tensor, torch.Tensor
 
 def dequant_q6(q: torch.Tensor, s: torch.Tensor, group: int) -> torch.Tensor:
     """fp16 reconstruction of packed Q6 rows (cold paths only). q (n, K*3/4) uint8,
-    s (n, K/group) fp16 -> (n, K) fp16."""
+    s (n, K/group) fp16 -> (n, K) fp16. int16 unpack + group-view scale multiply:
+    the old int32 pipeline + repeat_interleave peaked ~1 GB per 4k rows (~4 GB at
+    the 32k chunk) and OOMed sparse-head rebuilds / full-head dequants under
+    serving pressure. Bit-identical output (6-bit values are exact in fp16)."""
     n, K34 = q.shape
     K = K34 * 4 // 3
+    ng = K // group
     out = torch.empty((n, K), dtype=torch.half, device=q.device)
-    for i in range(0, n, 32768):
-        qb = q[i:i + 32768].view(-1, K // 4, 3).to(torch.int32)
-        b0, b1, b2 = qb[:, :, 0], qb[:, :, 1], qb[:, :, 2]
-        v0 = b0 & 63
-        v1 = (b0 >> 6) | ((b1 & 15) << 2)
-        v2 = (b1 >> 4) | ((b2 & 3) << 4)
-        v3 = (b2 >> 2) & 63
-        v = torch.stack((v0, v1, v2, v3), dim=-1).view(-1, K)
-        v = torch.where(v >= 32, v - 64, v)  # sign-extend 6-bit
-        out[i:i + qb.shape[0]] = v.half() * s[i:i + qb.shape[0]].repeat_interleave(group, dim=1)
+    for i in range(0, n, 8192):
+        c = min(8192, n - i)
+        qb = q[i:i + c].view(c, K // 4, 3)
+        b0 = qb[:, :, 0].to(torch.int16)
+        b1 = qb[:, :, 1].to(torch.int16)
+        b2 = qb[:, :, 2].to(torch.int16)
+        v = torch.stack((b0 & 63,
+                         (b0 >> 6) | ((b1 & 15) << 2),
+                         (b1 >> 4) | ((b2 & 3) << 4),
+                         (b2 >> 2) & 63), dim=-1).view(c, K)
+        v = torch.where(v >= 32, v - 64, v).to(torch.int8)  # sign-extend 6-bit
+        out[i:i + c].view(c, ng, group).copy_(
+            v.half().view(c, ng, group) * s[i:i + c].unsqueeze(-1))
     return out
 
 
