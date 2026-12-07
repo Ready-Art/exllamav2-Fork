@@ -130,8 +130,38 @@ def test_head_gather():
         check(f"head_gather vocab={vocab} widths={widths}", ok)
 
 
+def _embed_worker(rank, vocab, widths, results):
+    os.environ["MASTER_ADDR"] = "127.0.0.1"; os.environ["MASTER_PORT"] = "29593"
+    dist.init_process_group("gloo", rank=rank, world_size=WORLD)
+    from exllamav2.eagle_drafter import _eagle_tp_embed
+    import types
+    split = []; a = 0
+    for r, w in enumerate(widths):
+        split.append((r, a, a + w)); a += w
+    torch.manual_seed(7)
+    full = torch.randn(vocab, 32).half()
+    _, aa, bb = split[rank]
+    emb_mod = types.SimpleNamespace(_tp_vocab_shard=(aa, bb),
+                                    get_weight=lambda: full[aa:bb])
+    ids = torch.randint(0, vocab, (2, 1))
+    part = _eagle_tp_embed(ids, emb_mod, dist.group.WORLD, ids.device)
+    ref = F.embedding(ids, full)
+    results[rank] = torch.equal(part, ref)
+    dist.barrier(); dist.destroy_process_group()
+
+
+def test_embed_shard():
+    # one-hot vocab-shard SUM-reduce must reconstruct the EXACT full embed rows
+    for vocab, widths in [(100, [25, 25, 25, 25]), (100, [30, 25, 25, 20]), (97, [25, 25, 25, 22])]:
+        mgr = mp.Manager(); results = mgr.dict()
+        mp.spawn(_embed_worker, args=(vocab, widths, results), nprocs=WORLD, join=True)
+        ok = all(results.get(r, False) for r in range(WORLD))
+        check(f"embed_shard vocab={vocab} widths={widths}", ok)
+
+
 if __name__ == "__main__":
     test_sharding()
     test_head_gather()
+    test_embed_shard()
     print(f"\n[tp-cpu] {'ALL PASS' if not FAIL else 'FAILURES: ' + str(FAIL)}", flush=True)
     sys.exit(1 if FAIL else 0)

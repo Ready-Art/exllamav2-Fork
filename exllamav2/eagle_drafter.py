@@ -73,6 +73,27 @@ def _eagle_tp_allreduce(x, group):
     return x
 
 
+def _eagle_tp_embed(ids, emb_mod, group, dev):
+    """Replicated draft embed rows with ZERO extra VRAM: reuse the target's
+    existing vocab-sharded embedding (EXL2_TP_EMBED=1) -- each rank looks up its
+    own [a,b) shard (out-of-range rows zeroed) and SUM-reduces on the dedicated
+    draft_group. Each id belongs to exactly one rank, so the sum is the exact
+    full fp16 row (one nonzero addend, no precision loss). Symmetric on every
+    rank. If the embed is replicated (not sharded), the full table already exists
+    on each rank -- direct lookup, no collective. Never loads a second full table
+    (that 3 GB per-worker copy was the OOM)."""
+    shard = getattr(emb_mod, "_tp_vocab_shard", None)
+    w = emb_mod.get_weight()
+    if shard is None:
+        return F.embedding(ids, w)
+    a, b = shard
+    local = (ids - a).clamp(0, b - a - 1)
+    in_range = ((ids >= a) & (ids < b)).unsqueeze(-1)
+    part = F.embedding(local, w)
+    part = part * in_range.to(part.dtype)
+    return _eagle_tp_allreduce(part, group)
+
+
 def _eagle_tp_head_shard_logits(model, out2):
     """This rank's vocab-shard draft logits -- the EXACT local math the target
     lm_head forward runs before its BROADCAST_VC allgather (INT8/INT4/q6 head
@@ -1884,11 +1905,6 @@ class EagleMistralDrafter:
         self._tp_split = sorted(self.model.tp_context.get_split(BROADCAST_VC),
                                 key=lambda t: t[0])
         self._tp_vocab = self.cfg.vocab_size
-        # Resolve the shared embed tensor so workers can load their own GPU copy.
-        nk = getattr(self.cfg.arch.lm, "embed_key", "embed_tokens")
-        cands = [self.cfg.arch.lm_prefix + nk + ".weight", nk + ".weight"]
-        self._tp_embed_key = next((k for k in cands if k in self.cfg.tensor_file_map), cands[0])
-        self._tp_embed_file = self.cfg.tensor_file_map.get(self._tp_embed_key)
         # column-parallel (split output N) vs row-parallel (split input K)
         col_keys = {"fc": False}
         for l in range(self.num_layers):
@@ -1928,7 +1944,8 @@ class EagleMistralDrafter:
             pg.workers[r].recv()
         self._w8k_tp = shards[0]
         self._tp_C = self._tp_cfg_dict(nq_loc, nkv_loc)
-        self._tp_C["embed"] = self._embed
+        self._tp_C["embed"] = lambda ids: _eagle_tp_embed(
+            ids, self.model.modules[0], self._tp_group, self.device)
         self._tp_C["head_fn"] = lambda o2: _eagle_tp_head_shard_logits(self.model, o2)
         self._tp_C["head_gather"] = self._tp_head_gather
         self._tp_C["fp16_attn"] = self._tp_fp16_attn
@@ -1957,8 +1974,6 @@ class EagleMistralDrafter:
             d["attn_norm"] = [t.detach().cpu() for t in d["attn_norm"]]
             d["ffn_norm"] = [t.detach().cpu() for t in d["ffn_norm"]]
             d["norm_w"] = d["norm_w"].detach().cpu()
-            d["embed_file"] = self._tp_embed_file
-            d["embed_key"] = self._tp_embed_key
             d["rank"] = None  # worker fills its own rank
         else:
             d["rank"] = 0

@@ -1179,8 +1179,8 @@ def _worker_eagle_tp_load(ctx, shards, cfg):
     full weights (prefill/commit stay master-only); workers only run draft steps."""
     import torch.nn.functional as F
     from exllamav2.eagle_drafter import (
-        _eagle_tp_head_shard_logits, _eagle_tp_head_gather, _eagle_tp_fp16_attn)
-    from exllamav2.stloader import STFile
+        _eagle_tp_head_shard_logits, _eagle_tp_head_gather, _eagle_tp_fp16_attn,
+        _eagle_tp_embed)
     from exllamav2 import rope
     dev = ctx["device"]
     model = ctx["model"]
@@ -1193,11 +1193,6 @@ def _worker_eagle_tp_load(ctx, shards, cfg):
     emb = torch.cat((freqs, freqs), dim=-1)
     sin = (emb.sin() * sf)[None, None, :, :].half()
     cos = (emb.cos() * sf)[None, None, :, :].half()
-    # full fp16 embed from the target checkpoint (exact rows; workers have headroom).
-    embed = None
-    if cfg.get("embed_file"):
-        st = STFile.open(cfg["embed_file"], keymap=cfgm.arch.keymap)
-        embed = st.get_tensor(cfg["embed_key"], device=dev).half()
     C = dict(cfg)
     C["rank"] = ctx["rank"]
     C["sin"] = sin
@@ -1205,8 +1200,9 @@ def _worker_eagle_tp_load(ctx, shards, cfg):
     C["attn_norm"] = [x.to(dev) for x in cfg["attn_norm"]]
     C["ffn_norm"] = [x.to(dev) for x in cfg["ffn_norm"]]
     C["norm_w"] = cfg["norm_w"].to(dev)
-    C["embed"] = (lambda ids: F.embedding(ids.to(dev), embed)) if embed is not None \
-        else (lambda ids: model.modules[0].get_weight()[ids.to(dev)].to(dev))
+    # Embed: reuse the target's existing vocab shard + draft_group SUM-reduce
+    # (zero extra VRAM -- no second full 3 GB table; that was the worker OOM).
+    C["embed"] = lambda ids: _eagle_tp_embed(ids, model.modules[0], ctx["draft_group"], dev)
     C["head_fn"] = lambda o2: _eagle_tp_head_shard_logits(model, o2)
     C["head_gather"] = lambda hl: _eagle_tp_head_gather(
         hl, ctx["draft_group"], cfg["split"], cfg["vocab"], dev)
