@@ -2582,7 +2582,17 @@ class TPProcessGroup:
         parts = [_worker_head_rows(self.master_ctx, ids_cpu)]
         for _, w in sorted(self.workers.items()):
             parts.append(w.recv())
-        H = self.model.modules[self.model.head_layer_idx].linear.weight.shape[1]
+        # Logical hidden width, NOT the packed storage width: q6 head weights are
+        # (N, K*3/4) and int4 (N, K/2); workers return DEQUANTIZED fp16 (ids, K)
+        # rows. int8/fp16 widths equal K, which masked this for those modes.
+        head = self.model.modules[self.model.head_layer_idx]
+        H = head.linear.weight.shape[1]
+        if getattr(head, "_head_int8", False):
+            _bits = getattr(head, "_head_bits", 8)
+            if _bits == 6:
+                H = H * 4 // 3
+            elif _bits == 4:
+                H = H * 2
         out = torch.empty(ids_cpu.numel(), H, dtype=torch.half)
         for gids, rows in parts:
             if gids.numel() == 0:
