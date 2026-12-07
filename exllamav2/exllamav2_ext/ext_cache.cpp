@@ -641,6 +641,74 @@ torch::Tensor mtp_q6_gemm
     return out;
 }
 
+// fp32-output variants for TP row-parallel partials: the partial GEMM must NOT round
+// to fp16 before the cross-rank allreduce. The full (unsharded) GEMM accumulates fp32
+// over the whole K and rounds once; rounding each fp16 partial first drifts the
+// chaotic EAGLE free-run recurrence. fp32 partials + fp32 allreduce + round once
+// reproduces the full-GEMM precision. Same input contract as the fp16 bindings.
+torch::Tensor mtp_int8_gemm_f32
+(
+    torch::Tensor x, torch::Tensor w8, torch::Tensor scale, int64_t group_size
+)
+{
+    TORCH_CHECK_DTYPE(x, kHalf); TORCH_CHECK_DTYPE(w8, kChar); TORCH_CHECK_DTYPE(scale, kHalf);
+    TORCH_CHECK(x.dim() == 2 && w8.dim() == 2 && x.size(1) == w8.size(1), "mtp_int8_gemm_f32: x (m,K), w8 (N,K)");
+    TORCH_CHECK(x.size(0) >= 1 && x.size(0) <= 16, "mtp_int8_gemm_f32: m must be 1..16");
+    TORCH_CHECK(x.is_contiguous() && w8.is_contiguous() && scale.is_contiguous(), "mtp_int8_gemm_f32: contiguous inputs required");
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    int m = (int) x.size(0), N = (int) w8.size(0), K = (int) w8.size(1);
+    int gs = group_size > 0 ? (int) group_size : K;
+    TORCH_CHECK(gs % 4 == 0 && K % gs == 0, "mtp_int8_gemm_f32: group_size must divide K and be a multiple of 4");
+    TORCH_CHECK(scale.numel() == (int64_t) N * (K / gs), "mtp_int8_gemm_f32: scale shape mismatch");
+    torch::Tensor out = torch::empty({m, N}, x.options().dtype(torch::kFloat32));
+    mtp_int8_gemm_cuda_f32((const half*) x.data_ptr(), (const int8_t*) w8.data_ptr(),
+                           (const half*) scale.data_ptr(), (float*) out.data_ptr(), m, N, K, gs, stream);
+    return out;
+}
+
+torch::Tensor mtp_int4_gemm_f32
+(
+    torch::Tensor x, torch::Tensor w4, torch::Tensor scale, int64_t group_size
+)
+{
+    TORCH_CHECK_DTYPE(x, kHalf); TORCH_CHECK_DTYPE(w4, kByte); TORCH_CHECK_DTYPE(scale, kHalf);
+    TORCH_CHECK(x.dim() == 2 && w4.dim() == 2 && x.size(1) == w4.size(1) * 2, "mtp_int4_gemm_f32: x (m,K), w4 (N,K/2)");
+    TORCH_CHECK(x.size(0) >= 1 && x.size(0) <= 16, "mtp_int4_gemm_f32: m must be 1..16");
+    TORCH_CHECK(x.is_contiguous() && w4.is_contiguous() && scale.is_contiguous(), "mtp_int4_gemm_f32: contiguous inputs required");
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    int m = (int) x.size(0), N = (int) w4.size(0), K = (int) w4.size(1) * 2;
+    int gs = group_size > 0 ? (int) group_size : K;
+    TORCH_CHECK(gs % 8 == 0 && K % gs == 0, "mtp_int4_gemm_f32: group_size must divide K and be a multiple of 8");
+    TORCH_CHECK(scale.numel() == (int64_t) N * (K / gs), "mtp_int4_gemm_f32: scale shape mismatch");
+    torch::Tensor out = torch::empty({m, N}, x.options().dtype(torch::kFloat32));
+    mtp_int4_gemm_cuda_f32((const half*) x.data_ptr(), (const uint8_t*) w4.data_ptr(),
+                           (const half*) scale.data_ptr(), (float*) out.data_ptr(), m, N, K, gs, stream);
+    return out;
+}
+
+torch::Tensor mtp_q6_gemm_f32
+(
+    torch::Tensor x, torch::Tensor w6, torch::Tensor scale, int64_t group_size
+)
+{
+    TORCH_CHECK_DTYPE(x, kHalf); TORCH_CHECK_DTYPE(w6, kByte); TORCH_CHECK_DTYPE(scale, kHalf);
+    TORCH_CHECK(x.dim() == 2 && w6.dim() == 2 && x.size(1) % 4 == 0 && w6.size(1) == x.size(1) * 3 / 4, "mtp_q6_gemm_f32: x (m,K), w6 (N,K*3/4)");
+    TORCH_CHECK(x.size(0) >= 1 && x.size(0) <= 16, "mtp_q6_gemm_f32: m must be 1..16");
+    TORCH_CHECK(x.is_contiguous() && w6.is_contiguous() && scale.is_contiguous(), "mtp_q6_gemm_f32: contiguous inputs required");
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    int m = (int) x.size(0), N = (int) w6.size(0), K = (int) x.size(1);
+    int gs = group_size > 0 ? (int) group_size : K;
+    TORCH_CHECK(gs % 4 == 0 && K % gs == 0, "mtp_q6_gemm_f32: group_size must divide K and be a multiple of 4");
+    TORCH_CHECK(scale.numel() == (int64_t) N * (K / gs), "mtp_q6_gemm_f32: scale shape mismatch");
+    torch::Tensor out = torch::empty({m, N}, x.options().dtype(torch::kFloat32));
+    mtp_q6_gemm_cuda_f32((const half*) x.data_ptr(), (const uint8_t*) w6.data_ptr(),
+                         (const half*) scale.data_ptr(), (float*) out.data_ptr(), m, N, K, gs, stream);
+    return out;
+}
+
 // CUDA-graph-safe KV cache write. The position comes from a device tensor, so the same
 // captured graph replays correctly at every decode step.
 void kv_write

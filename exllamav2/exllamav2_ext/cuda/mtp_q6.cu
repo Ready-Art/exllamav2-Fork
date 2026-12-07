@@ -9,14 +9,14 @@
 // applies LANE-LOCALLY and a single shfl reduction suffices. fp32 accumulate.
 // Three byte loads (not a 4-byte load) avoid a 1-byte over-read past the row end.
 
-template <int M>
+template <int M, typename OUT>
 __global__ void __launch_bounds__(256)
 mtp_q6_gemm_kernel
 (
     const half* __restrict__ x,
     const uint8_t* __restrict__ w6,
     const half* __restrict__ scale,
-    half* __restrict__ out,
+    OUT* __restrict__ out,
     int N,
     int K,
     int group_size
@@ -68,16 +68,20 @@ mtp_q6_gemm_kernel
         for (int off = 16; off > 0; off >>= 1)
             s += __shfl_xor_sync(0xffffffffu, s, off);
         if (lane == 0)
-            out[(long)m * N + n] = __float2half(s);
+        {
+            if constexpr (sizeof(OUT) == 4) out[(long)m * N + n] = s;
+            else out[(long)m * N + n] = __float2half(s);
+        }
     }
 }
 
-void mtp_q6_gemm_cuda
+template <typename OUT>
+void mtp_q6_gemm_cuda_t
 (
     const half* x,
     const uint8_t* w6,
     const half* scale,
-    half* out,
+    OUT* out,
     int m,
     int N,
     int K,
@@ -88,22 +92,44 @@ void mtp_q6_gemm_cuda
     dim3 grid((N + 7) / 8);
     switch (m)
     {
-        case 1: mtp_q6_gemm_kernel<1><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
-        case 2: mtp_q6_gemm_kernel<2><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
-        case 3: mtp_q6_gemm_kernel<3><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
-        case 4: mtp_q6_gemm_kernel<4><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
-        case 5: mtp_q6_gemm_kernel<5><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
-        case 6: mtp_q6_gemm_kernel<6><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
-        case 7: mtp_q6_gemm_kernel<7><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
-        case 8: mtp_q6_gemm_kernel<8><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
-        case 9: mtp_q6_gemm_kernel<9><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
-        case 10: mtp_q6_gemm_kernel<10><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
-        case 11: mtp_q6_gemm_kernel<11><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
-        case 12: mtp_q6_gemm_kernel<12><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
-        case 13: mtp_q6_gemm_kernel<13><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
-        case 14: mtp_q6_gemm_kernel<14><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
-        case 15: mtp_q6_gemm_kernel<15><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
-        case 16: mtp_q6_gemm_kernel<16><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
+        case 1: mtp_q6_gemm_kernel<1, OUT><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
+        case 2: mtp_q6_gemm_kernel<2, OUT><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
+        case 3: mtp_q6_gemm_kernel<3, OUT><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
+        case 4: mtp_q6_gemm_kernel<4, OUT><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
+        case 5: mtp_q6_gemm_kernel<5, OUT><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
+        case 6: mtp_q6_gemm_kernel<6, OUT><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
+        case 7: mtp_q6_gemm_kernel<7, OUT><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
+        case 8: mtp_q6_gemm_kernel<8, OUT><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
+        case 9: mtp_q6_gemm_kernel<9, OUT><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
+        case 10: mtp_q6_gemm_kernel<10, OUT><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
+        case 11: mtp_q6_gemm_kernel<11, OUT><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
+        case 12: mtp_q6_gemm_kernel<12, OUT><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
+        case 13: mtp_q6_gemm_kernel<13, OUT><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
+        case 14: mtp_q6_gemm_kernel<14, OUT><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
+        case 15: mtp_q6_gemm_kernel<15, OUT><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
+        case 16: mtp_q6_gemm_kernel<16, OUT><<<grid, 256, 0, stream>>>(x, w6, scale, out, N, K, group_size); break;
         default: break;
     }
+}
+
+template void mtp_q6_gemm_cuda_t<half>(const half*, const uint8_t*, const half*, half*, int, int, int, int, cudaStream_t);
+template void mtp_q6_gemm_cuda_t<float>(const half*, const uint8_t*, const half*, float*, int, int, int, int, cudaStream_t);
+
+void mtp_q6_gemm_cuda
+(
+    const half* x, const uint8_t* w6, const half* scale, half* out,
+    int m, int N, int K, int group_size, cudaStream_t stream
+)
+{
+    mtp_q6_gemm_cuda_t<half>(x, w6, scale, out, m, N, K, group_size, stream);
+}
+
+// fp32-output variant for TP row-parallel partials (no fp16 rounding before allreduce).
+void mtp_q6_gemm_cuda_f32
+(
+    const half* x, const uint8_t* w6, const half* scale, float* out,
+    int m, int N, int K, int group_size, cudaStream_t stream
+)
+{
+    mtp_q6_gemm_cuda_t<float>(x, w6, scale, out, m, N, K, group_size, stream);
 }

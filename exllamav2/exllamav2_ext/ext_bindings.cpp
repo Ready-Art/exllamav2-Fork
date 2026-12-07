@@ -217,6 +217,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         py::arg("x"), py::arg("w4"), py::arg("scale"), py::arg("group_size") = 32);
     m.def("mtp_q6_gemm", &mtp_q6_gemm, "mtp_q6_gemm",
         py::arg("x"), py::arg("w6"), py::arg("scale"), py::arg("group_size") = 32);
+    m.def("mtp_int8_gemm_f32", &mtp_int8_gemm_f32, "mtp_int8_gemm_f32",
+        py::arg("x"), py::arg("w8"), py::arg("scale"), py::arg("group_size") = 0);
+    m.def("mtp_int4_gemm_f32", &mtp_int4_gemm_f32, "mtp_int4_gemm_f32",
+        py::arg("x"), py::arg("w4"), py::arg("scale"), py::arg("group_size") = 32);
+    m.def("mtp_q6_gemm_f32", &mtp_q6_gemm_f32, "mtp_q6_gemm_f32",
+        py::arg("x"), py::arg("w6"), py::arg("scale"), py::arg("group_size") = 32);
     m.def("kv_quant_chunk", &kv_quant_chunk, "kv_quant_chunk",
         py::arg("src_k"), py::arg("src_v"), py::arg("k_i8"), py::arg("v_i8"),
         py::arg("k_scale"), py::arg("v_scale"), py::arg("dst_row"),

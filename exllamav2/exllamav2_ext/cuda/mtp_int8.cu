@@ -6,14 +6,14 @@
 // weight matrix streams exactly once; x (a few KB) stays L2-resident across rows
 // and activation rows. Bandwidth-bound by design (drafter m=1..B GEMVs).
 
-template <int M>
+template <int M, typename OUT>
 __global__ void __launch_bounds__(256)
 mtp_int8_gemm_kernel
 (
     const half* __restrict__ x,
     const int8_t* __restrict__ w8,
     const half* __restrict__ scale,
-    half* __restrict__ out,
+    OUT* __restrict__ out,
     int N,
     int K,
     int group_size
@@ -74,15 +74,19 @@ mtp_int8_gemm_kernel
     #pragma unroll
     for (int m = 0; m < M; m++)
         if (lane == 0)
-            out[(long)m * N + n] = __float2half(total[m]);
+        {
+            if constexpr (sizeof(OUT) == 4) out[(long)m * N + n] = total[m];
+            else out[(long)m * N + n] = __float2half(total[m]);
+        }
 }
 
-void mtp_int8_gemm_cuda
+template <typename OUT>
+void mtp_int8_gemm_cuda_t
 (
     const half* x,
     const int8_t* w8,
     const half* scale,
-    half* out,
+    OUT* out,
     int m,
     int N,
     int K,
@@ -93,22 +97,46 @@ void mtp_int8_gemm_cuda
     dim3 grid((N + 7) / 8);
     switch (m)
     {
-        case 1: mtp_int8_gemm_kernel<1><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
-        case 2: mtp_int8_gemm_kernel<2><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
-        case 3: mtp_int8_gemm_kernel<3><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
-        case 4: mtp_int8_gemm_kernel<4><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
-        case 5: mtp_int8_gemm_kernel<5><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
-        case 6: mtp_int8_gemm_kernel<6><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
-        case 7: mtp_int8_gemm_kernel<7><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
-        case 8: mtp_int8_gemm_kernel<8><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
-        case 9: mtp_int8_gemm_kernel<9><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
-        case 10: mtp_int8_gemm_kernel<10><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
-        case 11: mtp_int8_gemm_kernel<11><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
-        case 12: mtp_int8_gemm_kernel<12><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
-        case 13: mtp_int8_gemm_kernel<13><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
-        case 14: mtp_int8_gemm_kernel<14><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
-        case 15: mtp_int8_gemm_kernel<15><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
-        case 16: mtp_int8_gemm_kernel<16><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
+        case 1: mtp_int8_gemm_kernel<1, OUT><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
+        case 2: mtp_int8_gemm_kernel<2, OUT><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
+        case 3: mtp_int8_gemm_kernel<3, OUT><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
+        case 4: mtp_int8_gemm_kernel<4, OUT><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
+        case 5: mtp_int8_gemm_kernel<5, OUT><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
+        case 6: mtp_int8_gemm_kernel<6, OUT><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
+        case 7: mtp_int8_gemm_kernel<7, OUT><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
+        case 8: mtp_int8_gemm_kernel<8, OUT><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
+        case 9: mtp_int8_gemm_kernel<9, OUT><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
+        case 10: mtp_int8_gemm_kernel<10, OUT><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
+        case 11: mtp_int8_gemm_kernel<11, OUT><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
+        case 12: mtp_int8_gemm_kernel<12, OUT><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
+        case 13: mtp_int8_gemm_kernel<13, OUT><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
+        case 14: mtp_int8_gemm_kernel<14, OUT><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
+        case 15: mtp_int8_gemm_kernel<15, OUT><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
+        case 16: mtp_int8_gemm_kernel<16, OUT><<<grid, 256, 0, stream>>>(x, w8, scale, out, N, K, group_size); break;
         default: break;
     }
+}
+
+template void mtp_int8_gemm_cuda_t<half>(const half*, const int8_t*, const half*, half*, int, int, int, int, cudaStream_t);
+template void mtp_int8_gemm_cuda_t<float>(const half*, const int8_t*, const half*, float*, int, int, int, int, cudaStream_t);
+
+void mtp_int8_gemm_cuda
+(
+    const half* x, const int8_t* w8, const half* scale, half* out,
+    int m, int N, int K, int group_size, cudaStream_t stream
+)
+{
+    mtp_int8_gemm_cuda_t<half>(x, w8, scale, out, m, N, K, group_size, stream);
+}
+
+// fp32-output variant: TP row-parallel partials must NOT round to fp16 before the
+// cross-rank allreduce (the full GEMM accumulates fp32 over the whole K and rounds
+// once; per-partial fp16 rounding drifts the chaotic EAGLE free-run recurrence).
+void mtp_int8_gemm_cuda_f32
+(
+    const half* x, const int8_t* w8, const half* scale, float* out,
+    int m, int N, int K, int group_size, cudaStream_t stream
+)
+{
+    mtp_int8_gemm_cuda_t<float>(x, w8, scale, out, m, N, K, group_size, stream);
 }

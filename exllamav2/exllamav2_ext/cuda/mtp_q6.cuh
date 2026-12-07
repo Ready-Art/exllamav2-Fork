@@ -22,4 +22,18 @@ void mtp_q6_gemm_cuda
     cudaStream_t stream
 );
 
+// fp32-output variant (TP row-parallel partials: no fp16 rounding before allreduce).
+void mtp_q6_gemm_cuda_f32
+(
+    const half* x,
+    const uint8_t* w6,
+    const half* scale,
+    float* out,
+    int m,
+    int N,
+    int K,
+    int group_size,
+    cudaStream_t stream
+);
+
 #endif

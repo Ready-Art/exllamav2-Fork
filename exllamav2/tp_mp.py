@@ -276,6 +276,21 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 with torch.cuda.stream(_compute_stream(ctx["device"])):
                     _worker_eagle_tp_kv(ctx, *args)
                 conn.send(("ok", None))
+            elif cmd == "eagle-tp-kv-check":
+                # DEBUG: return this rank's committed own-KV prefix for master comparison.
+                n, = args
+                ent = ctx["eagle_tp"]
+                kv = ent["kv"]
+                with torch.inference_mode():
+                    if ent["int8_kv"]:
+                        out = [(kv["k8"][l][0, :n].detach().cpu(),
+                                kv["v8"][l][0, :n].detach().cpu())
+                               for l in range(len(kv["k8"]))]
+                    else:
+                        out = [(kv["k"][l][0, :n].detach().cpu(),
+                                kv["v"][l][0, :n].detach().cpu())
+                               for l in range(len(kv["k"]))]
+                conn.send(("ok", out))
             elif cmd == "kv-ipc":
                 # No-shadow graph-safe cross-attn: IPC handles of this rank's source-layer
                 # KV buffers so the master can map them and attend in place via P2P.

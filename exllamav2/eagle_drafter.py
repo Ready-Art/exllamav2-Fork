@@ -187,11 +187,27 @@ def eagle_tp_step(W, kv, C, tok, h, slots, group):
     def lin(x2, key):
         e = W[key]
         grp = e[2] if len(e) > 2 else 128
+        x2 = x2.contiguous()
+        # Row-parallel keys (fc/o/w2) emit fp32 partials so the cross-rank allreduce
+        # accumulates without per-partial fp16 rounding (matches the full GEMM's
+        # fp32-accumulate-then-round-once; fp16 partials drift the EAGLE recurrence).
+        # Column-parallel keys (q/k/v/w1/w3) are per-row exact -> fp16 is fine.
+        if key in row_keys:
+            if C["w_bits"] == 4:
+                return ext_c.mtp_int4_gemm_f32(x2, e[0], e[1], grp)
+            if C["w_bits"] == 6:
+                return ext_c.mtp_q6_gemm_f32(x2, e[0], e[1], grp)
+            return ext_c.mtp_int8_gemm_f32(x2, e[0], e[1], grp)
         if C["w_bits"] == 4:
-            return ext_c.mtp_int4_gemm(x2.contiguous(), e[0], e[1], grp)
+            return ext_c.mtp_int4_gemm(x2, e[0], e[1], grp)
         if C["w_bits"] == 6:
-            return ext_c.mtp_q6_gemm(x2.contiguous(), e[0], e[1], grp)
-        return ext_c.mtp_int8_gemm(x2.contiguous(), e[0], e[1], grp)
+            return ext_c.mtp_q6_gemm(x2, e[0], e[1], grp)
+        return ext_c.mtp_int8_gemm(x2, e[0], e[1], grp)
+
+    row_keys = {"fc"}
+    for l in range(C["num_layers"]):
+        row_keys.add(f"{l}.o")
+        row_keys.add(f"{l}.w2")
 
     emb = C["embed"](tok)                                   # (B,1,H) replicated
     x_in = torch.cat([emb, h], dim=-1).reshape(B, 2 * H)    # row-parallel fc_in
@@ -237,6 +253,12 @@ def eagle_tp_step(W, kv, C, tok, h, slots, group):
     # vocab-parallel head: local shard GEMV (target head math) + draft_group AG
     hl = C["head_fn"](out.reshape(B, H))                   # (B, vocab_loc)
     full = C["head_gather"](hl)                            # (B, V)
+    if _LAYER_DBG:
+        xf = out.detach().float().reshape(-1, out.shape[-1])
+        print(f"[eldbg] TP norm_out rms={xf.pow(2).mean().sqrt().item():.4f} "
+              f"sum={xf.sum().item():.1f} absmax={xf.abs().max().item():.1f}", flush=True)
+        print(f"[eldbg] TP logits max={full.float().max().item():.4f} "
+              f"argmax={full.argmax(-1).flatten().tolist()}", flush=True)
     return full.view(B, 1, -1), out
 
 
@@ -2058,6 +2080,32 @@ class EagleMistralDrafter:
         pg = self._tp_pg
         for bi in range(B):
             self._heal_refill(bi, pos[bi])
+        if os.environ.get("EXL2_EAGLE_TP_VERIFY", "0") != "0" and self._int8_kv:
+            n = max(0, pos[0] - 1)
+            nl = self._tp_nkv_loc
+            for l in range(self.num_layers):
+                a = self.k8[l][0, :n, 0:nl]
+                b = self._tp_kv["k8"][l][0, :n]
+                if not torch.equal(a, b):
+                    sl = (a != b).any(dim=-1).nonzero().flatten().tolist()
+                    print(f"[tp-verify] _tp_kv K MISMATCH L{l} n={n} slots={sl[:8]}", flush=True)
+                av = self.v8[l][0, :n, 0:nl]
+                bv = self._tp_kv["v8"][l][0, :n]
+                if not torch.equal(av, bv):
+                    sl = (av != bv).any(dim=-1).nonzero().flatten().tolist()
+                    print(f"[tp-verify] _tp_kv V MISMATCH L{l} n={n} slots={sl[:8]}", flush=True)
+            for r in range(1, self._tp_world):
+                pg.workers[r].send("eagle-tp-kv-check", (n,))
+            for r in range(1, self._tp_world):
+                out = pg.workers[r].recv()
+                a, b = r * nl, (r + 1) * nl
+                for l, (wk, wv) in enumerate(out):
+                    if not torch.equal(wk.to(self.device), self.k8[l][0, :n, a:b]):
+                        sl = (wk.to(self.device) != self.k8[l][0, :n, a:b]).any(dim=-1).nonzero().flatten().tolist()
+                        print(f"[tp-verify] WORKER{r} K MISMATCH L{l} n={n} slots={sl[:8]}", flush=True)
+                    if not torch.equal(wv.to(self.device), self.v8[l][0, :n, a:b]):
+                        sl = (wv.to(self.device) != self.v8[l][0, :n, a:b]).any(dim=-1).nonzero().flatten().tolist()
+                        print(f"[tp-verify] WORKER{r} V MISMATCH L{l} n={n} slots={sl[:8]}", flush=True)
         kv_save = list(self.kv_lens[:B])
         tok = base_tok.to(self.device)
         h = self._target_hidden(base_state.to(self.device))

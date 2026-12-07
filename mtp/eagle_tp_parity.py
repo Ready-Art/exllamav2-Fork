@@ -15,7 +15,7 @@ Usage: venv/bin/python mtp/eagle_tp_parity.py [ROUNDS]
 import os, sys, time
 import torch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-BEHEMOTH = "/home/westfox35/exl2work/models/Behemoth-128B-v3-EXL25-4U-HAD-AWQ-HB16"
+BEHEMOTH = "/home/westfox35/exl2work/models/Mistral-Medium-3.5-128B-BF16-Text-Only-EXL25-4U-HAD-AWQ-HB16"
 EAGLE = "/home/westfox35/exl2work/models/Mistral-Medium-3.5-128B-EAGLE"
 TEXT = "/home/westfox35/exl2work/behemoth_sample.txt"
 T = 512
@@ -25,6 +25,7 @@ DEPTH = T + 8 + ROUNDS * 4 + 64
 
 def run_rounds(driver, drafter, pg, tok, prompt, rows, label, tp):
     drafter._tp_enabled = tp
+    print(f"[tp-parity] ===== BEGIN {label} (tp={tp}) =====", flush=True)
     emitted = {r: [] for r in rows}
     t0 = time.perf_counter()
     ntok = 0
@@ -49,13 +50,15 @@ def run_rounds(driver, drafter, pg, tok, prompt, rows, label, tp):
 
 
 def main():
-    os.environ["EXL2_MTP_INT8_W"] = "1"
+    # USER'S EXACT drafter config: mtp_weights int4, mtp_kv_cache int8, mtp_tp true,
+    # target KV int8/int8, true-base model. Tests the INT4-weight + INT8-own-KV TP branches.
+    os.environ["EXL2_MTP_WEIGHTS"] = "int4"
     os.environ["EXL2_KV_INT8"] = "1"; os.environ["EXL2_KV_INT8_GROUP"] = "32"
     os.environ["EXL2_MTP_TP"] = "1"
     os.environ["EXL2_EAGLE_TP"] = "1"
-    os.environ["EXL2_EAGLE_KV"] = "fp16"          # default own-KV (collapse-fix path)
-    os.environ["EXL2_MTP_DRAFT_GRAPH"] = "1"      # master-only baseline graphs; TP bypasses
-    os.environ["EXL2_EAGLE_DEBUG_TOKENS"] = "0"
+    os.environ["EXL2_EAGLE_KV"] = "int8"          # user mtp_kv_cache: int8
+    os.environ["EXL2_MTP_DRAFT_GRAPH"] = "0"      # CONTROL: both modes eager (isolate TP from graph numerics)
+    os.environ["EXL2_EAGLE_DEBUG_TOKENS"] = "1"
     from exllamav2.tp_mp import TPProcessGroup
     from exllamav2 import ExLlamaV2Config, ExLlamaV2Tokenizer
     from exllamav2.eagle_drafter import EagleMistralDrafter
@@ -114,7 +117,7 @@ def main():
         driver.mtp_acc = 0; driver.mtp_rounds = 0
         driver.draft_agree_sum = 0; driver.draft_agree_n = 0
         acc_mo, agree_mo, _ = run_rounds(driver, drafter, pg, tok, prompt, rows,
-                                         "master-only (graph)", False)
+                                         "master-only (eager)", False)
 
     print(f"[tp-parity] SUMMARY acc TP={acc_tp:.3f} master={acc_mo:.3f} | "
           f"draft_agree TP={agree_tp:.3f} master={agree_mo:.3f}", flush=True)
