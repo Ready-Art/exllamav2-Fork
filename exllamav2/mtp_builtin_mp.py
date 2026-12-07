@@ -33,6 +33,10 @@ class BuiltinMTPMPAdapter:
         # Multi-GPU drafter (EXL2_MTP_TP): the drafter fans full-head probe/rebuild
         # out to the workers' vocab shards through the process group.
         drafter._pg = pg
+        # TP-sharded EAGLE drafter (EXL2_EAGLE_TP, opt-in): shard the drafter weights
+        # + own-KV across the ranks; setup_tp self-gates on env/MP/weight-mode.
+        if hasattr(drafter, "setup_tp"):
+            drafter.setup_tp(pg)
         self.is_dflash = False
         self.is_builtin = True
         self.num_draft_tokens = drafter.num_draft_tokens

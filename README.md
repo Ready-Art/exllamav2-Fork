@@ -1144,6 +1144,7 @@ The same reference lives in
 | `EXL2_EAGLE_DEBUG_TOKENS` | 0 | Per-round draft-vs-target token log + prefill state / own-KV RMS fingerprints |
 | `EXL2_EAGLE_TORCH_ATTN` | 0 | A/B: torch-reference draft attention instead of the INT8 decode kernel |
 | `EXL2_EAGLE_HEAD_CHECK` | 0 | Periodic draft/head top-5 + own-KV RMS dump |
+| `EXL2_EAGLE_TP` | 0 | TP-shard the EAGLE drafter's weights + own-KV across the MP ranks (Megatron col/row parallel, NCCL `draft_group` lockstep, vocab-head shard allgather). Cuts the per-round draft weight read ~world×. Opt-in, eager; needs MP + INT8 weights + vocab-parallel head + heads divisible by world. Master keeps full weights/KV for prefill/commit; bypasses the master-only draft graph while active |
 | `EXL2_VERIFY_PREFILL` | 1 | hd512 verify via single-pass paged prefill; 0 = per-row split-KV decode (slower at long ctx) |
 | `EXL2_VERIFY_HD512_SPLIT` | 0 | Custom hd512 split-KV verify kernel (A/B; measured slower than FI) |
 | `EXL2_BATCH_DRAFT_PERROW` | 0 | A/B: per-row batch draft FI wrappers |

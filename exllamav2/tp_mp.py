@@ -258,6 +258,24 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 with torch.cuda.stream(_compute_stream(ctx["device"])):
                     _worker_draft_xattn_graph(ctx, *args)
                 conn.send(("ok", None))
+            elif cmd == "eagle-tp-load":
+                # TP-sharded EAGLE drafter: store this rank's weight shard + config,
+                # rebuild rope/embed/head locally, allocate head-local own-KV.
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    _worker_eagle_tp_load(ctx, *args)
+                conn.send(("ok", None))
+            elif cmd == "eagle-tp-draft":
+                # Run the W-step TP draft loop in NCCL lockstep with the master.
+                # args: (tok (B,1) CPU, h (B,1,H) CPU, slots list, W).
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    _worker_eagle_tp_draft(ctx, *args)
+                conn.send(("ok", None))
+            elif cmd == "eagle-tp-kv":
+                # Mirror a master own-KV write into this rank's head-local slice.
+                # args: (row, slot0, T, [(k,v,ks,vs) per layer] CPU).
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    _worker_eagle_tp_kv(ctx, *args)
+                conn.send(("ok", None))
             elif cmd == "kv-ipc":
                 # No-shadow graph-safe cross-attn: IPC handles of this rank's source-layer
                 # KV buffers so the master can map them and attend in place via P2P.
@@ -1151,6 +1169,118 @@ def _worker_draft_xattn_graph(ctx, mode, specs, full_lens, swa_lens, row_map, W,
         st["runner"].capture()
     else:
         st["runner"].graph.replay()
+    return None
+
+
+def _worker_eagle_tp_load(ctx, shards, cfg):
+    """TP-sharded EAGLE drafter: store this rank's INT8 weight shard, rebuild the
+    rope tables + GPU embed locally, wire the head shard / gather / fp16-attn
+    closures, and allocate the head-local own-KV. The master keeps shard 0 + the
+    full weights (prefill/commit stay master-only); workers only run draft steps."""
+    import torch.nn.functional as F
+    from exllamav2.eagle_drafter import (
+        _eagle_tp_head_shard_logits, _eagle_tp_head_gather, _eagle_tp_fp16_attn)
+    from exllamav2.stloader import STFile
+    from exllamav2 import rope
+    dev = ctx["device"]
+    model = ctx["model"]
+    cfgm = ctx["cfg"]
+    W = {k: (v[0].to(dev), v[1].to(dev), v[2]) for k, v in shards.items()}
+    # rope: identical construction to the drafter's _build_rope (target yarn rope).
+    inv_freq, sf = rope.get_rope_params(dev, cfgm, cfgm.rotary_embedding_base)
+    t = torch.arange(cfg["max_seq_len"], device=dev, dtype=torch.float32)
+    freqs = torch.einsum("i,j->ij", t, inv_freq)
+    emb = torch.cat((freqs, freqs), dim=-1)
+    sin = (emb.sin() * sf)[None, None, :, :].half()
+    cos = (emb.cos() * sf)[None, None, :, :].half()
+    # full fp16 embed from the target checkpoint (exact rows; workers have headroom).
+    embed = None
+    if cfg.get("embed_file"):
+        st = STFile.open(cfg["embed_file"], keymap=cfgm.arch.keymap)
+        embed = st.get_tensor(cfg["embed_key"], device=dev).half()
+    C = dict(cfg)
+    C["rank"] = ctx["rank"]
+    C["sin"] = sin
+    C["cos"] = cos
+    C["attn_norm"] = [x.to(dev) for x in cfg["attn_norm"]]
+    C["ffn_norm"] = [x.to(dev) for x in cfg["ffn_norm"]]
+    C["norm_w"] = cfg["norm_w"].to(dev)
+    C["embed"] = (lambda ids: F.embedding(ids.to(dev), embed)) if embed is not None \
+        else (lambda ids: model.modules[0].get_weight()[ids.to(dev)].to(dev))
+    C["head_fn"] = lambda o2: _eagle_tp_head_shard_logits(model, o2)
+    C["head_gather"] = lambda hl: _eagle_tp_head_gather(
+        hl, ctx["draft_group"], cfg["split"], cfg["vocab"], dev)
+    # head-local own-KV (same per-side precision as the master).
+    from exllamav2.cache import kv_storage_shape, kv_storage_dtype
+    nkv_loc, hd = cfg["nkv_loc"], cfg["hd"]
+    mb, ms = cfg["max_batch"], cfg["max_seq_len"]
+    kv = {"k8": [], "v8": [], "ks": [], "vs": [], "k": [], "v": []}
+    with torch.inference_mode(False):
+        if cfg["int8_kv"]:
+            kb = cfg["kv_bits"]
+            kvng = cfg["kvng"]
+            for _ in range(cfg["num_layers"]):
+                kv["k8"].append(torch.zeros(kv_storage_shape(mb, ms, nkv_loc, hd, kb[0]), dtype=kv_storage_dtype(kb[0]), device=dev))
+                kv["v8"].append(torch.zeros(kv_storage_shape(mb, ms, nkv_loc, hd, kb[1]), dtype=kv_storage_dtype(kb[1]), device=dev))
+                kv["ks"].append(torch.zeros((mb, ms, nkv_loc, kvng[0]), dtype=torch.half, device=dev) if kb[0] != 16 else None)
+                kv["vs"].append(torch.zeros((mb, ms, nkv_loc, kvng[1]), dtype=torch.half, device=dev) if kb[1] != 16 else None)
+            kv["kvl"] = torch.zeros((mb,), dtype=torch.int32, device=dev)
+            kv["po"] = torch.empty((mb, cfg["splits"], cfg["nq_loc"], hd), dtype=torch.float32, device=dev)
+            kv["pl"] = torch.empty((mb, cfg["splits"], cfg["nq_loc"], 2), dtype=torch.float32, device=dev)
+        else:
+            for _ in range(cfg["num_layers"]):
+                kv["k"].append(torch.zeros((mb, ms, nkv_loc, hd), dtype=torch.half, device=dev))
+                kv["v"].append(torch.zeros((mb, ms, nkv_loc, hd), dtype=torch.half, device=dev))
+    fi_prefill = None
+    if not cfg["int8_kv"]:
+        import flashinfer
+        from exllamav2 import attn_backend
+        with torch.inference_mode(False):
+            ws = attn_backend.FlashInferPaged._get_workspace(dev)
+            fi_prefill = flashinfer.BatchPrefillWithPagedKVCacheWrapper(ws, "NHD", backend="fa2")
+    C["fp16_attn"] = lambda l, q, kv_lens: _eagle_tp_fp16_attn(
+        kv, l, q, kv_lens, cfg["page_size"], cfg["npages"], mb, nkv_loc, hd, fi_prefill, dev)
+    ctx["eagle_tp"] = {"W": W, "C": C, "kv": kv, "int8_kv": cfg["int8_kv"]}
+    return None
+
+
+def _worker_eagle_tp_draft(ctx, tok, h, slots, W):
+    """Run the W-step TP draft loop in NCCL lockstep with the master. The master
+    computes the authoritative argmax from the allgathered logits; the worker's
+    own argmax keeps its recurrence in step (same full logits on every rank)."""
+    from exllamav2.eagle_drafter import eagle_tp_step
+    ent = ctx["eagle_tp"]
+    dev = ctx["device"]
+    with torch.inference_mode():
+        tok = tok.to(dev)
+        h = h.to(dev)
+        slots = list(slots)
+        for _ in range(W):
+            logits, h = eagle_tp_step(ent["W"], ent["kv"], ent["C"], tok, h,
+                                      slots, ctx["draft_group"])
+            tok = logits.argmax(dim=-1)
+            slots = [s + 1 for s in slots]
+    return None
+
+
+def _worker_eagle_tp_kv(ctx, row, slot0, T, layers):
+    """Mirror a master own-KV write into this rank's head-local slice."""
+    ent = ctx["eagle_tp"]
+    kv = ent["kv"]
+    dev = ctx["device"]
+    e = slot0 + T
+    with torch.inference_mode():
+        for l, (k, v, ks, vs) in enumerate(layers):
+            if ent["int8_kv"]:
+                kv["k8"][l][row, slot0:e].copy_(k.to(dev))
+                kv["v8"][l][row, slot0:e].copy_(v.to(dev))
+                if ks is not None:
+                    kv["ks"][l][row, slot0:e].copy_(ks.to(dev))
+                if vs is not None:
+                    kv["vs"][l][row, slot0:e].copy_(vs.to(dev))
+            else:
+                kv["k"][l][row, slot0:e].copy_(k.to(dev))
+                kv["v"][l][row, slot0:e].copy_(v.to(dev))
     return None
 
 
@@ -2487,6 +2617,28 @@ class TPProcessGroup:
                 continue
             out[torch.searchsorted(ids_cpu, gids)] = rows
         return out.to(self.master_ctx["device"])
+
+    def fanout_eagle_tp_draft(self, tok, h, slots, W):
+        """TP-sharded EAGLE draft: send the seed to the workers (they run the
+        matching W-step eagle_tp_step loop in NCCL lockstep on draft_group). The
+        master runs its own loop in the caller, then recv()s each worker. Mirrors
+        draft_cross_attn_dist's fan-out; the collectives rendezvous master+workers."""
+        tc = tok.detach().cpu()
+        hc = h.detach().cpu()
+        args = (tc, hc, list(slots), W)
+        for device, w in sorted(self.workers.items()):
+            w.send("eagle-tp-draft", args)
+
+    def draft_head_logits_from_shard(self, hl):
+        """Master side of the TP drafter's vocab-head allgather: combine this
+        rank's precomputed shard logits with the workers' (their matching
+        all_gather runs inside their draft loop). No pipe fan-out -- the workers
+        are already in lockstep. Returns full (B, vocab) on the master device."""
+        from exllamav2.eagle_drafter import _eagle_tp_head_gather
+        from exllamav2.tensor_p import BROADCAST_VC
+        split = sorted(self.model.tp_context.get_split(BROADCAST_VC), key=lambda t: t[0])
+        return _eagle_tp_head_gather(hl, self.master_ctx["draft_group"], split,
+                                     self.config.vocab_size, hl.device)
 
     def setup_xattn_ipc(self, drafter):
         """No-shadow graph-safe cross-attn: map every rank's source-layer KV buffers via

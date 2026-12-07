@@ -73,19 +73,93 @@ def _eagle_tp_allreduce(x, group):
     return x
 
 
-def eagle_tp_step(W, kv, C, tok, h, slot, group):
+def _eagle_tp_head_shard_logits(model, out2):
+    """This rank's vocab-shard draft logits -- the EXACT local math the target
+    lm_head forward runs before its BROADCAST_VC allgather (INT8/INT4/q6 head
+    matmul or fp16 dq matmul, + bias + prescale). Replicating head.forward's
+    pre-gather path keeps TP draft logits bit-identical to the mtp_tp fanout
+    (a manual reimplementation diverged before -- see _worker_draft_head)."""
+    head = model.modules[model.head_layer_idx]
+    if getattr(head, "_head_int8", False):
+        hl = head.head_int8_matmul(out2)
+    else:
+        hl = torch.matmul(out2, head.get_weight_tensor_dq())
+    if head.has_bias:
+        hl = hl + head.get_bias_tensor()
+    if head.prescale != 1:
+        hl = hl * head.prescale
+    return hl
+
+
+def _eagle_tp_head_gather(hl, group, split, vocab, dev):
+    """Allgather the per-rank vocab-shard logits over the dedicated draft_group
+    into full (B, vocab). VC shards may be uneven (largest-remainder), so pad to
+    the max width for the collective, then place each rank's real rows at its
+    [a, b) vocab range (padding is interleaved -- a flat slice would be wrong)."""
+    import torch.distributed as dist
+    widths = [b - a for _, a, b in split]
+    pad = max(widths)
+    B = hl.shape[0]
+    buf = torch.zeros(B, pad, dtype=hl.dtype, device=dev)
+    buf[:, :hl.shape[1]] = hl
+    gathered = [torch.empty_like(buf) for _ in widths]
+    dist.all_gather(gathered, buf, group=group)
+    full = torch.empty(B, vocab, dtype=hl.dtype, device=dev)
+    for (r, a, b), g in zip(split, gathered):
+        be = min(b, vocab)
+        if a < be:
+            full[:, a:be] = g[:, :be - a]
+    return full
+
+
+def _eagle_tp_fp16_attn(kv, l, q, kv_lens, page_size, npages, max_batch,
+                        nkv_loc, hd, fi_prefill, dev):
+    """Head-local fp16 own-KV decode (B rows, q_len=1). FI paged-PREFILL serves
+    any GQA ratio (Mistral nq96/nkv8 -> local 24/2, ratio 12, unsupported by the
+    fa2 DECODE group-size dispatch); same kernel as the 8c833e6 collapse fix."""
+    kc = kv["k"][l]
+    vc = kv["v"][l]
+    kp = kc.view(max_batch * npages, page_size, nkv_loc, hd)
+    vp = vc.view(max_batch * npages, page_size, nkv_loc, hd)
+    B = q.shape[0]
+    nq_loc = q.shape[1]
+    indptr = [0]
+    indices = []
+    lpl = []
+    for bi in range(B):
+        ln = max(1, kv_lens[bi])
+        pv = (ln + page_size - 1) // page_size
+        base = bi * npages
+        indices.extend(range(base, base + pv))
+        indptr.append(indptr[-1] + pv)
+        lpl.append(ln - (pv - 1) * page_size)
+    fi_prefill.plan(
+        qo_indptr=torch.arange(B + 1, dtype=torch.int32, device=dev),
+        paged_kv_indptr=torch.tensor(indptr, dtype=torch.int32, device=dev),
+        paged_kv_indices=torch.tensor(indices, dtype=torch.int32, device=dev),
+        paged_kv_last_page_len=torch.tensor(lpl, dtype=torch.int32, device=dev),
+        num_qo_heads=nq_loc, num_kv_heads=nkv_loc,
+        head_dim_qk=hd, head_dim_vo=hd,
+        page_size=page_size, causal=True, pos_encoding_mode="NONE",
+        logits_soft_cap=None, sm_scale=hd ** -0.5,
+        q_data_type=torch.half, kv_data_type=torch.half)
+    return fi_prefill.run(q.view(B, nq_loc, hd), (kp, vp))
+
+
+def eagle_tp_step(W, kv, C, tok, h, slots, group):
     """One TP-sharded EAGLE drafter step, run in NCCL lockstep on every rank.
     W: this rank's INT8 weight shards {_w8k keys}. kv: local own-KV buffers
     (nkv_loc heads). C: config dict (nq_loc, nkv_loc, hd, nkg, eps, norm weights,
-    sin/cos, embed, head shard, world, rank). tok (B,1) long, h (B,1,H) fp16
-    replicated residual. Returns (logits (B,1,V) full via head allgather, out
-    (B,1,H) replicated post-norm hidden). Megatron layout: q/k/v/gate/up
-    column-parallel, o/down/fc_in row-parallel + allreduce; own-KV head-local."""
-    import torch.distributed as dist
+    sin/cos, embed/head_fn/head_gather/fp16_attn closures, world, rank). tok (B,1)
+    long, h (B,1,H) fp16 replicated residual, slots: per-row pair slots (len B).
+    Returns (logits (B,1,V) full via head allgather, out (B,1,H) replicated
+    post-norm hidden). Megatron layout: q/k/v/gate/up column-parallel,
+    o/down/fc_in row-parallel + allreduce; own-KV head-local. The collective
+    sequence (fc AR, per-layer o AR + down AR, head AG) MUST match on every rank."""
     from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
     B = tok.shape[0]
     H = C["H"]
-    nq_loc, nkv_loc, hd, nkg = C["nq_loc"], C["nkv_loc"], C["hd"], C["nkg"]
+    nq_loc, nkv_loc, hd = C["nq_loc"], C["nkv_loc"], C["hd"]
     rank, world = C["rank"], C["world"]
     dev = h.device
 
@@ -102,42 +176,45 @@ def eagle_tp_step(W, kv, C, tok, h, slot, group):
     x_in = torch.cat([emb, h], dim=-1).reshape(B, 2 * H)    # row-parallel fc_in
     kw = (2 * H) // world
     x = lin(x_in[:, rank * kw:(rank + 1) * kw], "fc")       # (B,H) partial
-    x = _eagle_tp_allreduce(x, group).view(B, 1, H)
+    x = _eagle_tp_allreduce(x.float(), group).half().view(B, 1, H)
+    pos_t = torch.tensor(slots, dtype=torch.int32, device=dev)
+    kv_lens = [s + 1 for s in slots]
     for l in range(C["num_layers"]):
         residual = x
         xn = _rms_norm(x, C["attn_norm"][l], C["eps"])
         q = lin(xn.reshape(B, H), f"{l}.q").view(B, 1, nq_loc, hd)
         k = lin(xn.reshape(B, H), f"{l}.k").view(B, 1, nkv_loc, hd)
         v = lin(xn.reshape(B, H), f"{l}.v").view(B, 1, nkv_loc, hd)
-        ext_c.rope_(q, C["sin"], C["cos"], slot, nq_loc, hd, none_tensor, True)
-        ext_c.rope_(k, C["sin"], C["cos"], slot, nkv_loc, hd, none_tensor, True)
+        ext_c.rope_(q, C["sin"], C["cos"], -1, nq_loc, hd, pos_t, True)
+        ext_c.rope_(k, C["sin"], C["cos"], -1, nkv_loc, hd, pos_t, True)
         # local own-KV write + attention (head-local, GQA nkg unchanged)
-        kvl = slot + 1
         if C["int8_kv"]:
-            ext_c.kv_quant_new(k, v, kv["k8"][l], kv["v8"][l], kv["ks"][l], kv["vs"][l],
-                               torch.tensor([slot], dtype=torch.int32, device=dev),
-                               B, 1, nkv_loc, hd, none_tensor, C["kv_group"])
+            from exllamav2.cache import kvq_quant_new, kvq_decode
+            kvq_quant_new(k, v, kv["k8"][l], kv["v8"][l], kv["ks"][l], kv["vs"][l],
+                          pos_t, B, 1, nkv_loc, hd, none_tensor)
+            kv["kvl"][:B].copy_(pos_t + 1)
             ao = torch.empty(B, nq_loc, hd, device=dev, dtype=torch.half)
-            from exllamav2.cache import kvq_decode
             kvq_decode(q.view(B, nq_loc, hd).contiguous(), kv["k8"][l], kv["v8"][l],
                        kv["ks"][l], kv["vs"][l], ao, kv["po"][:B], kv["pl"][:B],
-                       kv["kvl"][:B], B, nq_loc, nkv_loc, C["splits"], hd ** -0.5, hd, none_tensor)
+                       kv["kvl"][:B], B, nq_loc, nkv_loc, C["splits"],
+                       hd ** -0.5, hd, none_tensor)
         else:
-            kv["k"][l][:, slot] = k[:, 0]
-            kv["v"][l][:, slot] = v[:, 0]
-            ao = C["fp16_attn"](l, q.view(B, nq_loc, hd), kvl)
+            for bi in range(B):
+                kv["k"][l][bi, slots[bi]] = k[bi, 0]
+                kv["v"][l][bi, slots[bi]] = v[bi, 0]
+            ao = C["fp16_attn"](l, q.view(B, nq_loc, hd), kv_lens)
         x = lin(ao.reshape(B, nq_loc * hd), f"{l}.o")       # (B,H) partial
-        x = _eagle_tp_allreduce(x, group).view(B, 1, H) + residual
+        x = _eagle_tp_allreduce(x.float(), group).half().view(B, 1, H) + residual
         residual = x
         xn = _rms_norm(x, C["ffn_norm"][l], C["eps"])
         g = lin(xn.reshape(B, H), f"{l}.w1")
         u = lin(xn.reshape(B, H), f"{l}.w3")
         inter = F.silu(g) * u
         d = lin(inter, f"{l}.w2")                            # (B,H) partial
-        x = _eagle_tp_allreduce(d, group).view(B, 1, H) + residual
+        x = _eagle_tp_allreduce(d.float(), group).half().view(B, 1, H) + residual
     out = _rms_norm(x, C["norm_w"], C["eps"])
-    # vocab-parallel head: shard GEMV + allgather full logits
-    hl = lin(out.reshape(B, H), "head")                    # (B, vocab_loc)
+    # vocab-parallel head: local shard GEMV (target head math) + draft_group AG
+    hl = C["head_fn"](out.reshape(B, H))                   # (B, vocab_loc)
     full = C["head_gather"](hl)                            # (B, V)
     return full.view(B, 1, -1), out
 
@@ -1208,6 +1285,8 @@ class EagleMistralDrafter:
                 x = self._layer(l, x, slot0 + s)
             self._hist_store(r, slot0 + s, h_pairs[:, s:e])
         self._pf_end()
+        # Mirror the freshly prefilled own-KV into the TP head-local slices.
+        self._tp_sync_kv(r, slot0, n_pairs)
         # Frontier hidden (of the LAST token) for the next slot / commit / heal.
         self._hist_store(r, start_pos + T - 1, h_all[:, T - 1:T])
         self.kv_len = start_pos + T
@@ -1239,6 +1318,7 @@ class EagleMistralDrafter:
             x = self._fc_in(tok, h)
             for l in range(self.num_layers):
                 x = self._layer(l, x, pos - 2)
+            self._tp_sync_kv(row, pos - 2, 1)
             self.kv_lens[row] = pos
             self._row = saved_row
 
@@ -1249,6 +1329,8 @@ class EagleMistralDrafter:
         EAGLE processes the bonus at PAIR SLOT pos-1 (RoPE pos-1), each step
         processes its input one slot ahead of the paired hidden. Provisional KV
         is rewound to the frontier afterwards."""
+        if getattr(self, "_tp_enabled", False) and not self._tp_lora_head_active():
+            return self.draft_window_tp(base_tok, base_state, [pos], num_tokens), None
         self._heal_refill(self._row, pos)
         kv_save = self.kv_len
         tok = base_tok.to(self.device)
@@ -1321,6 +1403,7 @@ class EagleMistralDrafter:
             x = self._layer(l, x, pos - 1)
         self._hist_store(r, pos - 1, h_pairs)
         self._hist_store(r, pos + n - 1, h_all[:, n - 1:n])
+        self._tp_sync_kv(r, pos - 1, n)
         self.kv_len = max(self.kv_len, pos + n)
         self._last_tok[r] = int(ids[0, -1])
 
@@ -1335,6 +1418,7 @@ class EagleMistralDrafter:
         for l in range(self.num_layers):
             x = self._layer(l, x, pos - 1)
         self._hist_store(r, pos, self._target_hidden(state.to(self.device)))
+        self._tp_sync_kv(r, pos - 1, 1)
         self.kv_len = max(self.kv_len, pos + 1)
         self._last_tok[r] = int(tok[0, -1])
 
@@ -1360,6 +1444,8 @@ class EagleMistralDrafter:
     def draft_window_batch(self, base_tok: torch.Tensor, base_state: torch.Tensor,
                            pos: list, num_tokens: int):
         B = base_tok.shape[0]
+        if getattr(self, "_tp_enabled", False) and not self._tp_lora_head_active():
+            return self.draft_window_tp(base_tok, base_state, pos, num_tokens)
         for bi in range(B):
             self._heal_refill(bi, pos[bi])
         kv_save = list(self.kv_lens[:B])
@@ -1759,17 +1845,50 @@ class EagleMistralDrafter:
     # ---------------------------------------------------- TP-sharded drafter
     def setup_tp(self, pg):
         """Shard the INT8 drafter weights Megatron-style across the TP ranks and
-        scatter shards 1..world-1 to the workers (master keeps shard 0). Own-KV
-        becomes head-local. Opt-in EXL2_EAGLE_TP=1; eager path first."""
-        import torch.distributed as dist
+        scatter shards 1..world-1 to the workers (master keeps shard 0 AND the
+        full _w8k for prefill/commit/heal, which stay master-only). Own-KV becomes
+        head-local: master keeps its full cache for export plus a contiguous
+        rank-0 slice (_tp_kv) for the draft attention; workers hold their slice,
+        synced on every KV write (_tp_sync_kv). Opt-in EXL2_EAGLE_TP=1; eager
+        path first (the master-only draft graph is bypassed while TP is active)."""
+        self._tp_enabled = False
+        if os.environ.get("EXL2_EAGLE_TP", "0") == "0":
+            return
+        if not getattr(pg, "workers", None):
+            print("[eagle] EXL2_EAGLE_TP needs the MP process group; staying master-only", flush=True)
+            return
+        if not self._int8_w:
+            print("[eagle] EXL2_EAGLE_TP needs INT8/INT4 drafter weights; staying master-only", flush=True)
+            return
+        world = pg._world_size
+        if self.nq % world or self.nkv % world:
+            print(f"[eagle] EXL2_EAGLE_TP needs nq/nkv divisible by world={world}; "
+                  f"staying master-only", flush=True)
+            return
+        head = self.model.modules[self.model.head_layer_idx]
+        if not getattr(self.model, "_tp_vocab_head", False):
+            print("[eagle] EXL2_EAGLE_TP needs the vocab-parallel head (EXL2_TP_VOCAB_HEAD=1); "
+                  "staying master-only", flush=True)
+            return
+        if getattr(head, "lora_head_shards", None):
+            print("[eagle] EXL2_EAGLE_TP incompatible with a trained LoRA head; "
+                  "staying master-only", flush=True)
+            return
+        from exllamav2.tensor_p import BROADCAST_VC
         self._tp_pg = pg
         self._tp_group = pg.master_ctx["draft_group"]
-        self._tp_world = pg.world
+        self._tp_world = world
         self._tp_rank = 0
-        world = self._tp_world
-        H = self.hidden_size
-        assert self.nq % world == 0 and self.nkv % world == 0, "EAGLE TP needs heads divisible by world"
-        nq_loc, nkv_loc = self.nq // world, self.nkv // world
+        self._tp_nkv_loc = self.nkv // world
+        nq_loc, nkv_loc = self.nq // world, self._tp_nkv_loc
+        self._tp_split = sorted(self.model.tp_context.get_split(BROADCAST_VC),
+                                key=lambda t: t[0])
+        self._tp_vocab = self.cfg.vocab_size
+        # Resolve the shared embed tensor so workers can load their own GPU copy.
+        nk = getattr(self.cfg.arch.lm, "embed_key", "embed_tokens")
+        cands = [self.cfg.arch.lm_prefix + nk + ".weight", nk + ".weight"]
+        self._tp_embed_key = next((k for k in cands if k in self.cfg.tensor_file_map), cands[0])
+        self._tp_embed_file = self.cfg.tensor_file_map.get(self._tp_embed_key)
         # column-parallel (split output N) vs row-parallel (split input K)
         col_keys = {"fc": False}
         for l in range(self.num_layers):
@@ -1779,7 +1898,7 @@ class EagleMistralDrafter:
         shards = [{} for _ in range(world)]
         for key, e in self._w8k.items():
             if key == "head":
-                continue  # head stays vocab-parallel via the existing mtp_tp fanout
+                continue  # head uses the target's vocab shard via head_fn, not _w8k
             w8, ws = e[0], e[1]
             grp = e[2] if len(e) > 2 else self._w8_group
             N, K = w8.shape[0], w8.shape[1] * (2 if self._w_bits == 4 else 1)
@@ -1790,107 +1909,163 @@ class EagleMistralDrafter:
                     sw, ss = w8[a:b].contiguous(), ws[a:b].contiguous()
                 else:
                     ka, kb = K * r // world, K * (r + 1) // world
+                    assert ka % grp == 0 and kb % grp == 0, \
+                        f"EAGLE TP row shard {key} K[{ka}:{kb}] not group({grp})-aligned"
                     if self._w_bits == 4:
                         sw = w8[:, ka // 2:kb // 2].contiguous()
                     else:
                         sw = w8[:, ka:kb].contiguous()
                     ss = ws[:, ka // grp:kb // grp].contiguous()
                 shards[r][key] = (sw, ss, grp)
-        # scatter shards 1..world-1 to workers; master keeps shard 0
+        # scatter shards 1..world-1 to workers (CPU tensors over the pipe); master
+        # keeps shard 0. Workers rebuild rope/embed/head locally.
+        wcfg = self._tp_cfg_dict(nq_loc, nkv_loc, for_worker=True)
         for r in range(1, world):
-            pg.workers[r].send("eagle-tp-load", (shards[r], self._tp_cfg_dict(nq_loc, nkv_loc)))
+            payload = ({k: (v[0].detach().cpu(), v[1].detach().cpu(), v[2])
+                        for k, v in shards[r].items()}, wcfg)
+            pg.workers[r].send("eagle-tp-load", payload)
         for r in range(1, world):
             pg.workers[r].recv()
         self._w8k_tp = shards[0]
         self._tp_C = self._tp_cfg_dict(nq_loc, nkv_loc)
+        self._tp_C["embed"] = self._embed
+        self._tp_C["head_fn"] = lambda o2: _eagle_tp_head_shard_logits(self.model, o2)
+        self._tp_C["head_gather"] = self._tp_head_gather
+        self._tp_C["fp16_attn"] = self._tp_fp16_attn
         self._tp_kv = self._alloc_tp_kv(nkv_loc)
         self._tp_enabled = True
         print(f"[eagle] TP-sharded drafter enabled (world={world}, "
-              f"nq_loc={nq_loc}, nkv_loc={nkv_loc})", flush=True)
+              f"nq_loc={nq_loc}, nkv_loc={nkv_loc}, eager)", flush=True)
 
-    def _tp_cfg_dict(self, nq_loc, nkv_loc):
-        return {
+    def _tp_cfg_dict(self, nq_loc, nkv_loc, for_worker=False):
+        d = {
             "H": self.hidden_size, "nq_loc": nq_loc, "nkv_loc": nkv_loc,
             "hd": self.hd, "nkg": self.nkg, "eps": self.eps,
             "num_layers": self.num_layers, "w_bits": self._w_bits,
             "int8_kv": self._int8_kv, "kv_group": self._kv_group,
+            "kv_bits": tuple(self._kv_bits), "kvng": list(self._kvng),
             "splits": getattr(self, "_i8_splits", 16),
-            "rank": 0, "world": self._tp_world,
+            "max_batch": self.max_batch, "max_seq_len": self.max_seq_len,
+            "page_size": self.page_size, "npages": self.npages,
+            "vocab": self._tp_vocab, "world": self._tp_world,
+            "split": self._tp_split,
             "attn_norm": [self.layers[l]["attention_norm"] for l in range(self.num_layers)],
             "ffn_norm": [self.layers[l]["ffn_norm"] for l in range(self.num_layers)],
-            "norm_w": self.norm_w, "sin": self.sin, "cos": self.cos,
+            "norm_w": self.norm_w,
         }
+        if for_worker:
+            d["attn_norm"] = [t.detach().cpu() for t in d["attn_norm"]]
+            d["ffn_norm"] = [t.detach().cpu() for t in d["ffn_norm"]]
+            d["norm_w"] = d["norm_w"].detach().cpu()
+            d["embed_file"] = self._tp_embed_file
+            d["embed_key"] = self._tp_embed_key
+            d["rank"] = None  # worker fills its own rank
+        else:
+            d["rank"] = 0
+            d["sin"] = self.sin
+            d["cos"] = self.cos
+        return d
 
     def _alloc_tp_kv(self, nkv_loc):
         with torch.inference_mode(False):
             kv = {"k8": [], "v8": [], "ks": [], "vs": [], "k": [], "v": []}
             if self._int8_kv:
                 from exllamav2.cache import kv_storage_shape, kv_storage_dtype
+                nq_loc = self.nq // self._tp_world
                 for _ in range(self.num_layers):
                     kv["k8"].append(torch.zeros(kv_storage_shape(self.max_batch, self.max_seq_len, nkv_loc, self.hd, self._kv_bits[0]), dtype=kv_storage_dtype(self._kv_bits[0]), device=self.device))
                     kv["v8"].append(torch.zeros(kv_storage_shape(self.max_batch, self.max_seq_len, nkv_loc, self.hd, self._kv_bits[1]), dtype=kv_storage_dtype(self._kv_bits[1]), device=self.device))
                     kv["ks"].append(torch.zeros((self.max_batch, self.max_seq_len, nkv_loc, self._kvng[0]), dtype=torch.half, device=self.device) if self._kv_bits[0] != 16 else None)
                     kv["vs"].append(torch.zeros((self.max_batch, self.max_seq_len, nkv_loc, self._kvng[1]), dtype=torch.half, device=self.device) if self._kv_bits[1] != 16 else None)
                 kv["kvl"] = torch.zeros((self.max_batch,), dtype=torch.int32, device=self.device)
-                kv["po"] = torch.empty((self.max_batch, self._i8_splits, self.nq // self._tp_world, self.hd), dtype=torch.float32, device=self.device)
-                kv["pl"] = torch.empty((self.max_batch, self._i8_splits, self.nq // self._tp_world, 2), dtype=torch.float32, device=self.device)
+                kv["po"] = torch.empty((self.max_batch, self._i8_splits, nq_loc, self.hd), dtype=torch.float32, device=self.device)
+                kv["pl"] = torch.empty((self.max_batch, self._i8_splits, nq_loc, 2), dtype=torch.float32, device=self.device)
             else:
                 for _ in range(self.num_layers):
                     kv["k"].append(torch.zeros((self.max_batch, self.max_seq_len, nkv_loc, self.hd), dtype=torch.half, device=self.device))
                     kv["v"].append(torch.zeros((self.max_batch, self.max_seq_len, nkv_loc, self.hd), dtype=torch.half, device=self.device))
             return kv
 
+    def _tp_lora_head_active(self):
+        head = self.model.modules[self.model.head_layer_idx]
+        return bool(getattr(head, "lora_head_shards", None))
+
+    def _tp_sync_kv(self, row, slot0, T):
+        """Mirror a master own-KV write into the rank-0 head-local _tp_kv and
+        scatter the other ranks' head slices to the workers. Called after every
+        committed KV write (prefill / commit / commit_bonus / heal / import) so
+        the workers' head-local KV stays identical to the master's full cache."""
+        if not getattr(self, "_tp_enabled", False) or T <= 0:
+            return
+        e = min(slot0 + T, self.max_seq_len)
+        T = e - slot0
+        if T <= 0:
+            return
+        pg = self._tp_pg
+        world = self._tp_world
+        nkv_loc = self._tp_nkv_loc
+        for l in range(self.num_layers):
+            if self._int8_kv:
+                self._tp_kv["k8"][l][row, slot0:e].copy_(self.k8[l][row, slot0:e, 0:nkv_loc])
+                self._tp_kv["v8"][l][row, slot0:e].copy_(self.v8[l][row, slot0:e, 0:nkv_loc])
+                if self.ks[l] is not None:
+                    self._tp_kv["ks"][l][row, slot0:e].copy_(self.ks[l][row, slot0:e, 0:nkv_loc])
+                if self.vs[l] is not None:
+                    self._tp_kv["vs"][l][row, slot0:e].copy_(self.vs[l][row, slot0:e, 0:nkv_loc])
+            else:
+                self._tp_kv["k"][l][row, slot0:e].copy_(self.k_cache[l][row, slot0:e, 0:nkv_loc])
+                self._tp_kv["v"][l][row, slot0:e].copy_(self.v_cache[l][row, slot0:e, 0:nkv_loc])
+        for r in range(1, world):
+            a, b = r * nkv_loc, (r + 1) * nkv_loc
+            layers = []
+            for l in range(self.num_layers):
+                if self._int8_kv:
+                    ent = (self.k8[l][row, slot0:e, a:b].detach().cpu(),
+                           self.v8[l][row, slot0:e, a:b].detach().cpu(),
+                           self.ks[l][row, slot0:e, a:b].detach().cpu() if self.ks[l] is not None else None,
+                           self.vs[l][row, slot0:e, a:b].detach().cpu() if self.vs[l] is not None else None)
+                else:
+                    ent = (self.k_cache[l][row, slot0:e, a:b].detach().cpu(),
+                           self.v_cache[l][row, slot0:e, a:b].detach().cpu(), None, None)
+                layers.append(ent)
+            pg.workers[r].send("eagle-tp-kv", (row, slot0, T, layers))
+        for r in range(1, world):
+            pg.workers[r].recv()
+
     def draft_window_tp(self, base_tok, base_state, pos, num_tokens):
-        """Master fan-out: broadcast the seed, run W TP steps in NCCL lockstep with
-        the workers (each holds its weight shard + head-local own-KV), argmax the
-        allgathered full logits. Returns (B, W) draft ids."""
-        import torch.distributed as dist
+        """Master fan-out: heal + sync, send the seed to the workers, run W TP
+        steps in NCCL lockstep (each rank holds its weight shard + head-local
+        own-KV), argmax the allgathered full logits. Returns (B, W) CPU draft ids.
+        Provisional KV beyond the frontier is discarded by the kv_lens restore."""
         B = base_tok.shape[0]
         pg = self._tp_pg
-        C = dict(self._tp_C)
-        C["embed"] = self._embed
-        C["head_gather"] = self._tp_head_gather
-        C["fp16_attn"] = self._tp_fp16_attn
+        for bi in range(B):
+            self._heal_refill(bi, pos[bi])
+        kv_save = list(self.kv_lens[:B])
         tok = base_tok.to(self.device)
         h = self._target_hidden(base_state.to(self.device))
-        # broadcast seed to workers (they run the matching W-step loop)
-        pg.fanout_eagle_tp_draft(tok, h, pos, num_tokens)
+        slots = [p - 1 for p in pos]
+        pg.fanout_eagle_tp_draft(tok, h, slots, num_tokens)
         drafts = []
-        slot = pos - 1
+        C = self._tp_C
         for i in range(num_tokens):
-            self._tp_kv["kvl"][:B] = slot + 1 if self._int8_kv else 0
-            logits, h = eagle_tp_step(self._w8k_tp, self._tp_kv, C, tok, h, slot, self._tp_group)
+            logits, h = eagle_tp_step(self._w8k_tp, self._tp_kv, C, tok, h, slots, self._tp_group)
             tok = logits.argmax(dim=-1)
             drafts.append(tok)
-            slot += 1
-        return torch.cat(drafts, dim=-1)
+            slots = [s + 1 for s in slots]
+        for r in range(1, self._tp_world):
+            pg.workers[r].recv()
+        self.kv_lens[:B] = kv_save
+        return torch.cat(drafts, dim=-1).cpu()
 
     def _tp_head_gather(self, hl):
-        import torch.distributed as dist
-        # vocab-parallel head shard logits -> full via allgather (head shard layout
-        # matches the target VC split). Reuse the drafter's TP head fanout shape.
-        full = self._pg.draft_head_logits_from_shard(hl)
-        return full
+        return self._tp_pg.draft_head_logits_from_shard(hl)
 
-    def _tp_fp16_attn(self, l, q, kvl):
-        # head-local fp16 own-KV decode (FI paged-prefill q_len=1, any GQA ratio)
-        kc = self._tp_kv["k"][l]; vc = self._tp_kv["v"][l]
-        nkv_loc = kc.shape[2]
-        kp = kc.view(self.max_batch * self.npages, self.page_size, nkv_loc, self.hd)
-        vp = vc.view(self.max_batch * self.npages, self.page_size, nkv_loc, self.hd)
-        B = q.shape[0]
-        pv = (kvl + self.page_size - 1) // self.page_size
-        indptr = torch.tensor([0, pv], dtype=torch.int32, device=self.device)
-        indices = torch.arange(pv, dtype=torch.int32, device=self.device)
-        lpl = torch.tensor([kvl - (pv - 1) * self.page_size], dtype=torch.int32, device=self.device)
+    def _tp_fp16_attn(self, l, q, kv_lens):
         self._fi_wrappers()
-        self._fi_prefill.plan(
-            qo_indptr=torch.arange(B + 1, dtype=torch.int32, device=self.device),
-            paged_kv_indptr=indptr, paged_kv_indices=indices, paged_kv_last_page_len=lpl,
-            num_qo_heads=q.shape[1], num_kv_heads=nkv_loc, head_dim_qk=self.hd, head_dim_vo=self.hd,
-            page_size=self.page_size, causal=True, pos_encoding_mode="NONE",
-            logits_soft_cap=None, sm_scale=self.hd ** -0.5, q_data_type=torch.half, kv_data_type=torch.half)
-        return self._fi_prefill.run(q, (kp, vp))
+        return _eagle_tp_fp16_attn(self._tp_kv, l, q, kv_lens, self.page_size,
+                                   self.npages, self.max_batch, self._tp_nkv_loc,
+                                   self.hd, self._fi_prefill, self.device)
 
     def export_row(self, row: int):
         n = self.kv_lens[row]
@@ -1971,3 +2146,4 @@ class EagleMistralDrafter:
         self.kv_lens[row] = n
         self._last_tok[row] = st.get("last_tok")
         self._hist_valid_from[row] = max(0, n - 2)
+        self._tp_sync_kv(row, 0, npairs)
