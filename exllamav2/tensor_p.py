@@ -1641,6 +1641,52 @@ class TPContext:
         pt = pt.view(inputs[0].shape[0], split[-1][2] * dim)
         return pt
 
+    def _gather_int8(self, local: torch.Tensor, widths: list, rows: int,
+                     dev) -> torch.Tensor:
+        """INT8 allgather for eager prefill: quantize this rank's fp16 shard to int8 with
+        a per-row dynamic scale, exchange the int8 shards (batched NCCL p2p, uneven-width
+        safe) + the tiny per-row scales, dequantize to the full fp16 width. Halves the wire
+        bytes of the dominant prefill collective. Lossy activation compression; the caller
+        gates this to eager fp16 prefill (EXL2_TP_INT8_COMM)."""
+        import torch.distributed as dist
+        world = dist.get_world_size()
+        rank = dist.get_rank()
+        lf = local.float()
+        scale = (lf.abs().amax(dim=1, keepdim=True).clamp_(min=1e-8) / 127.0)
+        q = torch.round(lf / scale).clamp_(-127, 127).to(torch.int8)
+        offs = [0]
+        for w in widths:
+            offs.append(offs[-1] + w)
+        out_q = torch.empty((rows, offs[-1]), dtype=torch.int8, device=dev)
+        if widths[rank] > 0:
+            out_q[:, offs[rank]:offs[rank] + widths[rank]] = q
+        qc = q.contiguous()
+        rbuf = {}
+        ops = []
+        for p in range(world):
+            if p == rank:
+                continue
+            if widths[rank] > 0:
+                ops.append(dist.P2POp(dist.isend, qc, p))
+            if widths[p] > 0:
+                rb = torch.empty((rows, widths[p]), dtype=torch.int8, device=dev)
+                rbuf[p] = rb
+                ops.append(dist.P2POp(dist.irecv, rb, p))
+        if ops:
+            for req in dist.batch_isend_irecv(ops):
+                req.wait()
+        for p, rb in rbuf.items():
+            out_q[:, offs[p]:offs[p] + widths[p]] = rb
+        sc_parts = [torch.empty((rows, 1), dtype=torch.float32, device=dev)
+                    for _ in range(world)]
+        dist.all_gather(sc_parts, scale.contiguous())
+        out = torch.empty((rows, offs[-1]), dtype=torch.half, device=dev)
+        for d in range(world):
+            if widths[d] > 0:
+                sl = slice(offs[d], offs[d] + widths[d])
+                out[:, sl] = (out_q[:, sl].float() * sc_parts[d]).half()
+        return out
+
     def _gather_nccl(self, local: torch.Tensor, broadcast_type: int, dim: int = 1,
                      tag: int = 0) -> torch.Tensor:
         """
@@ -1747,6 +1793,14 @@ class TPContext:
         # hazard entirely (nothing is reused), and prefill gains nothing from the reuse
         # anyway (measured 1.6% = noise, see above).
         _eager_large = rows > 32 and not self.graph_mode
+        # INT8 TP communication (EXL2_TP_INT8_COMM, default ON): eager prefill allgathers
+        # carry the activation shard as int8 + a per-row dynamic scale instead of fp16,
+        # halving the dominant collective's wire bytes (the prefill bottleneck on PCIe).
+        # Lossy activation compression (vLLM-style fp8 comm); =0 restores fp16. Decode /
+        # graph mode keep fp16 (latency-bound, and graphs bake fp16 buffers).
+        if (_eager_large and dtype == torch.half
+                and os.environ.get("EXL2_TP_INT8_COMM", "1") != "0"):
+            return self._gather_int8(local, widths, rows, dev)
         if len(set(widths)) == 1 and widths[0] == local.shape[1]:
             w = widths[0]
             key = (tag, broadcast_type, rows, w, dtype, dev)
