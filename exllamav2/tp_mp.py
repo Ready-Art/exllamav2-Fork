@@ -37,6 +37,7 @@ workers' work instead of following it.
 
 import os
 import sys
+import math
 import signal
 import threading
 import traceback
@@ -563,7 +564,12 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                     store = torch.empty(flat.shape, dtype = flat.dtype)
                     store.copy_(flat)
                     del flat
-                except Exception:
+                except Exception as _e:
+                    if os.environ.get("EXL2_OFFLOAD_DEBUG", "0") == "1":
+                        import traceback
+                        print(f"[offload-dbg] row {row} WORKER PACK FAILED "
+                              f"(dev {ctx['device']}): {type(_e).__name__}: {_e}\n"
+                              f"{traceback.format_exc()}", flush=True)
                     conn.send(("ok", None))
                     continue
                 ctx.setdefault("cold_bundles", {})[entry_id] = (store, meta)
@@ -1505,14 +1511,15 @@ def _pack_row_offload(ctx, row, pos, wb):
             nb = 0
             for t in i8[l]:
                 if t is not None:
-                    # kv_i8 tensors are (batch, DEPTH, kvh, hd_packed): per-row packed
-                    # bytes = kvh * hd_packed (shape[2]*shape[3]), NOT depth * kvh.
-                    # shape[1] is the full cache depth (e.g. 102400), so the old
-                    # product over-allocated staging ~200x for full-attention layers
-                    # -- a 2183-token lineage packed to 52.5 GB instead of ~3 GB, a
-                    # 10 s host copy froze every prompt change, and the transient
-                    # OOM-killed the master on a shared box (2026-12-06).
-                    nb += rows * t.shape[2] * t.shape[3] * t.element_size()
+                    # Per-row bytes = prod(shape[2:]) * element_size, rank-agnostic.
+                    # Packed stripes are (batch, DEPTH, kvh, hd_packed) (4-D) but the
+                    # scales are per-head (batch, DEPTH, kvh) (3-D) or per-group
+                    # (batch, DEPTH, kvh, ng) (4-D) -- indexing shape[3] crashed every
+                    # offload on per-head int8 KV (IndexError), silently emptying the
+                    # cold tier so continuations always full-re-prefilled. shape[1] is
+                    # the full cache depth, so it must NOT enter the per-row product
+                    # (the old depth*kvh over-allocated ~200x, 2026-12-06).
+                    nb += rows * math.prod(t.shape[2:]) * t.element_size()
             blocks.append((l, rows, 0, 0, "q"))
             total += nb
             continue
@@ -1592,12 +1599,12 @@ def _restore_row_offload(cache, row, flat, meta, p, wb):
                 for t in cache.kv_i8[l]:
                     if t is None:
                         continue
-                    # Per-row packed bytes = kvh * hd_packed (shape[2]*shape[3]);
-                    # shape[1] is the cache DEPTH. Must match _pack_row_offload's
-                    # block sizing exactly or the flat offsets desync (the old
-                    # depth*kvh product both over-read the bundle and mis-shaped
-                    # the destination reshape).
-                    row_bytes = t.shape[2] * t.shape[3] * t.element_size()
+                    # Per-row bytes = prod(shape[2:]) * element_size, rank-agnostic
+                    # (stripes 4-D, per-head scales 3-D, per-group scales 4-D). Must
+                    # match _pack_row_offload's block sizing exactly or the flat
+                    # offsets desync. shape[1] is the cache DEPTH and must NOT enter
+                    # the product. Indexing shape[3] crashed per-head int8 restores.
+                    row_bytes = math.prod(t.shape[2:]) * t.element_size()
                     if take > 0:
                         dst = t[row, :take].view(torch.uint8).reshape(take, row_bytes)
                         dst.copy_(flat[o:o + take * row_bytes].view(take, row_bytes),
@@ -4280,7 +4287,12 @@ class TPProcessGroup:
             master_flat = torch.empty(flat.shape, dtype = flat.dtype)
             master_flat.copy_(flat)
             del flat
-        except Exception:
+        except Exception as _e:
+            if _dbg:
+                import traceback
+                print(f"[offload-dbg] row {row} MASTER PACK FAILED: "
+                      f"{type(_e).__name__}: {_e}\n{traceback.format_exc()}",
+                      flush=True)
             master_flat = None
         _phase("master packed")
         metas = {}

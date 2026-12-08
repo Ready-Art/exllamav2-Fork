@@ -1780,9 +1780,50 @@ class TPContext:
                 out[:, r * w:(r + 1) * w].copy_(parts[i][r])
             return out
 
-        # Uneven widths (a geometry where heads do not divide evenly between ranks):
-        # pad to the max width, gather, then trim each rank back to its real width.
+        # Uneven widths (a geometry where heads do not divide evenly between ranks,
+        # e.g. Gemma-4 global KV heads / a VRAM-proportional gpu_split). Two paths:
+        #
+        # Eager prefill: allgatherv via batched NCCL p2p -- each rank exchanges only
+        # its REAL shard, so the wire carries sum(widths) instead of max_w*world.
+        # The padded all_gather below moves max_w*world (up to ~20% padding waste on
+        # the dominant attention gather); microbench rows=1280 widths[1536,2560,
+        # 2048,2048] fp16: 3.27ms -> 2.55ms (1.28x), byte-identical. EXL2_PREFILL_AGV=0
+        # restores the padded path.
+        #
+        # Graph mode / decode: keep the padded all_gather (cached stable-address
+        # buffers; batch_isend_irecv is not capturable).
         max_w = max(widths)
+        if (_eager_large and not self.graph_mode
+                and os.environ.get("EXL2_PREFILL_AGV", "1") != "0"):
+            rank = dist.get_rank()
+            offs = [0]
+            for w in widths:
+                offs.append(offs[-1] + w)
+            out = torch.empty((rows, offs[-1]), dtype = dtype, device = dev)
+            if widths[rank] > 0:
+                out[:, offs[rank]:offs[rank] + widths[rank]] = local
+            lc = local if local.is_contiguous() else local.contiguous()
+            rbuf = {}
+            ops = []
+            for p in range(world):
+                if p == rank:
+                    continue
+                if widths[rank] > 0:
+                    ops.append(dist.P2POp(dist.isend, lc, p))
+                if widths[p] > 0:
+                    rb = torch.empty((rows, widths[p]), dtype = dtype, device = dev)
+                    rbuf[p] = rb
+                    ops.append(dist.P2POp(dist.irecv, rb, p))
+            with _CollTimer(_PREFILL_TRACE and rows > 32,
+                            lc.numel() * lc.element_size(), "agv"):
+                if ops:
+                    for req in dist.batch_isend_irecv(ops):
+                        req.wait()
+                for p, rb in rbuf.items():
+                    out[:, offs[p]:offs[p] + widths[p]] = rb
+            return out
+
+        # Padded fallback: pad to the max width, gather, then trim each rank back.
         key = (tag, broadcast_type, rows, max_w, dtype, dev)
         ent = None if _eager_large else self._ag_cache.get(key)
         if ent is None:
