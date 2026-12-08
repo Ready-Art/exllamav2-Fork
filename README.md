@@ -176,6 +176,7 @@ MTP drafter (939 MB): [google/gemma-4-31B-it-assistant](https://huggingface.co/g
 | **LoRA on tensor parallel + MTP** | Adapters apply on every TP layout including row-parallel `down_proj` (`DOWN_RS` / `ROW_REPL_DOWN`), with per-row adapter masks in multi-batch. |
 | **EAGLE drafter** | `draft_mode: eagle` — EAGLE-1 feature-recurrence drafter, TP-sharded head, INT8/Q6/INT4 weights, per-side own-KV precision, whole-window CUDA graph (scalar B=1 and batch). |
 | **Structured output on MP + MTP** | Grammar / JSON-schema filters apply on the multiprocess speculative path, not just single-process. |
+| **Regex pattern banning (`ban_regex`)** | Antislop-style regex banlists enforced by proactive logit masking — no backtracking, works on MP + MTP + multi-batch. Configured in tabbyAPI (`sampling.ban_regex`, per-request override). See [Regex pattern banning](#regex-pattern-banning-ban_regex-opt-in). |
 | **Priority scheduler (opt-in)** | Shortest-first admission + reprocess-abuse penalty for shared-API serving. |
 | **DFlash drafting (experimental)** | Block-diffusion drafter: a whole block in one parallel pass. See [Experimental features](#experimental-features). |
 | **Multi-GPU quantization** | `convert.py -d 0,1,2,3 -crs on` spreads conversion across GPUs; run several conversions in parallel on separate GPUs. See [doc/convert.md](doc/convert.md). |
@@ -954,6 +955,29 @@ notice. With the budget off there is no tracking and no behaviour change.
 
 Through TabbyAPI: `model.reasoning_budget_tokens` / `model.reasoning_budget_message`, with
 per-request overrides of the same names on chat completions.
+
+### Regex pattern banning (`ban_regex`, opt-in)
+
+Hard-ban regex patterns (antislop banlists, e.g. "not X but Y" constructions) from the
+generated text. Implemented as `RegexBanFilter`
+(`exllamav2/generator/filters/regex_ban.py`): **proactive logit masking**, not
+detect-and-rewind — at every sampling position the tokens that would complete a banned
+pattern against the generated tail are masked before sampling, so nothing is ever
+regenerated. The mask applies to the target's verify logits per position, which means it
+rides **MP + MTP + multi-batch** through the normal speculative-acceptance math (a banned
+draft token is simply rejected), keeps the parallel acceptance-precompute fast path, and
+composes with grammar filters. Requires the `regex` Python module (partial matching).
+
+- Patterns compile with `IGNORECASE | MULTILINE | DOTALL`; typographic apostrophes fold
+  to `'`. Enforcement window: the last 512 characters of generated text.
+- Unarmed steps cost tens of microseconds; armed steps use precomputed literal indexes
+  (only 262 of 262144 Gemma tokens contain "but"), signature prefilters, and vectorized
+  first-character class bans.
+- Correctness gate: `mtp/regex_ban_test.py` — brute-force ban-set parity on random states,
+  speculative-clone contract, real-vocab checks, perf budgets.
+
+Through TabbyAPI: `sampling.ban_regex` (list of patterns) in `config.yml`, with a
+per-request `ban_regex` override. Default off — no behaviour change when unset.
 
 ### MoE expert CPU/RAM offload (opt-in, by expert count)
 

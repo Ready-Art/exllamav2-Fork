@@ -1242,18 +1242,29 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
             # probabilistic acceptance stays valid. Gate on `forcing`, not `enabled`,
             # and let an actual override trigger the resync at the accept point --
             # the budget then costs a few resyncs instead of slowing every round.
-            decided = (not self.filters
+            # Ban-type filters (RegexBanFilter) keep the decided probabilistic
+            # fast path: their mask at position k is a pure function of the
+            # emitted prefix + accepted drafts[:k], applied on a state clone
+            # inside the acceptance walk. The real filters are fed at
+            # consumption, in emission order.
+            _ban_filters = [f for f in self.filters
+                            if getattr(f, "is_ban_filter", False)] or None
+            _other_filters = [f for f in self.filters
+                              if not getattr(f, "is_ban_filter", False)]
+            decided = (not _other_filters
                        and not gen_settings.post_sampling_hooks
                        and not (getattr(self, "_reasoning_budget", None) is not None
                                 and self._reasoning_budget.forcing)
                        and prefix_token is None)
             if decided:
                 m_acc, bonus_id, pending_probs = self._mtp_accept_probabilistic(
-                    gen_settings, draft_flat, vlogits, self.current_blocked_tokens)
+                    gen_settings, draft_flat, vlogits, self.current_blocked_tokens,
+                    ban_filters=_ban_filters)
                 self.mtp_pending_decided = True
                 self.mtp_pending_probs = pending_probs
             else:
-                m_acc, bonus_id = self._mtp_accept_argmax(draft_flat, vlogits)
+                m_acc, bonus_id = self._mtp_accept_argmax(draft_flat, vlogits,
+                                                          ban_filters=_ban_filters)
                 self.mtp_pending_decided = False
                 self.mtp_pending_probs = []
             self.accepted_draft_tokens += m_acc
@@ -1359,13 +1370,42 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
 
         return token, ptokens, pprobs, prob, eos, logits
 
-    def _mtp_accept_argmax(self, draft_flat, vlogits):
+    def _mtp_accept_argmax(self, draft_flat, vlogits, ban_filters=None):
         """Greedy acceptance: longest draft prefix the target's argmax agrees with.
 
         Returns (m_acc, bonus_id); the bonus is the target's argmax at position pos+m_acc
         (base logits when m_acc == 0, else verify row m_acc-1).
+
+        ban_filters: masked serial argmax on a state clone (the real filters are
+        fed at consumption). A banned draft token simply fails the agreement.
         """
         m_acc = 0
+        if ban_filters:
+            from exllamav2.mtp_mp import MTPMPBatchDriver
+            clones = [f.state_clone() for f in ban_filters]
+            V = vlogits.shape[-1]
+
+            def _marg(row):
+                allow = MTPMPBatchDriver._filter_allow_mask(clones, V)
+                r = row[0, 0]
+                if allow is not None:
+                    r = r.masked_fill(~allow, float("-inf"))
+                return int(r.argmax())
+
+            bonus_pred = _marg(self.mtp_base_logits)
+            for k in range(len(draft_flat)):
+                row = self.mtp_base_logits if k == 0 else vlogits[:, k - 1:k, :]
+                pred = bonus_pred if k == 0 else _marg(row)
+                if pred == draft_flat[k]:
+                    m_acc = k + 1
+                    for c in clones:
+                        c.feed(pred)
+                else:
+                    break
+            bonus_row = (self.mtp_base_logits if m_acc == 0
+                         else vlogits[:, m_acc - 1:m_acc, :])
+            bonus_id = _marg(bonus_row)
+            return m_acc, bonus_id
         v_argmax = vlogits[0].argmax(dim = -1).tolist()
         bonus_pred = int(self.mtp_base_logits[0, 0].argmax())
         for k in range(len(draft_flat)):
@@ -1377,7 +1417,8 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
         bonus_id = bonus_pred if m_acc == 0 else int(vlogits[0, m_acc - 1].argmax())
         return m_acc, bonus_id
 
-    def _mtp_accept_probabilistic(self, gen_settings, draft_flat, vlogits, ban_tokens):
+    def _mtp_accept_probabilistic(self, gen_settings, draft_flat, vlogits, ban_tokens,
+                                  ban_filters=None):
         """BUG 106: exact speculative sampling for a greedy draft (ported from MTPMPDriver).
 
         The draft is greedy, so q_k is a point mass on draft_flat[k]: accept draft[k] with
@@ -1387,20 +1428,30 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
         where probs holds the dense target distribution used for each emitted token
         (m_acc accepted drafts + 1 bonus), for prob / top-token reporting at consumption.
         """
-        from exllamav2.mtp_mp import MTPMPDriver
+        from exllamav2.mtp_mp import MTPMPDriver, MTPMPBatchDriver
         W = len(draft_flat)
         seq = self.sequence_ids[:1, :]
         probs = []
         m_acc = 0
         bonus_id = None
+        # Ban masks on a state clone fed along the accepted chain; the real
+        # filters are fed at consumption, in emission order.
+        clones = [f.state_clone() for f in ban_filters] if ban_filters else None
+        V = vlogits.shape[-1]
         for k in range(W):
             row = self.mtp_base_logits if k == 0 else vlogits[:, k - 1:k, :]
-            p = MTPMPDriver._dense_probs(row, gen_settings, self.tokenizer, seq, ban_tokens)
+            allow = (MTPMPBatchDriver._filter_allow_mask(clones, V)
+                     if clones else None)
+            p = MTPMPDriver._dense_probs(row, gen_settings, self.tokenizer, seq,
+                                         ban_tokens, allow_mask=allow)
             dk = draft_flat[k]
             if random.random() < float(p[dk]):
                 m_acc = k + 1
                 probs.append(p)
                 seq = torch.cat([seq, torch.tensor([[dk]], dtype = torch.long)], dim = -1)
+                if clones:
+                    for c in clones:
+                        c.feed(dk)
                 continue
             resid = p.clone()
             resid[dk] = 0.0
@@ -1410,8 +1461,11 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
             probs.append(resid)
             break
         if bonus_id is None:
+            allow = (MTPMPBatchDriver._filter_allow_mask(clones, V)
+                     if clones else None)
             pW = MTPMPDriver._dense_probs(vlogits[:, W - 1:W, :], gen_settings,
-                                          self.tokenizer, seq, ban_tokens)
+                                          self.tokenizer, seq, ban_tokens,
+                                          allow_mask=allow)
             bonus_id = MTPMPDriver._sample_from(pW, random.random())
             probs.append(pW)
         return m_acc, bonus_id, probs
