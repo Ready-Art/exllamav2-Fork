@@ -819,6 +819,23 @@ class MTPMPBatchDriver:
         self.agree_bi = {}
         self.agree_k = [0] * 16
         self.agree_kn = [0] * 16
+        # Acceptance-gated draft bypass (EXL2_MTP_ACC_BYPASS, default ON). With
+        # near-zero acceptance a draft+verify round emits ~1 token yet costs a
+        # (W+1)-row verify + draft window + accept walk -- strictly more than a
+        # plain decode step. When rolling acceptance stays near zero, run 1-row
+        # rounds (skip the draft window; the q_len=1 verify rides the decode-shaped
+        # graph) so speculation never taxes base gen T/s. Periodic probe windows
+        # re-measure acceptance and restore drafting when it recovers. Applies to
+        # every drafter on this driver (EAGLE, assistant MTP, built-in MTP).
+        self._bypass_enabled = os.environ.get("EXL2_MTP_ACC_BYPASS", "1") != "0"
+        self._bypass = False
+        self._bypass_rounds = 0
+        self._next_probe = 256
+        self._probe_left = 0
+        self._probe_acc = 0.0
+        self._probe_rounds = 0
+        self._acc_ema = 0.0
+        self._full_rounds = 0
 
     # -- per-row lifecycle -------------------------------------------------
 
@@ -832,6 +849,13 @@ class MTPMPBatchDriver:
         drafter's own row KV (the assistant drafter gathers KV instead). The states
         cover only the tokens prefilled THIS job: on a prompt-cache hit/clone/restore
         that is the suffix at absolute position ``prefill_start``."""
+        # New job = new acceptance regime (fresh prompts can accept well even when
+        # continuations collapse): give drafting a fresh 24-round trial.
+        if self._bypass:
+            self._bypass = False
+            self._full_rounds = 0
+            self._acc_ema = 0.0
+            self._probe_left = 0
         if full_states is not None and hasattr(self.drafter, "prefill_target_row"):
             self.drafter.prefill_target_row(r, prompt_ids[:, prefill_start:],
                                             full_states.float().cpu(), prefill_start)
@@ -1083,6 +1107,21 @@ class MTPMPBatchDriver:
         cache = pg.cache
         W = self.W
         _t0 = self._time.perf_counter()
+        _acc_before = self.mtp_acc
+        # Bypass mode: near-zero acceptance -> 1-row decode rounds (no draft window).
+        _probing = False
+        if self._bypass_enabled and self.W > 0 and self._bypass:
+            if self._probe_left == 0 and self._bypass_rounds >= self._next_probe:
+                self._probe_left = 4
+                self._probe_acc = 0.0
+                self._probe_rounds = 0
+                self._next_probe += 256
+            if self._probe_left > 0:
+                self._probe_left -= 1
+                _probing = True
+            else:
+                W = 0
+                self._bypass_rounds += 1
 
         for r in rows:
             row = self.rows[r]
@@ -1105,8 +1144,11 @@ class MTPMPBatchDriver:
                                 dtype=torch.long)
         base_state = torch.cat([self.rows[r]["last_state"] for r in rows], dim=0)
         _t = self._time.perf_counter()
-        draft = self.drafter.draft_window_batch(
-            base_tok, base_state, list(pos), W)                 # (B, W) CPU
+        if W > 0:
+            draft = self.drafter.draft_window_batch(
+                base_tok, base_state, list(pos), W)             # (B, W) CPU
+        else:
+            draft = torch.zeros((len(rows), 0), dtype=torch.long)
         self.t_draft += self._time.perf_counter() - _t
 
         # Batched verify: [bonus, drafts] per row. Row 0 commits the bonus KV; rows
@@ -1127,7 +1169,7 @@ class MTPMPBatchDriver:
         # the target argmax. scalar==batch!=target -> verify logits wrong at B>1;
         # scalar==target!=batch -> batch draft compute wrong; all differ -> gather.
         _xc_on = (os.environ.get("EXL2_BATCH_DRAFT_XCHECK", "0") == "1"
-                  and self.mtp_rounds % 25 == 0)
+                  and self.mtp_rounds % 25 == 0 and W > 0)
         _i8p = bool((pg._mtp_kv or {}).get("i8p"))
         r0 = rows[0]
         # Scalar draft comparison needs the full-depth fp16 shadow (skip under INT8).
@@ -1442,6 +1484,32 @@ class MTPMPBatchDriver:
         self.mtp_rounds += 1
         self.mtp_emitted += sum(len(self.rows[r]["pending"]) for r in rows)
         self.t_round += self._time.perf_counter() - _t0
+        # Acceptance-gated bypass bookkeeping (per-round accepted drafts / row).
+        if self._bypass_enabled and self.W > 0:
+            if W > 0:
+                _a = (self.mtp_acc - _acc_before) / max(1, len(rows))
+                self._full_rounds += 1
+                self._acc_ema = _a if self._full_rounds == 1 else \
+                    self._acc_ema + (_a - self._acc_ema) / 16.0
+                if _probing:
+                    self._probe_acc += _a
+                    self._probe_rounds += 1
+                    if self._probe_left == 0:
+                        _pavg = self._probe_acc / max(1, self._probe_rounds)
+                        if _pavg >= max(0.5, 0.25 * self.W):
+                            self._bypass = False
+                            self._full_rounds = 0
+                            self._acc_ema = 0.0
+                            print(f"[mtp-mp-batch] acc-bypass DISENGAGED: probe "
+                                  f"acc/round {_pavg:.3f} -- drafting restored", flush=True)
+                elif not self._bypass and self._full_rounds >= 24 \
+                        and self._acc_ema < 0.15:
+                    self._bypass = True
+                    self._bypass_rounds = 0
+                    self._next_probe = 256
+                    print(f"[mtp-mp-batch] acc-bypass ENGAGED: acc/round EMA "
+                          f"{self._acc_ema:.3f} < 0.15 -- 1-row decode rounds "
+                          f"(draft skipped); probe every 256 rounds", flush=True)
         # Sparse draft head: count every row's committed tokens (accepted drafts +
         # bonus) in ONE observation -- the scalar driver's per-round observe, batched.
         if hasattr(self.drafter, "observe_tokens"):
@@ -1466,7 +1534,8 @@ class MTPMPBatchDriver:
                   f"accept={self.t_accept / r * 1000:.2f} "
                   f"pre={self.t_pre / r * 1000:.2f} "
                   f"rewind={self.t_rewind / r * 1000:.2f}) "
-                  f"draft_agree={agree:.3f} [{bi_str}] [{k_str}]", flush=True)
+                  f"draft_agree={agree:.3f} [{bi_str}] [{k_str}]"
+                  f"{' bypass=1' if self._bypass else ''}", flush=True)
 
     def stats(self):
         return {
