@@ -758,6 +758,10 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         # eager attention (same (1, depth, ...) shape it already narrows to).
         self._i8_stage_k: dict = {}
         self._i8_stage_v: dict = {}
+        # Lazy per-layer staging (EXL2_KV_LAZY_STAGING, default ON): materialize
+        # one full layer's fp16 prefix at a time instead of all layers upfront.
+        self._lazy_staging = os.environ.get("EXL2_KV_LAZY_STAGING", "1") != "0"
+        self._i8_stage_depth: dict = {}
         # Rows whose quantized SWA rings have been restored into fp16 staging this
         # prefill phase (the ring is restored whole, once per allocation).
         self._swa_stage_done: set = set()
@@ -981,6 +985,16 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         sv = self._i8_stage_v.setdefault(row, {})
         _devs = set()
         _grew = False
+        if self._lazy_staging:
+            # Record the depth cap; full layers materialize one at a time in
+            # _RowCacheView.get_kv_state. Clear any stale prefix (rewind/restore).
+            self._i8_stage_depth[row] = depth
+            self._i8_stage_k[row] = {}
+            self._i8_stage_v[row] = {}
+            self._i8_stage_rows.add(row)
+            self._i8_stage_fill[row] = 0
+            if not any(self.is_swa_layer):
+                return
         # An external rewind (prompt-boundary restore / overshoot trim / clone)
         # moves seq_lens BELOW the staged fill marker. The staged fp16 prefix may
         # then predate the row rewrite, so the fill marker is no longer a valid
@@ -991,6 +1005,8 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         with torch.inference_mode():
             for i in range(self.num_hidden_layers):
                 if i not in self.kv_i8:
+                    continue
+                if self._lazy_staging and not self.is_swa_layer[i]:
                     continue
                 stage_k, stage_v = self._stage_sides(i)
                 if not (stage_k or stage_v):
@@ -1043,6 +1059,9 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                 with torch.cuda.device(_d):
                     torch.cuda.empty_cache()
 
+    def _stage_layer_lazy(self, row, i):
+        _lazy_stage_layer(self, row, i, self._stage_dequant)
+
     def end_prefill_staging(self, row: int | None = None):
         """Release the fp16 staging once no row is prefilling. The quantized
         primary already holds every committed row (per-chunk quantize), so this is
@@ -1055,6 +1074,7 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
             self._i8_stage_rows.discard(row)
             self._i8_stage_k.pop(row, None)
             self._i8_stage_v.pop(row, None)
+            self._i8_stage_depth.pop(row, None)
             self._swa_stage_done.discard(row)
             self._i8_stage_fill[row] = 0
             for _d in {t[0].device.index for t in self.kv_i8.values()}:
@@ -1402,6 +1422,8 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
         self._i8_stage_rows: set = set()
         self._i8_stage_k: dict = {}
         self._i8_stage_v: dict = {}
+        self._lazy_staging = os.environ.get("EXL2_KV_LAZY_STAGING", "1") != "0"
+        self._i8_stage_depth: dict = {}
 
     def _gdn_local_dims(self):
         cfg = self.model.config
@@ -1627,6 +1649,13 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
         sv = self._i8_stage_v.setdefault(row, {})
         _devs = set()
         _grew = False
+        if self._lazy_staging:
+            self._i8_stage_depth[row] = depth
+            self._i8_stage_k[row] = {}
+            self._i8_stage_v[row] = {}
+            self._i8_stage_rows.add(row)
+            self._i8_stage_fill[row] = 0
+            return
         with torch.inference_mode():
             for i in range(self.num_hidden_layers):
                 if self.is_swa_layer[i] or i not in self.kv_i8:
@@ -1658,6 +1687,16 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
                 with torch.cuda.device(_d):
                     torch.cuda.empty_cache()
 
+    def _stage_layer_lazy(self, row, i):
+        from exllamav2.ext import exllamav2_ext as ext_c
+
+        def _dq(ii, rr, a, b, kdst, vdst):
+            ki, vi, ks, vs = self.kv_i8[ii]
+            kvh, hd = ki.shape[2], ki.shape[3]
+            ext_c.kv_dequant(ki[rr], vi[rr], ks[rr], vs[rr], kdst, vdst,
+                             a, b - a, kvh, hd, kv_i8_group(ks[rr], hd, ki[rr]))
+        _lazy_stage_layer(self, row, i, _dq)
+
     def end_prefill_staging(self, row: int | None = None):
         if not self.int8_primary:
             return
@@ -1665,6 +1704,7 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
             self._i8_stage_rows.discard(row)
             self._i8_stage_k.pop(row, None)
             self._i8_stage_v.pop(row, None)
+            self._i8_stage_depth.pop(row, None)
             self._i8_stage_fill[row] = 0
             for _d in {t[0].device.index for t in self.kv_i8.values()}:
                 with torch.cuda.device(_d):
@@ -2335,6 +2375,57 @@ def tp_narrow_cache_to_rank(cache: ExLlamaV2CacheBase, tp_context, rank: int):
     return cache
 
 
+def _lazy_stage_layer(cache, row, i, dequant):
+    """Materialize ONE full-attention layer's fp16 prefill staging prefix from
+    the quantized primary, freeing every OTHER full layer's staging for this
+    row. Eager prefill writes/attends layers sequentially, so only one layer's
+    fp16 prefix need exist at a time: peak staging VRAM drops from
+    num_layers * depth * kvh * hd * 2 sides * 2 B (~5.5 GiB at 65k on a 128B /
+    4-rank shard -- the transient that caps deep-context prefill) to a single
+    layer's (~64 MiB). Numerics are identical to eager full staging: same
+    primary dequant, same fresh-chunk fp16 write, same attention kernels; only
+    the allocation lifetime changes. SWA rings (bounded) and persistent fp16
+    sides keep their eager staging/storage. `dequant(i, row, a, b, kdst, vdst)`
+    restores rows [a, b) from the primary. EXL2_KV_LAZY_STAGING=0 restores the
+    eager all-layers staging."""
+    sk = cache._i8_stage_k.setdefault(row, {})
+    sv = cache._i8_stage_v.setdefault(row, {})
+    depth = cache._i8_stage_depth.get(row, cache.max_seq_len)
+    idepth = cache._stage_depth(i, depth) if hasattr(cache, "_stage_depth") else depth
+    device = cache.model.cache_map.get(i, cache.fixed_device)
+    shape = (1, idepth, cache.layer_num_kv_heads[i], cache.layer_head_dims[i])
+    seq = min(cache.seq_lens[row], idepth)
+    stage_k, stage_v = (cache._stage_sides(i) if hasattr(cache, "_stage_sides")
+                        else (True, True))
+    fresh = False
+    with torch.inference_mode():
+        if stage_k:
+            cur = sk.get(i)
+            if cur is None or cur.shape[1] < idepth:
+                sk[i] = torch.zeros(shape, dtype=cache.dtype, device=device).contiguous()
+                fresh = True
+        else:
+            sk[i] = cache.key_states[i][row:row + 1]
+        if stage_v:
+            cur = sv.get(i)
+            if cur is None or cur.shape[1] < idepth:
+                sv[i] = torch.zeros(shape, dtype=cache.dtype, device=device).contiguous()
+                fresh = True
+        else:
+            sv[i] = cache.value_states[i][row:row + 1]
+        # Free every OTHER full layer's transient staging for this row. SWA
+        # rings stay (bounded, restored whole); persistent fp16 sides are
+        # storage views, cheap to drop and re-create on next access.
+        for l in list(sk.keys()):
+            if l != i and not cache.is_swa_layer[l]:
+                sk.pop(l, None)
+                sv.pop(l, None)
+        if fresh and seq > 0:
+            dequant(i, row, 0, seq, sk[i][0, :seq], sv[i][0, :seq])
+            cache._i8_stage_fill[row] = seq
+    torch.cuda.synchronize(device)
+
+
 class _RankCacheView(ExLlamaV2CacheBase):
     """
     Thin wrapper making a single-rank cache look like ExLlamaV2Cache_TP.
@@ -2489,6 +2580,16 @@ class _RowCacheView(ExLlamaV2CacheBase):
             _sk = self._rc._i8_stage_k.get(self._row)
             if _sk is not None and layer_idx in _sk:
                 return [_sk[layer_idx]], [self._rc._i8_stage_v[self._row][layer_idx]]
+            # Lazy per-layer staging: materialize this full layer's fp16 prefix
+            # on demand (one layer alive at a time) instead of all layers upfront.
+            if (getattr(self._rc, "_lazy_staging", False)
+                    and self._row in getattr(self._rc, "_i8_stage_depth", {})
+                    and layer_idx in self._rc.kv_i8
+                    and not self._rc.is_swa_layer[layer_idx]):
+                self._rc._stage_layer_lazy(self._row, layer_idx)
+                _sk = self._rc._i8_stage_k.get(self._row)
+                if _sk is not None and layer_idx in _sk:
+                    return [_sk[layer_idx]], [self._rc._i8_stage_v[self._row][layer_idx]]
         ks, vs = self._rc.get_kv_state(layer_idx, batch_size, offset, width,
                                        page_size, cache_seqlens, block_table)
         r = self._row
