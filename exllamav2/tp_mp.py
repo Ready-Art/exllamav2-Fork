@@ -2395,6 +2395,11 @@ class TPProcessGroup:
                         torch.zeros((B, 1), dtype = torch.long),
                         torch.zeros((B, 1, drafter.backbone_hidden_size)),
                         [1] * B, 1)
+                    if os.environ.get("EXL2_EAGLE_TP_DEBUG", "0") != "0":
+                        print(f"[eagle-warmup] B={B} draft_graph={int(draft_graph)} "
+                              f"tp={int(getattr(drafter, '_tp_enabled', False))} "
+                              f"graphs={list(getattr(drafter, '_draft_graphs', {}))} "
+                              f"extra_window={int(draft_graph)}", flush=True)
                     if draft_graph:
                         drafter.draft_window_batch(
                             torch.zeros((B, 1), dtype = torch.long),

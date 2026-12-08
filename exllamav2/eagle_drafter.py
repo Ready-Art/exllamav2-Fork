@@ -65,6 +65,12 @@ def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor
 
 
 _LAYER_DBG = os.environ.get("EXL2_EAGLE_LAYER_DEBUG", "0") != "0"
+# Routing + TP-step localizer (EXL2_EAGLE_TP_DEBUG=1): prints which draft branch
+# actually runs each round (TP / GRAPH / EAGER) + the gate states, throttled
+# per-step fc/out numerics, and warmup/capture provenance. Diagnoses the
+# "TP enabled but DRAFT_GRAPH flag changes acceptance" contradiction.
+_TP_DBG = os.environ.get("EXL2_EAGLE_TP_DEBUG", "0") != "0"
+_TP_DBG_N = 0
 
 
 def _eagle_tp_allreduce(x, group):
@@ -214,6 +220,14 @@ def eagle_tp_step(W, kv, C, tok, h, slots, group):
     kw = (2 * H) // world
     x = lin(x_in[:, rank * kw:(rank + 1) * kw], "fc")       # (B,H) partial
     x = _eagle_tp_allreduce(x.float(), group).half().view(B, 1, H)
+    if _TP_DBG:
+        global _TP_DBG_N
+        _TP_DBG_N += 1
+        if _TP_DBG_N <= 8 or _TP_DBG_N % 200 == 0:
+            _xf = x.detach().float()
+            print(f"[eagle-tp-fc] n={_TP_DBG_N} rank={rank} slot={slots} "
+                  f"rms={_xf.pow(2).mean().sqrt().item():.3f} "
+                  f"absmax={_xf.abs().max().item():.1f}", flush=True)
     pos_t = torch.tensor(slots, dtype=torch.int32, device=dev)
     kv_lens = [s + 1 for s in slots]
     for l in range(C["num_layers"]):
@@ -259,6 +273,14 @@ def eagle_tp_step(W, kv, C, tok, h, slots, group):
               f"sum={xf.sum().item():.1f} absmax={xf.abs().max().item():.1f}", flush=True)
         print(f"[eldbg] TP logits max={full.float().max().item():.4f} "
               f"argmax={full.argmax(-1).flatten().tolist()}", flush=True)
+    if _TP_DBG and (_TP_DBG_N <= 8 or _TP_DBG_N % 200 == 0):
+        _lf = full.detach().float()[0]
+        _tv, _ti = _lf.topk(3)
+        _hf = out.detach().float()
+        print(f"[eagle-tp-out] n={_TP_DBG_N} rank={rank} "
+              f"h_rms={_hf.pow(2).mean().sqrt().item():.3f} "
+              f"draft={int(full.argmax(-1).flatten()[0].item())} "
+              f"top3={[(int(i), round(float(v), 2)) for v, i in zip(_tv, _ti)]}", flush=True)
     return full.view(B, 1, -1), out
 
 
@@ -1487,6 +1509,15 @@ class EagleMistralDrafter:
     def draft_window_batch(self, base_tok: torch.Tensor, base_state: torch.Tensor,
                            pos: list, num_tokens: int):
         B = base_tok.shape[0]
+        if _TP_DBG:
+            _tp = getattr(self, "_tp_enabled", False) and not self._tp_lora_head_active()
+            _sp = self.sparse is not None and self.sparse.active
+            _gr = (self._draft_graph_enabled and (not self._tp_head or _sp)
+                   and num_tokens == self.num_draft_tokens)
+            _br = "TP" if _tp else ("GRAPH" if _gr else "EAGER")
+            print(f"[eagle-route] branch={_br} B={B} tp={int(_tp)} "
+                  f"graph_en={int(self._draft_graph_enabled)} cached={int(B in self._draft_graphs)} "
+                  f"sparse={int(_sp)} tp_head={int(self._tp_head)} ntok={num_tokens} pos={pos}", flush=True)
         if getattr(self, "_tp_enabled", False) and not self._tp_lora_head_active():
             return self.draft_window_tp(base_tok, base_state, pos, num_tokens)
         for bi in range(B):
@@ -1818,11 +1849,12 @@ class EagleMistralDrafter:
                 del _kv_save
             self._draft_graphs[B] = ent
             print(f"[eagle] captured {W}-step batch draft graph (B={B}, "
-                  f"{self.num_layers} layers)", flush=True)
+                  f"{self.num_layers} layers, tp={int(getattr(self, '_tp_enabled', False))})", flush=True)
             return ent
         except Exception as e:
             self._draft_graph_failed.add(B)
             print(f"[eagle] draft graph capture failed B={B} "
+                  f"tp={int(getattr(self, '_tp_enabled', False))} "
                   f"({type(e).__name__}: {e}); eager fallback", flush=True)
             return None
 
