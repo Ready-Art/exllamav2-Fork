@@ -1565,6 +1565,30 @@ class EagleMistralDrafter:
                       f"bs_rms={base_state[0].float().pow(2).mean().sqrt().item():.4f} "
                       f"argmax={am} bonus={bt} match={am == bt}", flush=True)
         slots = [p - 1 for p in pos]
+        # Isolate the provisional draft KV exactly like the captured graph does
+        # around its warmup: the W draft steps write speculative K/V at slots
+        # [pos-1 .. pos+W-2] that are NOT committed. The graph snapshots/restores
+        # its touched KV region; the eager loop historically left the speculative
+        # stripes in the primary, so a later round whose accepted frontier lands
+        # below a stale speculative slot attends garbage (round-1 matches the
+        # graph, then eager acceptance decays round over round). Snapshot the
+        # touched region per row and restore it after the window so speculative
+        # KV never leaks across rounds.
+        _kv_iso = None
+        if self._int8_kv:
+            _lo = [max(0, p - 1) for p in pos]
+            _hi = [min(self.max_seq_len, p - 1 + num_tokens) for p in pos]
+            _kv_iso = []
+            for l in range(self.num_layers):
+                row_snap = []
+                for bi in range(B):
+                    a, b = _lo[bi], _hi[bi]
+                    row_snap.append((
+                        self.k8[l][bi, a:b].clone(),
+                        self.v8[l][bi, a:b].clone(),
+                        self.ks[l][bi, a:b].clone() if self.ks[l] is not None else None,
+                        self.vs[l][bi, a:b].clone() if self.vs[l] is not None else None))
+                _kv_iso.append(row_snap)
         drafts = []
         _dbg_lg0 = None
         for i in range(num_tokens):
@@ -1576,6 +1600,17 @@ class EagleMistralDrafter:
             tok = self._argmax_draft(logits)
             drafts.append(tok)
             slots = [s + 1 for s in slots]
+        if _kv_iso is not None:
+            for l in range(self.num_layers):
+                for bi in range(B):
+                    a, b = _lo[bi], _hi[bi]
+                    sk, sv, sks, svs = _kv_iso[l][bi]
+                    self.k8[l][bi, a:b].copy_(sk)
+                    self.v8[l][bi, a:b].copy_(sv)
+                    if sks is not None:
+                        self.ks[l][bi, a:b].copy_(sks)
+                    if svs is not None:
+                        self.vs[l][bi, a:b].copy_(svs)
         if os.environ.get("EXL2_EAGLE_HEAD_CHECK", "0") != "0":
             _n = getattr(self, "_hc_n", 0)
             if _n == 2 or _n % 50 == 0:
