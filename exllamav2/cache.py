@@ -745,7 +745,8 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                 print(f"[kv-q] int8 per-group scales: EXL2_KV_INT8_GROUP={_g}", flush=True)
             _gq = int(os.environ.get("EXL2_KV_Q_GROUP", "32"))
             if _gq > 0 and (6 in _full + _swa or 4 in _full + _swa):
-                print(f"[kv-q] q6/int4 per-group scales: EXL2_KV_Q_GROUP={_gq}", flush=True)
+                _qm = "/".join(sorted({_nm[b] for b in _full + _swa if b in (4, 6)}))
+                print(f"[kv-q] {_qm} per-group scales: EXL2_KV_Q_GROUP={_gq}", flush=True)
 
         # Per-row count of valid fp16 staging rows (prefill bookkeeping).
         self._i8_stage_fill = [0] * batch_size
