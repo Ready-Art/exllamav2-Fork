@@ -1722,15 +1722,21 @@ class EagleMistralDrafter:
                                                              (self.k_cache[l].view(self.max_batch * self.npages, page, self.nkv, self.hd),
                                                               self.v_cache[l].view(self.max_batch * self.npages, page, self.nkv, self.hd)))
                         else:
-                            ext_c.kv_quant_new(kk, vv, self.k8[l], self.v8[l], self.ks[l], self.vs[l],
-                                               p, B, 1, self.nkv, self.hd, none_tensor, self._kv_group)
+                            # kvq_quant_new (NOT the legacy ext_c.kv_quant_new):
+                            # the legacy binding requires kChar (int8) storage and
+                            # rejects q6/int4 uint8 stripes -> capture aborted to
+                            # eager. The wrapper dispatches by the storage precision,
+                            # same as the eager _layer write; pure kernel launch,
+                            # graph-safe.
+                            from exllamav2.cache import kvq_quant_new, kvq_decode
+                            kvq_quant_new(kk, vv, self.k8[l], self.v8[l], self.ks[l], self.vs[l],
+                                          p, B, 1, self.nkv, self.hd, none_tensor)
                             ao = torch.empty(B, self.nq, self.hd, device=dev, dtype=torch.half)
                             # kvq_decode (NOT int8_decode): infers per-side granularity
                             # from the scale shapes, so q6/int4 own-KV is read correctly
                             # (int8_decode would reinterpret q6/int4 bytes as int8 ->
                             # garbage attention -> attractor). Same call as the eager
                             # _i8_attn_decode; static po/pl/kvl buffers are graph-safe.
-                            from exllamav2.cache import kvq_decode
                             kvq_decode(q.view(B, self.nq, self.hd).contiguous(),
                                        self.k8[l], self.v8[l], self.ks[l], self.vs[l], ao,
                                        self._i8_po[:B], self._i8_pl[:B], ent["kvl"],
@@ -2208,10 +2214,11 @@ class EagleMistralDrafter:
                                 e = min(s + chunk, npairs)
                                 kc = st[f"k_{l}"][s:e].to(self.device, non_blocking=True)
                                 vc = st[f"v_{l}"][s:e].to(self.device, non_blocking=True)
-                                ext_c.kv_quant_chunk(kc, vc,
-                                                     self.k8[l][row:row + 1], self.v8[l][row:row + 1],
-                                                     self.ks[l][row:row + 1], self.vs[l][row:row + 1],
-                                                     s, e - s, self.nkv, self.hd, self._kv_group)
+                                from exllamav2.cache import kvq_quant_chunk
+                                kvq_quant_chunk(kc, vc,
+                                                self.k8[l][row:row + 1], self.v8[l][row:row + 1],
+                                                self.ks[l][row:row + 1], self.vs[l][row:row + 1],
+                                                s, e - s, self.nkv, self.hd)
                     else:
                         self.k_cache[l][row, :npairs].copy_(st[f"k_{l}"][:npairs], non_blocking=True)
                         self.v_cache[l][row, :npairs].copy_(st[f"v_{l}"][:npairs], non_blocking=True)
