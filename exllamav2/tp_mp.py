@@ -1259,18 +1259,23 @@ def _worker_eagle_tp_draft(ctx, tok, h, slots, W):
     """Run the W-step TP draft loop in NCCL lockstep with the master. The master
     computes the authoritative argmax from the allgathered logits; the worker's
     own argmax keeps its recurrence in step (same full logits on every rank)."""
-    from exllamav2.eagle_drafter import eagle_tp_step
+    from exllamav2.eagle_drafter import (eagle_tp_step, _eagle_tp_kv_snapshot,
+                                         _eagle_tp_kv_restore)
     ent = ctx["eagle_tp"]
     dev = ctx["device"]
     with torch.inference_mode():
         tok = tok.to(dev)
         h = h.to(dev)
         slots = list(slots)
+        # Isolate this rank's provisional draft KV (master does the same on its
+        # slice) so speculative stripes never leak across rounds.
+        _iso = _eagle_tp_kv_snapshot(ent["kv"], slots, W, ent["int8_kv"])
         for _ in range(W):
             logits, h = eagle_tp_step(ent["W"], ent["kv"], ent["C"], tok, h,
                                       slots, ctx["draft_group"])
             tok = logits.argmax(dim=-1)
             slots = [s + 1 for s in slots]
+        _eagle_tp_kv_restore(ent["kv"], _iso)
     return None
 
 

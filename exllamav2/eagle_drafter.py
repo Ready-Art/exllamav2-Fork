@@ -284,6 +284,40 @@ def eagle_tp_step(W, kv, C, tok, h, slots, group):
     return full.view(B, 1, -1), out
 
 
+def _eagle_tp_kv_snapshot(kv, slots, W, int8_kv):
+    """Snapshot the provisional draft-KV region [slot, slot+W) per row before a
+    TP draft window, so speculative stripes can be restored after (the eager TP
+    loop otherwise leaves them in the head-local primary, leaking across rounds
+    -- the same state bug isolated in the master eager batch path). Each rank
+    snapshots its OWN slice; no collective. Returns an opaque restore handle."""
+    keys = ("k8", "v8", "ks", "vs") if int8_kv else ("k", "v")
+    depth = kv[keys[0]][0].shape[1]
+    snap = []
+    for l in range(len(kv[keys[0]])):
+        rs = []
+        for bi, s in enumerate(slots):
+            a = max(0, s)
+            b = min(depth, s + W)
+            if b <= a:
+                continue
+            t = tuple(kv[k][l][bi, a:b].clone() if kv[k][l] is not None else None
+                      for k in keys)
+            rs.append((bi, a, b, t))
+        snap.append(rs)
+    return (keys, snap)
+
+
+def _eagle_tp_kv_restore(kv, iso):
+    if iso is None:
+        return
+    keys, snap = iso
+    for l in range(len(kv[keys[0]])):
+        for (bi, a, b, t) in snap[l]:
+            for k, tt in zip(keys, t):
+                if tt is not None:
+                    kv[k][l][bi, a:b].copy_(tt)
+
+
 class EagleMistralDrafter:
 
     def __init__(
@@ -2195,6 +2229,10 @@ class EagleMistralDrafter:
         h = self._target_hidden(base_state.to(self.device))
         slots = [p - 1 for p in pos]
         pg.fanout_eagle_tp_draft(tok, h, slots, num_tokens)
+        # Isolate this rank's provisional draft KV (workers do the same on their
+        # slices inside _worker_eagle_tp_draft) so speculative stripes never leak
+        # into a later round's committed prefix.
+        _iso = _eagle_tp_kv_snapshot(self._tp_kv, slots, num_tokens, self._int8_kv)
         drafts = []
         C = self._tp_C
         for i in range(num_tokens):
@@ -2204,6 +2242,7 @@ class EagleMistralDrafter:
             slots = [s + 1 for s in slots]
         for r in range(1, self._tp_world):
             pg.workers[r].recv()
+        _eagle_tp_kv_restore(self._tp_kv, _iso)
         self.kv_lens[:B] = kv_save
         return torch.cat(drafts, dim=-1).cpu()
 
