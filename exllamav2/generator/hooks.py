@@ -57,7 +57,9 @@ class ExLlamaV2ReasoningBudget:
         return self.enabled and self.force_pos < len(self.force_ids)
 
     def _prepare_force(self):
-        enc = self.tokenizer.encode(self.end_tag + self.message)
+        # encode_special_tokens: the closer tag (e.g. [/THINK]) is an extended-vocab
+        # token; without this it would be forced as literal text pieces.
+        enc = self.tokenizer.encode(self.end_tag + self.message, encode_special_tokens=True)
         ids = enc.view(-1).tolist() if hasattr(enc, "view") else list(enc)
         # encode() may prepend BOS; drop it so only the intended text is forced.
         bos = getattr(self.tokenizer, "bos_token_id", None)
@@ -90,14 +92,17 @@ class ExLlamaV2ReasoningBudget:
             del self.tail[0]
 
         if not self.in_reasoning:
-            if self.start_tag and self.start_tag in self.tokenizer.decode(self.tail):
+            # decode() takes a Tensor, not list[int]; special-token decode keeps
+            # extended-vocab tags ([THINK], <|channel>) visible -- default drops them.
+            if self.start_tag and self.start_tag in self.tokenizer.decode(
+                    torch.tensor(self.tail, dtype=torch.long), decode_special_tokens=True):
                 self.in_reasoning = True
                 self.count = 0
                 self.tail = [tid]
             return token
 
         self.count += 1
-        window = self.tokenizer.decode(self.tail)
+        window = self.tokenizer.decode(torch.tensor(self.tail, dtype=torch.long), decode_special_tokens=True)
         if self.end_tag in window:
             # Model closed the channel itself -- the budget no longer applies.
             self.in_reasoning = False
