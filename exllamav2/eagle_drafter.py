@@ -2143,7 +2143,7 @@ class EagleMistralDrafter:
                                    self.npages, self.max_batch, self._tp_nkv_loc,
                                    self.hd, self._fi_prefill, self.device)
 
-    def export_row(self, row: int):
+    def export_row(self, row: int, boundary: int | None = None):
         n = self.kv_lens[row]
         out = {"kv_len": n, "last_tok": self._last_tok[row]}
         npairs = max(0, n - 1)
@@ -2158,14 +2158,25 @@ class EagleMistralDrafter:
                 out[f"k_{l}"] = self.k_cache[l][row, :npairs].detach().cpu()
                 out[f"v_{l}"] = self.v_cache[l][row, :npairs].detach().cpu()
         # Frontier hiddens: commit at pos=n reads ring[n-1]; the heal refill reads
-        # ring[n-2]. Restore is prefix-matched, so deeper reads never happen.
-        # Sync first: the ring writes are async D2H on the current stream, and at
-        # npairs==0 no blocking .cpu() copy above has drained them.
+        # ring[n-2]. Sync first: the ring writes are async D2H on the current
+        # stream, and at npairs==0 no blocking .cpu() copy above has drained them.
         torch.cuda.current_stream(self.device).synchronize()
         if self._hist is not None and n >= 1:
             out["hist_last"] = self._hist[row, n - 1].clone()
         if self._hist is not None and n >= 2:
             out["hist_prev"] = self._hist[row, n - 2].clone()
+        # Prompt-boundary frontier: a cold restore lands at the full committed
+        # position, then the scheduler rewinds to the prompt boundary and prefills
+        # the re-rendered tail -- the append seed is ring[boundary-1], far below
+        # the tail frontier. Carry those two hiddens too (the KV bundle's ring
+        # snapshot analogue) so the boundary rewind can seed instead of asserting.
+        if boundary is not None and self._hist is not None and 1 <= boundary <= n:
+            vf = self._hist_valid_from[row]
+            if boundary - 1 >= vf:
+                out["hist_boundary"] = int(boundary)
+                out["hist_b_last"] = self._hist[row, boundary - 1].clone()
+                if boundary - 2 >= vf:
+                    out["hist_b_prev"] = self._hist[row, boundary - 2].clone()
         return out
 
     def import_row(self, row: int, st: dict, p: int):
@@ -2219,7 +2230,20 @@ class EagleMistralDrafter:
             self._hist[row, kv_full - 1].copy_(st["hist_last"])
         if "hist_prev" in st and 0 <= kv_full - 2 < n:
             self._hist[row, kv_full - 2].copy_(st["hist_prev"])
+        # Boundary frontier (if exported): place at the EXPORTED boundary positions
+        # so a restore-then-rewind-to-boundary prefill can seed ring[boundary-1].
+        # The readable floor drops to the boundary frontier -- positions between
+        # it and the tail frontier are NOT restored; live flows only read at the
+        # boundary or the tail (prefill seed / heal), never in between.
+        b = st.get("hist_boundary")
+        floor = max(0, n - 2)
+        if b is not None:
+            if "hist_b_last" in st and 0 <= b - 1 < n:
+                self._hist[row, b - 1].copy_(st["hist_b_last"])
+            if "hist_b_prev" in st and 0 <= b - 2 < n:
+                self._hist[row, b - 2].copy_(st["hist_b_prev"])
+            floor = min(floor, max(0, b - 2 if "hist_b_prev" in st else b - 1))
         self.kv_lens[row] = n
         self._last_tok[row] = st.get("last_tok")
-        self._hist_valid_from[row] = max(0, n - 2)
+        self._hist_valid_from[row] = floor
         self._tp_sync_kv(row, 0, npairs)

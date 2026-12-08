@@ -105,9 +105,9 @@ class BuiltinMTPMPAdapter:
 
     # ---------------------------------------------------- lineage save / restore
 
-    def export_row(self, row):
+    def export_row(self, row, boundary=None):
         if hasattr(self.d, "export_row"):
-            return self.d.export_row(row)
+            return self.d.export_row(row, boundary)
         return None
 
     def import_row(self, row, st, p):

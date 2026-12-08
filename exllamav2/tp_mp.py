@@ -4221,7 +4221,8 @@ class TPProcessGroup:
 
     # ------------------------------------------------------------------ prompt-cache RAM offload
 
-    def offload_row(self, row, pos = None, wb = None, entry_id = None):
+    def offload_row(self, row, pos = None, wb = None, entry_id = None,
+                    prompt_boundary = None):
         """Offload ONE idle row's committed K/V state to host RAM (opt-in prompt
         cache tiering). Returns a bundle dict the scheduler stores; the KV slices
         stay rank-local (workers keep theirs in ctx["cold_bundles"], the master's
@@ -4330,7 +4331,9 @@ class TPProcessGroup:
         builtin_bytes = 0
         d = getattr(self, "mtp_drafter", None)
         if d is not None and getattr(d, "is_builtin", False):
-            builtin = d.export_row(row)
+            # prompt_boundary: EAGLE carries the boundary frontier hiddens so a
+            # cold restore + boundary rewind can seed its append prefill.
+            builtin = d.export_row(row, prompt_boundary)
             if builtin is not None:
                 builtin_bytes = sum(t.numel() * t.element_size()
                                     for t in builtin.values() if torch.is_tensor(t))

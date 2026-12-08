@@ -1134,7 +1134,9 @@ class Qwen35MTPDrafter:
     # committed prefix; import_row H2Ds it back into a (possibly different) row,
     # truncated to the restore position.
 
-    def export_row(self, row: int):
+    def export_row(self, row: int, boundary: int | None = None):
+        # boundary accepted for protocol uniformity with EAGLE; the built-in
+        # drafter has no hidden-history recurrence, so nothing extra to carry.
         n = self.kv_lens[row]
         out = {"kv_len": n}
         if self._int8_kv:
