@@ -736,7 +736,9 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
         self.sequence_ids = in_tokens.clone()
         # Reasoning-budget state is per-stream: a new job (or a reuse restart)
         # gets a fresh counter. None when the budget is off -> zero overhead.
-        self._reasoning_budget = ExLlamaV2ReasoningBudget(self.model.tokenizer, gen_settings) \
+        # self.tokenizer, NOT self.model.tokenizer: under MP the model is an
+        # adapter without a tokenizer attribute (the generator owns it).
+        self._reasoning_budget = ExLlamaV2ReasoningBudget(self.tokenizer, gen_settings) \
             if getattr(gen_settings, 'reasoning_budget_tokens', 0) else None
         if self._reasoning_budget is not None and self.mtp_drafter is not None \
                 and hasattr(self.mtp_drafter, 'commit'):
@@ -814,7 +816,9 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
 
         # Reasoning-budget state is per-stream: a new job (or a reuse restart)
         # gets a fresh counter. None when the budget is off -> zero overhead.
-        self._reasoning_budget = ExLlamaV2ReasoningBudget(self.model.tokenizer, gen_settings) \
+        # self.tokenizer, NOT self.model.tokenizer: under MP the model is an
+        # adapter without a tokenizer attribute (the generator owns it).
+        self._reasoning_budget = ExLlamaV2ReasoningBudget(self.tokenizer, gen_settings) \
             if getattr(gen_settings, 'reasoning_budget_tokens', 0) else None
         if self._reasoning_budget is not None and self.mtp_drafter is not None \
                 and hasattr(self.mtp_drafter, 'commit'):
