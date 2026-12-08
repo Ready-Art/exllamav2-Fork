@@ -3219,7 +3219,19 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         nkv = ki.shape[2]
         hd = self.head_dim
         depth = ki.shape[1]
-        splits = max(8, min(256, depth // 512))
+        # Flash-decoding split count sized to FILL the GPU for the query-row
+        # count, not a depth-only formula. Small-q decode (q=1, few query heads
+        # per rank) underfills the SMs with max(8,min(256,depth//512)) -> the
+        # hd512 small-q bandwidth wall at long context. Target ~2 waves of CTAs
+        # (kvq grid = nq*batch*splits warps / 4 per CTA, 8 blocks/SM); cap by
+        # depth (chunk >= 64 keys for coalescing) and the 2048 kernel limit.
+        # Static in depth (the cache allocation) -> graph-safe; merge is exact.
+        _sms = ctx.__dict__.get("_sm_count")
+        if _sms is None:
+            _sms = torch.cuda.get_device_properties(dev).multi_processor_count
+            ctx._sm_count = _sms
+        splits = max(8, min((2 * _sms * 8 * 4) // max(1, nq * batch_size),
+                            max(1, depth // 64), 2048))
         bufs = ctx.__dict__.get("_int8_dec_bufs")
         if bufs is None:
             bufs = {}
@@ -3258,8 +3270,18 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         nkv = ki.shape[2]
         hd = self.head_dim
         depth = ki.shape[1]
-        splits = max(8, min(256, depth // 512))
         hr = nq * q_len
+        # Fill-targeted flash-decoding splits (same contract as decode): size to
+        # the query-row count hr so small-q windows fill the SMs. Flows to the
+        # kvq warp kernel (int4/q6/int8/mixed) AND the int8 FA2/HMMA tensor-core
+        # kernels (their grid is nkv*splits*B; the hr-based count over-provisions
+        # splits there, which only adds parallelism -- the LSE merge stays exact).
+        _sms = ctx.__dict__.get("_sm_count")
+        if _sms is None:
+            _sms = torch.cuda.get_device_properties(dev).multi_processor_count
+            ctx._sm_count = _sms
+        splits = max(8, min((2 * _sms * 8 * 4) // max(1, hr * batch_size),
+                            max(1, depth // 64), 2048))
         bufs = ctx.__dict__.get("_int8_ver_bufs")
         if bufs is None:
             bufs = {}
