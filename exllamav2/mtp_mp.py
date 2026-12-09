@@ -61,6 +61,8 @@ import threading
 
 import torch
 
+from exllamav2.generator.hooks import ExLlamaV2ReasoningBudget
+
 
 # EXL2_EAGLE_DEBUG_TOKENS=1: per-round draft-vs-target token comparison. Prints what
 # the drafter proposed, what the target's argmax wanted, the target's probability mass
@@ -901,6 +903,21 @@ class MTPMPBatchDriver:
         if filters:
             for f in filters:
                 f.feed(bonus)
+        # Reasoning budget (batch path): per-row observer + forcing queue, the
+        # scalar streaming path's hook applied at the batch accept point. Built-in
+        # drafters keep recurrent state that cannot rewind for forced tokens --
+        # skip there (same notice as the scalar path).
+        budget = None
+        if settings is not None and int(getattr(settings, "reasoning_budget_tokens", 0) or 0) > 0:
+            if getattr(self.drafter, "is_builtin", False):
+                if not getattr(self, "_budget_builtin_noted", False):
+                    self._budget_builtin_noted = True
+                    print("[reasoning-budget] ignored: built-in MTP cannot rewind "
+                          "the recurrent state for forced tokens", flush=True)
+            else:
+                budget = ExLlamaV2ReasoningBudget(tokenizer, settings)
+                if not budget.enabled:
+                    budget = None
         self.rows[r] = {
             "tokens": tokens,
             "pending": [bonus],
@@ -911,6 +928,8 @@ class MTPMPBatchDriver:
             "base_logits": logits,
             "base_tok": last_tok,
             "filters": filters or None,
+            "budget": budget,
+            "forcing": False,
         }
         if os.environ.get("EXL2_BATCH_THINK_DBG", "0") == "1":
             _sl = self.pg.cache.seq_lens[r]
@@ -1070,6 +1089,59 @@ class MTPMPBatchDriver:
         row["pending"] = [bonus]
         row["pending_bonus"] = bonus
 
+    def _budget_truncate(self, row, bi, d, m_acc, cut, vstates, row_filters):
+        """Truncate a decided burst at the reasoning-budget cap: keep the first
+        `cut` emitted tokens (drafts only -- a triggered bonus is dropped, its KV
+        was never committed), reset the filters to the surviving emission history
+        (the walk already fed the discarded tokens), and return the adjusted
+        (m_acc, bonus_id=None, last_state). The forcing branch commits the rest."""
+        keep = min(cut, m_acc)
+        last_state = vstates[bi:bi + 1, keep:keep + 1].float().cpu()
+        if row_filters:
+            hist = row["tokens"][row["n_prompt"]:] + d[:keep]
+            for f in row_filters:
+                f.reset()
+                for t in hist:
+                    f.feed(int(t))
+        return keep, None, last_state
+
+    def _force_round(self, force_rows, settings_map, tokenizer, seq_ids_map, filter_map):
+        """Reasoning-budget forcing window: commit the next forced token (closer
+        tag / budget message) on each row via a solo decode-shaped forward -- KV
+        advances normally, one token per round, the scalar path's forcing scheme.
+        Filters see every forced token (the thought-phase grammar gate activates
+        on the closer). When the queue empties, the row samples its next bonus and
+        resumes normal MTP rounds."""
+        pg = self.pg
+        for r in force_rows:
+            row = self.rows[r]
+            b = row["budget"]
+            p = pg.cache.seq_lens[r]
+            tid = int(b._next_forced(torch.device("cpu")).view(-1)[0])
+            bl, st = pg.forward_state_row(
+                r, torch.tensor([[tid]], dtype=torch.long), last_id_only=True)
+            bl = bl.float().cpu()
+            st = st.float().cpu()
+            row["pending"] = [tid]
+            row["last_state"] = st
+            row["base_logits"] = bl
+            row["base_tok"] = tid
+            row["expected_pos"] = p + 1
+            rf = filter_map.get(r) if filter_map else None
+            if rf:
+                for f in rf:
+                    f.feed(tid)
+            if b.forcing:
+                row["pending_bonus"] = None
+            else:
+                row["forcing"] = False
+                bonus = self._first_bonus(bl, settings_map.get(r), tokenizer,
+                                          seq_ids_map.get(r), None, filters=rf)
+                if rf:
+                    for f in rf:
+                        f.feed(bonus)
+                row["pending_bonus"] = bonus
+
     # -- round orchestration -----------------------------------------------
 
     def step_batch(self, active, settings_map, tokenizer, seq_ids_map, ban_map=None,
@@ -1128,6 +1200,23 @@ class MTPMPBatchDriver:
             if cache.seq_lens[r] != row["expected_pos"]:
                 self._recommit_row(r, cache.seq_lens[r], row,
                                    settings_map.get(r), tokenizer, seq_ids_map.get(r))
+
+        # Reasoning-budget forcing window: these rows commit one forced token
+        # (closer tag / budget message) via a solo decode forward this round and
+        # sit out the batched verify. Mixed batches keep verifying the other rows.
+        _force = [r for r in rows if self.rows[r].get("forcing")]
+        if _force:
+            self._force_round(_force, settings_map, tokenizer, seq_ids_map, filter_map)
+            rows = [r for r in rows if r not in _force]
+            if not rows:
+                self.mtp_rounds += 1
+                self.mtp_emitted += sum(len(self.rows[r]["pending"]) for r in _force)
+                if hasattr(self.drafter, "observe_tokens"):
+                    self.drafter.observe_tokens(torch.tensor(
+                        [t for r in _force for t in self.rows[r]["pending"]],
+                        dtype=torch.long))
+                self.t_round += self._time.perf_counter() - _t0
+                return
 
         pos = [cache.seq_lens[r] for r in rows]
 
@@ -1439,9 +1528,29 @@ class MTPMPBatchDriver:
                     for f in row_filters:
                         f.feed(bonus_id)
 
+            # Reasoning budget (batch path): observe the decided emission sequence
+            # in order; when the thought cap arms forcing, truncate the burst to
+            # the tokens before the cap and hand the row to the forced-decode
+            # branch (closer/message committed one per round, KV exact). A dropped
+            # bonus was never KV-committed; dropped drafts are rewound below.
+            _b = row.get("budget")
+            if _b is not None and _b.enabled and not _b.spent and not _b.forcing:
+                _emit = d[:m_acc] + [bonus_id]
+                _cut = len(_emit)
+                for _i, _t in enumerate(_emit):
+                    _b.observe(_t)
+                    if _b.forcing:
+                        _cut = _i
+                        break
+                if _cut < len(_emit):
+                    m_acc, bonus_id, last_state = self._budget_truncate(
+                        row, bi, d, m_acc, _cut, vstates,
+                        filter_map.get(r) if filter_map else None)
+                    row["forcing"] = True
+
             rewind = p + m_acc + 1
             new_lens[r] = rewind
-            row["pending"] = d[:m_acc] + [bonus_id]
+            row["pending"] = d[:m_acc] + ([bonus_id] if bonus_id is not None else [])
             if _dbg_tokens_on():
                 with torch.no_grad():
                     _rows = vl[:W]
@@ -1482,7 +1591,7 @@ class MTPMPBatchDriver:
         pg.mtp_set_seq_lens(new_lens)
         self.t_rewind += self._time.perf_counter() - _t
         self.mtp_rounds += 1
-        self.mtp_emitted += sum(len(self.rows[r]["pending"]) for r in rows)
+        self.mtp_emitted += sum(len(self.rows[r]["pending"]) for r in rows + _force)
         self.t_round += self._time.perf_counter() - _t0
         # Acceptance-gated bypass bookkeeping (per-round accepted drafts / row).
         if self._bypass_enabled and self.W > 0:
@@ -1514,7 +1623,8 @@ class MTPMPBatchDriver:
         # bonus) in ONE observation -- the scalar driver's per-round observe, batched.
         if hasattr(self.drafter, "observe_tokens"):
             self.drafter.observe_tokens(torch.tensor(
-                [t for r in rows for t in self.rows[r]["pending"]], dtype=torch.long))
+                [t for r in rows + _force for t in self.rows[r]["pending"]],
+                dtype=torch.long))
         if self.mtp_rounds % 50 == 0:
             r = self.mtp_rounds
             agree = (self.draft_agree_sum / self.draft_agree_n

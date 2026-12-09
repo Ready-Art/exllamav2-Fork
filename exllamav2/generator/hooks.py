@@ -76,17 +76,11 @@ class ExLlamaV2ReasoningBudget:
             self.in_reasoning = False
         return torch.tensor([[tid]], dtype = torch.long, device = device)
 
-    def apply(self, token: torch.Tensor) -> torch.Tensor:
-        """Return the token to accept, overriding it while forcing the closer."""
-        if not self.enabled:
-            return token
-
-        if self.force_pos < len(self.force_ids):
-            return self._next_forced(token.device)
-        if self.spent:
-            return token
-
-        tid = int(token.view(-1)[0])
+    def _observe(self, tid: int):
+        """Track thought-channel tokens and ARM forcing at the cap (prepare the
+        closer/message id queue) without consuming any forced id. Shared by
+        apply() (scalar: consumes immediately) and observe() (batch: the driver
+        commits forced ids one per round)."""
         self.tail.append(tid)
         if len(self.tail) > 32:
             del self.tail[0]
@@ -99,7 +93,7 @@ class ExLlamaV2ReasoningBudget:
                 self.in_reasoning = True
                 self.count = 0
                 self.tail = [tid]
-            return token
+            return
 
         self.count += 1
         window = self.tokenizer.decode(torch.tensor(self.tail, dtype=torch.long), decode_special_tokens=True)
@@ -107,11 +101,32 @@ class ExLlamaV2ReasoningBudget:
             # Model closed the channel itself -- the budget no longer applies.
             self.in_reasoning = False
             self.spent = True
-            return token
+            return
         if self.count >= self.budget:
             self._prepare_force()
-            if self.force_ids:
-                return self._next_forced(token.device)
-            self.spent = True
-            self.in_reasoning = False
+            if not self.force_ids:
+                self.spent = True
+                self.in_reasoning = False
+
+    def observe(self, token):
+        """Batch-driver observer: track the token and arm forcing at the cap, but
+        do NOT consume forced ids -- the driver commits them one per round via
+        solo decode forwards. Returns nothing; query `forcing` afterwards."""
+        if not self.enabled or self.spent or self.force_pos < len(self.force_ids):
+            return
+        self._observe(int(token.view(-1)[0]) if hasattr(token, "view") else int(token))
+
+    def apply(self, token: torch.Tensor) -> torch.Tensor:
+        """Return the token to accept, overriding it while forcing the closer."""
+        if not self.enabled:
+            return token
+
+        if self.force_pos < len(self.force_ids):
+            return self._next_forced(token.device)
+        if self.spent:
+            return token
+
+        self._observe(int(token.view(-1)[0]))
+        if self.force_pos < len(self.force_ids):
+            return self._next_forced(token.device)
         return token
