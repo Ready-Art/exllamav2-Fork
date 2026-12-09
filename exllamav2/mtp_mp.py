@@ -1537,10 +1537,11 @@ class MTPMPBatchDriver:
             if _b is not None and _b.enabled and not _b.spent and not _b.forcing:
                 _emit = d[:m_acc] + [bonus_id]
                 _cut = len(_emit)
-                for _i, _t in enumerate(_emit):
-                    _b.observe(_t)
+                # NB: do NOT name these _t/_i -- _t is the round's accept timer.
+                for _oi, _ot in enumerate(_emit):
+                    _b.observe(_ot)
                     if _b.forcing:
-                        _cut = _i
+                        _cut = _oi
                         break
                 if _cut < len(_emit):
                     m_acc, bonus_id, last_state = self._budget_truncate(
