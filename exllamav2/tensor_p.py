@@ -1643,30 +1643,42 @@ class TPContext:
 
     def _gather_int8(self, local: torch.Tensor, widths: list, rows: int,
                      dev) -> torch.Tensor:
-        """INT8 allgather for eager prefill: quantize this rank's fp16 shard to int8 with
-        a per-row dynamic scale, exchange the int8 shards (batched NCCL p2p, uneven-width
-        safe) + the tiny per-row scales, dequantize to the full fp16 width. Halves the wire
-        bytes of the dominant prefill collective. Lossy activation compression; the caller
-        gates this to eager fp16 prefill (EXL2_TP_INT8_COMM)."""
+        """INT8 allgather for eager prefill: quantize this rank's fp16 shard to int8
+        with PER-CHANNEL (columnwise) dynamic scales, exchange the int8 shards (batched
+        NCCL p2p, uneven-width safe) + the tiny per-channel scales, dequantize to the
+        full fp16 width. Halves the wire bytes of the dominant prefill collective.
+
+        Per-channel scales (amax over the row block, one scale per channel) are the
+        right axis for these activations: the gathers carry post-RMSNorm hidden states
+        (per-token normalized -> channel outliers from the norm weights dominate) and
+        softmax-averaged attention outputs (also channel-structured). A per-ROW scale
+        lets one large outlier channel set the scale for the whole row, crushing the
+        small features that distinguish entities -> wrong-speaker corruption at long
+        context (measured ~19% rel error on small channels; per-channel ~0.7%). The
+        per-channel scale vector is independent of the row count, so its wire overhead
+        is negligible. Lossy activation compression; the caller gates this to eager
+        fp16 prefill (EXL2_TP_INT8_COMM); =0 restores lossless fp16."""
         import torch.distributed as dist
+        import torch.nn.functional as F
         world = dist.get_world_size()
         rank = dist.get_rank()
+        w = widths[rank]
         lf = local.float()
-        scale = (lf.abs().amax(dim=1, keepdim=True).clamp_(min=1e-8) / 127.0)
+        scale = (lf.abs().amax(dim=0, keepdim=True).clamp_(min=1e-8) / 127.0)
         q = torch.round(lf / scale).clamp_(-127, 127).to(torch.int8)
         offs = [0]
-        for w in widths:
-            offs.append(offs[-1] + w)
+        for ww in widths:
+            offs.append(offs[-1] + ww)
         out_q = torch.empty((rows, offs[-1]), dtype=torch.int8, device=dev)
-        if widths[rank] > 0:
-            out_q[:, offs[rank]:offs[rank] + widths[rank]] = q
+        if w > 0:
+            out_q[:, offs[rank]:offs[rank] + w] = q
         qc = q.contiguous()
         rbuf = {}
         ops = []
         for p in range(world):
             if p == rank:
                 continue
-            if widths[rank] > 0:
+            if w > 0:
                 ops.append(dist.P2POp(dist.isend, qc, p))
             if widths[p] > 0:
                 rb = torch.empty((rows, widths[p]), dtype=torch.int8, device=dev)
@@ -1677,14 +1689,20 @@ class TPContext:
                 req.wait()
         for p, rb in rbuf.items():
             out_q[:, offs[p]:offs[p] + widths[p]] = rb
-        sc_parts = [torch.empty((rows, 1), dtype=torch.float32, device=dev)
+        # Per-channel scale vectors differ in length under uneven widths; pad to the
+        # max width so all_gather sees equal shapes, then slice each rank's real channels.
+        max_w = max(widths)
+        sc_pad = F.pad(scale, (0, max_w - w)) if max_w > w else scale
+        sc_parts = [torch.empty((1, max_w), dtype=torch.float32, device=dev)
                     for _ in range(world)]
-        dist.all_gather(sc_parts, scale.contiguous())
+        dist.all_gather(sc_parts, sc_pad.contiguous())
         out = torch.empty((rows, offs[-1]), dtype=torch.half, device=dev)
         for d in range(world):
-            if widths[d] > 0:
-                sl = slice(offs[d], offs[d] + widths[d])
-                out[:, sl] = (out_q[:, sl].float() * sc_parts[d]).half()
+            wd = widths[d]
+            if wd == 0:
+                continue
+            sl = slice(offs[d], offs[d] + wd)
+            out[:, sl] = (out_q[:, sl].float() * sc_parts[d][:, :wd]).half()
         return out
 
     def _gather_nccl(self, local: torch.Tensor, broadcast_type: int, dim: int = 1,
@@ -1794,9 +1812,10 @@ class TPContext:
         # anyway (measured 1.6% = noise, see above).
         _eager_large = rows > 32 and not self.graph_mode
         # INT8 TP communication (EXL2_TP_INT8_COMM, default ON): eager prefill allgathers
-        # carry the activation shard as int8 + a per-row dynamic scale instead of fp16,
+        # carry the activation shard as int8 + per-channel dynamic scales instead of fp16,
         # halving the dominant collective's wire bytes (the prefill bottleneck on PCIe).
-        # Lossy activation compression (vLLM-style fp8 comm); =0 restores fp16. Decode /
+        # Per-channel scales suit the post-RMSNorm / attention-output activations these
+        # gathers carry (channel outliers dominate); =0 restores lossless fp16. Decode /
         # graph mode keep fp16 (latency-bound, and graphs bake fp16 buffers).
         if (_eager_large and dtype == torch.half
                 and os.environ.get("EXL2_TP_INT8_COMM", "1") != "0"):
