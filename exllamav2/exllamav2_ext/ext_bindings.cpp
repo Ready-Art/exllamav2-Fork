@@ -28,6 +28,7 @@
 #include "ext_gdn.h"
 
 #include "cuda/cache.cuh"
+#include "cuda/exl25_transform.cuh"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
@@ -103,6 +104,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         py::arg("pre_transformed") = false);
     m.def("exl25_transform", &exl25_transform, "exl25_transform",
         py::arg("a"), py::arg("out"), py::arg("awq_scale"), py::arg("had_k"));
+    m.def("exl25_tc_enable", &exl25_tc_enable, "exl25_tc_enable (EXL2_EXL25_TC gate override for A/B harness)");
     m.def("matrix_fp16_to_q4", &matrix_fp16_to_q4, "matrix_fp16_to_q4");
     m.def("matrix_q4_to_fp16", &matrix_q4_to_fp16, "matrix_q4_to_fp16");
     m.def("make_group_map", &make_group_map, "make_group_map");

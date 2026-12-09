@@ -119,8 +119,12 @@ __global__ void exl25_gemm_kernel
     const int r_weights_stride
 )
 {
-    // Per-bit chunk geometry (mirrors the legacy lane loops)
-    constexpr int chunk_k = (bits == 2) ? 16 : 32;                       // k per outer iteration
+    // Per-bit chunk geometry (mirrors the legacy lane loops). Every bit-width covers
+    // jn*wj = 32 k per outer iteration (2-bit: 2 packed rows x 16 k) -- k must advance
+    // 32, not 16: the old chunk_k=16 for bits==2 misaligned weights vs activations from
+    // iteration 2 on and read past end_k (legacy kernel + reconstruct both step 16 k
+    // per SINGLE packed row; the fast lane consumes jn=2 rows per iteration).
+    constexpr int chunk_k = 32;                                          // k per outer iteration
     constexpr int jn      = (bits == 8 || bits == 4) ? 4 : (bits == 6 || bits == 2) ? 2 : 1;
     constexpr int wj      = (bits == 8 || bits == 4) ? 8 : (bits == 6 || bits == 2) ? 16 : 32;
     constexpr int rows_j  = wj * bits / 32;                              // packed rows per j

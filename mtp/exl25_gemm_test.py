@@ -297,6 +297,126 @@ def _dq_ref(handle, k, n):
     return dq
 
 
+# ---- tensor-core dot (EXL2_EXL25_TC) gates ----
+# In-process A/B via ext_c.exl25_tc_enable: same packed weights, same activations,
+# gate toggled between measurements (same-session A/B, no cross-process drift).
+
+def cmd_tc_parity():
+    """TC vs hfma2 vs fp32 stored-space reference. bits {2,3,4,5,6,8} (incl. the
+    2-bit chunk_k geometry fix), m {1..16}, had/awq on/off, gs {32,64,128,256}.
+    NOTE: the K-split half2 atomicAdd output makes even hfma2-vs-hfma2 runs differ
+    in last-bit rounding (add order varies) -- bit-identity is NOT a valid gate;
+    m < 16 (TC unrouted) is gated on rel_l2 like everything else. gs=256 is plain
+    only: the loader rejects had/awq with gs > 128 by design."""
+    global handle_n
+    ok = True
+    configs = []
+    for name in ("gate/up", "k/v"):
+        for bits in (2, 3, 4, 5, 6, 8):
+            for had, awq in ((0, False), (128, True)):
+                configs.append((name, bits, had, awq, 128))
+    for gs in (32, 64):
+        configs.append(("gate/up", 4, 128, True, gs))
+        configs.append(("k/v", 6, 0, False, gs))
+    configs.append(("gate/up", 4, 0, False, 256))
+    configs.append(("k/v", 6, 0, False, 256))
+    for name, bits, had, awq, gs in configs:
+        k, n = SHAPES[name]
+        handle_n[0] = n
+        w = make_weights(k, n)
+        packed = quantize_tensor(w, make_cal(k), bits, gs=gs, had=had, awq=awq)
+        handle, wd, temp_dq = load_handle(packed, k, n)
+        dq = torch.empty(k, n, dtype=torch.half, device=DEV)
+        ext_c.reconstruct(handle, dq)
+        gate = max(0.002, 2.5e-7 * k)
+        cfg_ok = True
+        for m in (1, 2, 3, 4, 5, 8, 12, 16):
+            x = make_cal(k, rows=m, seed=100 + m)
+            ref = (transform_x(x, wd).float() @ dq.float()).half()
+            ext_c.exl25_tc_enable(0)
+            y_h = gemm(x, handle, force_cuda=True)
+            ext_c.exl25_tc_enable(1)
+            y_t = gemm(x, handle, force_cuda=True)
+            e_h, e_t, e_ab = rel_l2(y_h, ref), rel_l2(y_t, ref), rel_l2(y_t, y_h)
+            bad = e_h > gate or e_t > gate or e_ab > gate
+            if bad:
+                print(f"  FAIL {name} {bits}b gs={gs} had={had} awq={awq} m={m}: "
+                      f"hfma2={e_h:.6f} tc={e_t:.6f} ab={e_ab:.6f} (gate {gate:.4f})")
+                ok = cfg_ok = False
+        print(f"  {name:8s} {bits}b gs={gs:3d} had={had:3d} awq={int(awq)}: {'PASS' if cfg_ok else 'FAIL'}")
+        ext_c.free_q_matrix(handle)
+        del dq, temp_dq
+        torch.cuda.empty_cache()
+    print("TC PARITY:", "ALL PASS" if ok else "FAILURES")
+    return ok
+
+
+def cmd_tc_speed():
+    print("TC A/B: hfma2 vs tensor-core dot, SAME weights/activations, interleaved (ms):")
+    for name in ("gate/up", "down", "o", "q", "k/v"):
+        k, n = SHAPES[name]
+        for bits in (4, 6):
+            for had, awq in ((0, False), (128, True)):
+                handle_n[0] = n
+                w = make_weights(k, n)
+                packed = quantize_tensor(w, make_cal(k), bits, had=had, awq=awq)
+                handle, wd, temp_dq = load_handle(packed, k, n)
+                for m in (1, 4, 8, 16):
+                    x = make_cal(k, rows=m, seed=5).half()
+                    out = torch.empty(m, n, dtype=torch.half, device=DEV)
+                    def run(): ext_c.gemm_half_q_half(x, handle, out, True)
+                    ext_c.exl25_tc_enable(0); t_h = bench_ms(run)
+                    ext_c.exl25_tc_enable(1); t_t = bench_ms(run)
+                    ext_c.exl25_tc_enable(0); t_h2 = bench_ms(run)
+                    drift = abs(t_h2 - t_h) / t_h
+                    print(f"  {name:8s} {bits}b had={had:3d} awq={int(awq)} m={m:2d}: "
+                          f"hfma2 {t_h:.3f}/{t_h2:.3f} ms  tc {t_t:.3f} ms  "
+                          f"speedup {t_h / t_t:.2f}x  drift {drift * 100:.1f}%")
+                ext_c.free_q_matrix(handle)
+                del temp_dq
+                torch.cuda.empty_cache()
+
+
+def cmd_tc_graph():
+    """Capture/replay with TC ON + mutated inputs. Covers kn=128 (had+awq) and
+    kn=256 (gs=256 plain -> >48KB dynamic smem opt-in set during eager warmup,
+    before capture; had/awq with gs>128 is loader-invalid by design)."""
+    global handle_n
+    ok = True
+    for (name, bits, gs, had, awq) in (("gate/up", 6, 128, 128, True), ("k/v", 4, 256, 0, False)):
+        k, n = SHAPES[name]
+        handle_n[0] = n
+        w = make_weights(k, n)
+        packed = quantize_tensor(w, make_cal(k), bits, gs=gs, had=had, awq=awq)
+        handle, wd, temp_dq = load_handle(packed, k, n)
+        dq = torch.empty(k, n, dtype=torch.half, device=DEV)
+        ext_c.reconstruct(handle, dq)
+        ext_c.exl25_tc_enable(1)
+        for m in (4, 16):
+            x = make_cal(k, rows=m, seed=9).half()
+            out = torch.empty(m, n, dtype=torch.half, device=DEV)
+            for _ in range(3): ext_c.gemm_half_q_half(x, handle, out, True)
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                ext_c.gemm_half_q_half(x, handle, out, True)
+            for trial in range(3):
+                x.copy_(make_cal(k, rows=m, seed=200 + trial))
+                g.replay()
+                torch.cuda.synchronize()
+                ref = (transform_x(x, wd).float() @ dq.float()).half()
+                e = rel_l2(out, ref)
+                if e > 0.002:
+                    print(f"  FAIL tc-graph {name} {bits}b gs={gs} m={m} trial={trial}: rel_l2={e:.6f}")
+                    ok = False
+            print(f"  tc-graph {name} {bits}b gs={gs} m={m}: {'PASS' if ok else 'FAIL'}")
+        ext_c.free_q_matrix(handle)
+        del dq, temp_dq
+        torch.cuda.empty_cache()
+    print("TC GRAPH:", "ALL PASS" if ok else "FAILURES")
+    return ok
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "all"
     torch.cuda.init()
@@ -307,6 +427,9 @@ if __name__ == "__main__":
     if cmd in ("quality", "all"): cmd_quality()
     if cmd in ("speed", "all"): cmd_speed()
     if cmd in ("graph", "all"): results.append(cmd_graph())
-    if cmd == "all":
+    if cmd in ("tc_parity", "tc_all"): results.append(cmd_tc_parity())
+    if cmd in ("tc_speed", "tc_all"): cmd_tc_speed()
+    if cmd in ("tc_graph", "tc_all"): results.append(cmd_tc_graph())
+    if cmd in ("all", "tc_all"):
         print("OVERALL:", "PASS" if all(results) else "FAIL")
         sys.exit(0 if all(results) else 1)

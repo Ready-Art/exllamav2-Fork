@@ -72,6 +72,8 @@ setup_kwargs = (
                     "exllamav2/exllamav2_ext/cuda/exl25_gemm.cu",
                     "exllamav2/exllamav2_ext/cuda/exl25_gemm_a.cu",
                     "exllamav2/exllamav2_ext/cuda/exl25_gemm_b.cu",
+                    "exllamav2/exllamav2_ext/cuda/exl25_gemm_tc_a.cu",
+                    "exllamav2/exllamav2_ext/cuda/exl25_gemm_tc_b.cu",
                     "exllamav2/exllamav2_ext/cuda/rms_norm.cu",
                     "exllamav2/exllamav2_ext/cuda/head_norm.cu",
                     "exllamav2/exllamav2_ext/cuda/layer_norm.cu",

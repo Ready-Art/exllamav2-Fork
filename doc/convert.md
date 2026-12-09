@@ -262,6 +262,9 @@ a tensor converted without it is classic mixed-bpw EXL2 and runs unchanged on th
 kernel. Both kinds can coexist in one model, and any model-wide BPW remains achievable.
 Hadamard/AWQ tensors always use the fast path (the loader rejects them elsewhere);
 `EXL2_EXL25=0` is an A/B kill switch that only affects plain uniform tensors.
+At `m ≥ 16` the fast path's dot runs on tensor cores (dequant → fp16 smem tiles →
+`mma.m16n8k16`, fp32 accumulation; default ON, `EXL2_EXL25_TC=0` reverts to the
+CUDA-core `hfma2` dot). Smaller `m` keeps `hfma2` — measured faster there on sm86.
 
 - **-x25u / --exl25_uniform_bits *int***: Quantize every linear at a single bit-width
   (2/3/4/5/6/8) with uniform groups — the EXL2.5 fast lane. 0/absent = classic EXL2 mixed-bit.

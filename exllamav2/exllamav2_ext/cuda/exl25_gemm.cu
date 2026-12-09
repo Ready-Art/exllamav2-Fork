@@ -1,6 +1,7 @@
 // EXL2.5 fast-lane dispatch + activation transform (reconstruct/cuBLAS path).
 
 #include "exl25_gemm.cuh"
+#include "exl25_gemm_tc.cuh"
 #include "exl25_transform.cuh"
 #include "q_matrix.cuh"
 #include "util.cuh"
@@ -8,6 +9,49 @@
 
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
+
+// EXL2.5 tensor-core dot gate (EXL2_EXL25_TC, default ON per user directive
+// 2026-12-09; =0 kill switch restores the hfma2 lane). m >= 16 ONLY: same-session
+// A/B on sm86 @200W measured TC 0.3-0.7x at m=4 and ~coin-flip at m=8 (the MMA's
+// fixed 16-row M-tile + B-tile smem stores cost more than an exact-m hfma2 dot),
+// but 1.2-1.6x at m=16 on the large projections. m < 16 stays on the hfma2 lane.
+// exl25_tc_enable overrides for in-process A/B; env initializes on first dispatch.
+static int exl25_tc_state = -1;
+
+void exl25_tc_enable(int v) { exl25_tc_state = v ? 1 : 0; }
+
+static inline int exl25_tc_gate()
+{
+    if (exl25_tc_state < 0)
+    {
+        const char* e = getenv("EXL2_EXL25_TC");
+        exl25_tc_state = (e && atoi(e) == 0) ? 0 : 1;
+    }
+    return exl25_tc_state;
+}
+
+// kn=256 TC kernels need >48KB dynamic smem (sm86 opt-in). Set once per kernel at
+// first dispatch -- load-time warmup is eager, so the attribute is in place before
+// any graph capture; the call itself is host-side immediate (not a stream op).
+static bool exl25_tc_ensure_smem(fp_exl25_gemm_kernel kernel, int bytes)
+{
+    if (bytes <= 48 * 1024) return true;
+    static std::mutex mu;
+    static std::unordered_set<const void*> done;
+    std::lock_guard<std::mutex> lock(mu);
+    const void* kptr = (const void*) kernel;
+    if (done.count(kptr)) return true;
+    cudaError_t err = cudaFuncSetAttribute(kptr, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    if (err != cudaSuccess)
+    {
+        fprintf(stderr, " ## EXL2.5 TC smem attribute failed (%d B): %s -- falling back to hfma2 lane\n",
+                bytes, cudaGetErrorString(err));
+        return false;
+    }
+    done.insert(kptr);
+    return true;
+}
 
 // Eligibility: returns the k-block size to use, or 0 to fall back to the legacy EXL2
 // kernel (uniform tensors keep q_groups/q_group_map, so the legacy path stays correct).
@@ -66,7 +110,18 @@ void exl25_gemm_cuda_part
     bool pre_tf
 )
 {
-    fp_exl25_gemm_kernel kernel = pick_exl25_kernel(b->exl25_bits, m_count, kn, r_weights != NULL, mul_r_weights);
+    fp_exl25_gemm_kernel kernel = NULL;
+    int dyn_smem = 0;
+    if (exl25_tc_gate() && m_count >= 16)
+    {
+        kernel = pick_exl25_tc_kernel(b->exl25_bits, m_count, kn, r_weights != NULL, mul_r_weights, &dyn_smem);
+        if (kernel && !exl25_tc_ensure_smem(kernel, dyn_smem)) kernel = NULL;
+    }
+    if (!kernel)
+    {
+        kernel = pick_exl25_kernel(b->exl25_bits, m_count, kn, r_weights != NULL, mul_r_weights);
+        dyn_smem = 0;
+    }
     if (!kernel) return;
 
     dim3 blockDim, gridDim;
@@ -77,7 +132,7 @@ void exl25_gemm_cuda_part
     gridDim.y = DIVIDE(size_m, m_count);
     gridDim.z = DIVIDE(size_k, kn);
 
-    kernel<<<gridDim, blockDim, 0, stream>>>
+    kernel<<<gridDim, blockDim, dyn_smem, stream>>>
     (
         a,
         b->cuda_q_weight,

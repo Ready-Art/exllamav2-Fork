@@ -29,6 +29,9 @@ void exl25_gemm_cuda_part
     bool pre_tf = false
 );
 
+// EXL2_EXL25_TC gate override (test/A-B harness; env initializes the default-ON state)
+void exl25_tc_enable(int v);
+
 half* exl25_get_scratch(int device, size_t numel);
 
 void exl25_transform_a

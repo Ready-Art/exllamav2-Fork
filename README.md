@@ -369,6 +369,15 @@ Spelled out:
 - `EXL2_EXL25=0` is an A/B kill switch: it serves **plain uniform** tensors with the legacy kernel
   (same weights, slower) so you can measure the speedup. Hadamard/AWQ tensors are exempt — they
   always use the fast path, because the legacy kernel cannot produce correct results for them.
+- **Tensor-core dot (default ON).** For 16-row batches (`m ≥ 16` — B=4 MTP verify windows,
+  batched decode, 16-row prefill tails) the fast path dequantizes weights into fp16
+  shared-memory tiles and runs the matmul on tensor-core MMA (`mma.m16n8k16`, fp32
+  accumulation) instead of CUDA-core `hfma2` partials — measured 1.2–1.6× per GEMM on the
+  large projections (sm86, 200 W). Same format, same Hadamard/AWQ transforms, same output
+  contract — only the dot changes. Smaller batches keep the original `hfma2` lane: the MMA's
+  fixed 16-row tile costs more than an exact-`m` `hfma2` dot below 16 rows (measured 0.3–0.7×
+  at `m = 4`), and single-row decode is bandwidth-bound anyway. `EXL2_EXL25_TC=0` is the A/B
+  kill switch back to the `hfma2` dot at every `m`.
 
 ### Hadamard requires an fp16 head (HB16)
 
