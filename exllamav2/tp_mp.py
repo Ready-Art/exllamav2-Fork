@@ -406,6 +406,14 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 # last_id_only, preprocess_only).
                 result = _worker_forward_row(ctx, *args)
                 conn.send(("ok", result))
+            elif cmd == "forward-prefill-batch":
+                # Eager BATCHED PREFILL across B>1 rows: (input_ids, seq_lens,
+                # window_begs, row_map, return_row_states, preprocess_only, last_id_only).
+                # BUG 114 same-stream contract: gather_residual shares cached collective
+                # buffers; run on the compute/TP stream like forward-batch.
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    result = _worker_forward_prefill_batch(ctx, *args)
+                conn.send(("ok", result))
             elif cmd == "forward-state-row":
                 # Solo decode-shaped forward on one row returning (logits, last_state):
                 # (row, input_ids, last_id_only). MTP heal / recommit fallback.
@@ -1960,6 +1968,28 @@ def _worker_forward_row(ctx, row, input_ids, last_id_only, preprocess_only):
     if ctx["rank"] != 0:
         return None
     return r
+
+
+def _worker_forward_prefill_batch(ctx, input_ids, seq_lens, window_begs, row_map,
+                                  return_row_states, preprocess_only, last_id_only):
+    """Eager batched prefill on this rank over the full multi-row cache. Adopt the
+    master's per-row bookkeeping, then run the same deterministic ring prep + eager
+    module loop every rank runs (lockstep collectives). Only rank 0 returns results."""
+    model = ctx["model"]
+    cache = ctx["cache"]
+    dev = ctx["device"]
+    if input_ids.device.index != dev:
+        input_ids = input_ids.to(dev)
+    for b, r in enumerate(row_map):
+        cache.seq_lens[r] = seq_lens[b]
+        cache.window_begs[r] = window_begs[b]
+    out = model.forward_prefill_batch(
+        input_ids, cache, seq_lens, window_begs, row_map,
+        return_row_states = return_row_states,
+        preprocess_only = preprocess_only, last_id_only = last_id_only)
+    if ctx["rank"] != 0:
+        return None
+    return out
 
 
 def _worker_forward_state_row(ctx, row, input_ids, last_id_only):
@@ -3928,6 +3958,31 @@ class TPProcessGroup:
         for device, w in sorted(self.workers.items()):
             w.recv()
 
+    def prefill_staging_begin_batch(self, needed):
+        """Whole-cache (batch-width) fp16 staging for BATCHED PREFILL: allocate
+        key_states[i]/value_states[i] at (batch_size, depth) for every quantized layer
+        so the batched attention reads a populated full-cache KV (the per-row lazy
+        staging used by serial prefill leaves key_states[i] None at B>1)."""
+        if not (getattr(self.cache, "int8_primary", False)
+                or getattr(self.cache, "swa_quant", False)):
+            return
+        for device, w in sorted(self.workers.items()):
+            w.send("i8-stage-begin", (None, needed))
+        self.cache.begin_prefill_staging(needed, row=None)
+        for device, w in sorted(self.workers.items()):
+            w.recv()
+
+    def prefill_staging_end_batch(self):
+        """Free the whole-cache batched staging (row=None)."""
+        if not (getattr(self.cache, "int8_primary", False)
+                or getattr(self.cache, "swa_quant", False)):
+            return
+        for device, w in sorted(self.workers.items()):
+            w.send("i8-stage-end", (None,))
+        self.cache.end_prefill_staging(row=None)
+        for device, w in sorted(self.workers.items()):
+            w.recv()
+
     def prefill_staging_end(self, row):
         """Close the row's fp16 staging (frees the full-depth fp16 buffers once
         no row is prefilling). Safe to call when staging was never opened."""
@@ -3948,6 +4003,27 @@ class TPProcessGroup:
             w.send("forward-row", (row, input_ids, last_id_only, preprocess_only))
         out = _worker_forward_row(self.master_ctx, row, input_ids, last_id_only,
                                   preprocess_only)
+        for device, w in sorted(self.workers.items()):
+            w.recv()
+        return out
+
+    def forward_prefill_batch(self, input_ids, seq_lens, window_begs, row_map,
+                              return_row_states = False, preprocess_only = False,
+                              last_id_only = True):
+        """Eager BATCHED PREFILL across B>1 cache rows (master + workers lockstep).
+        input_ids (B, q_len); per-row seq_lens/window_begs/row_map. Each rank runs the
+        same deterministic per-row SWA ring prep + eager module loop, so collectives
+        stay in lockstep. Returns the master's logits (or (logits, row_states)); workers
+        return None. The caller owns per-row bookkeeping; read cache.window_begs[r] /
+        seq_lens[r] after the call for the ring-shifted origins. Open per-row fp16
+        staging (prefill_staging_begin) before the chunk loop, close after."""
+        args = (input_ids, list(seq_lens), list(window_begs), list(row_map),
+                return_row_states, preprocess_only, last_id_only)
+        for device, w in sorted(self.workers.items()):
+            w.send("forward-prefill-batch", args)
+        with torch.cuda.stream(_compute_stream(self.master_ctx["device"])):
+            out = _worker_forward_prefill_batch(self.master_ctx, *args)
+            torch.cuda.current_stream().synchronize()
         for device, w in sorted(self.workers.items()):
             w.recv()
         return out

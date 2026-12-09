@@ -2309,6 +2309,114 @@ class ExLlamaV2:
             return logits, torch.cat(state_rows, dim = 0)
         return logits
 
+    @torch.inference_mode()
+    def forward_prefill_batch(self, input_ids, cache, seq_lens, window_begs, row_map,
+                              return_row_states = False, preprocess_only = False,
+                              last_id_only = True, abort_event = None):
+        """Eager BATCHED PREFILL: prefill B>1 independent cache rows together in one
+        forward (vLLM-style), each row b at its own position seq_lens[b] / SWA ring
+        origin window_begs[b] / cache row row_map[b]. The GEMM + seqpar collectives run
+        on the flattened B*q_len rows (amortized overhead, bigger matrices); attention
+        is per-row exact (attn._attn_batch_prefill over each row's own KV prefix).
+
+        Mirrors forward_tp_batch's per-row SWA ring prep but runs the module loop EAGERLY
+        (no graph capture) at large q_len. Does NOT advance per-row bookkeeping: the
+        caller (scheduler) owns seq_lens/window_begs, exactly as forward_tp_batch leaves
+        them. MP-only; B==1 callers should use the serial row path instead.
+        """
+        B, q_len = input_ids.shape
+        assert B == len(seq_lens) == len(window_begs) == len(row_map)
+        ctx = self.tp_context
+        seq_lens = list(seq_lens)
+        window_begs = list(window_begs)
+        row_map = list(row_map)
+
+        # Per-row SWA ring prep/shift (forward_tp_batch protocol, full ring for large
+        # q_len -- no decode fill cap). Deterministic per rank -> lockstep collectives.
+        _swa_p = self._swa_ring_params(cache)
+        if _swa_p is not None:
+            _ring, _page, _swa = _swa_p
+            for b in range(B):
+                r = row_map[b]
+                _cpos = seq_lens[b] - window_begs[b]
+                _overflow = _cpos + q_len - _ring
+                if _overflow > 0:
+                    _shift = ((_overflow + _page - 1) // _page) * _page
+                    assert 0 < _shift <= _ring, \
+                        f"forward_prefill_batch: bad SWA ring shift {_shift} (ring {_ring})"
+                    if _shift < _ring:
+                        for _li in range(len(_swa)):
+                            if _swa[_li]:
+                                cache.shift_ring_row(_li, r, _shift)
+                    window_begs[b] += _shift
+                    cache.window_begs[r] = window_begs[b]
+
+        attn_params = ExLlamaV2Attention.Params(B, q_len, seq_lens[0], None, None)
+        attn_params.batch_seq_lens = list(seq_lens)
+        attn_params.batch_window_begs = list(window_begs)
+        attn_params.batch_row_map = list(row_map)
+
+        # Device-side per-row positions for RoPE + KV write (read by the eager _bsl
+        # attention branch via pos_tp / ring_pos_tp / row_map_tp).
+        ctx.set_pos(list(seq_lens))
+        ctx.set_ring_pos([p - wb for p, wb in zip(seq_lens, window_begs)])
+        ctx.set_row_map(list(row_map))
+        for _pl in ctx.past_len_tp.values():
+            ctx.fill_tp(_pl, list(seq_lens))
+        self._stage_tp_lora_masks(cache, B, q_len, row_map = list(row_map))
+        _loras = getattr(self, "_tp_loras", None) or None
+
+        r = {}
+        device = self.modules[0].device_idx
+        set_device_streams()
+
+        # Embedding (host) -> dev0 -> local seqpar shard.
+        x = self.modules[0].forward(input_ids, cache = cache, attn_params = attn_params,
+                                    past_len = seq_lens[0], loras = _loras)
+        if x.device.type == "cpu":
+            x = x.to(ctx.device, non_blocking = False)
+        if ctx.seqpar:
+            x = ctx.shard_residual(x)
+
+        for idx, module in enumerate(self.modules):
+            if idx == 0:
+                continue
+            if ctx.seqpar and idx == self.head_layer_idx - 1:
+                x = ctx.gather_residual(x)
+            if return_row_states and idx == self.head_layer_idx - 1:
+                if ctx is not None and x.is_cuda:
+                    torch.cuda.current_stream(x.device).synchronize()
+                r["row_states"] = x.clone()
+            if idx == self.head_layer_idx and last_id_only:
+                x = x.narrow(-2, -1, 1)
+            if abort_event is not None and abort_event.is_set():
+                return None
+            n_device = module.device_idx
+            if n_device is not None and n_device != device and n_device >= 0:
+                x = safe_move_tensor(x, n_device, non_blocking = True)
+            if idx == self.head_layer_idx and not getattr(self, "_tp_has_head", True):
+                break
+            x = module.forward(x, cache = cache, attn_params = attn_params,
+                               past_len = seq_lens[0], loras = _loras)
+            if preprocess_only and idx == self.last_kv_layer_idx:
+                x = None
+                break
+
+        if ctx and x is not None:
+            ctx.wait_streams(x.device.index)
+        if x is not None and x.is_cuda:
+            context = self.get_device_context(x.device.index)
+            torch.cuda.set_stream(context.stream)
+        if x is not None and self.config.final_logit_softcapping:
+            ext_c.softcap_(x, self.config.final_logit_softcapping)
+        if x is not None:
+            head_padding = self.modules[-1].padding
+            if head_padding > 0:
+                x[:, :, -head_padding:] = -65504.
+        if return_row_states:
+            return x, r.get("row_states")
+        return x
+
     def _gdn_graph_ok(self, cache, past_len) -> bool:
         """
         A captured GDN step bakes the steady-state branch. The state reset (pos 0)

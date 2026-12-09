@@ -2575,7 +2575,8 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                             _rmap = attn_params.batch_row_map
                             _wbs = attn_params.batch_window_begs
                             _max_end = 0
-                            _pos_list, _r_list = [], []
+                            _pos_list, _r_list, _ends_list = [], [], []
+                            _bp_stage = q_len > 32 and cache.i8_staging_active()
                             for _bi in range(batch_size):
                                 _r = _rmap[_bi]
                                 if _swa_win:
@@ -2589,11 +2590,23 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                                 if _i8pair_e is not None:
                                     _pos_list.append(_ca_b)
                                     _r_list.append(_r)
+                                    # Batched prefill reads fp16 staging per row
+                                    # (_attn_batch_prefill); fill it alongside the
+                                    # quantized primary. Whole-cache batch staging
+                                    # populates key_states[i] (batch-width); guard None
+                                    # for the per-row lazy path (serial prefill).
+                                    if _bp_stage and k_cache[idx] is not None:
+                                        k_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
+                                            k[idx][_bi:_bi + 1, _drop_b:, :, :])
+                                        v_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
+                                            v[idx][_bi:_bi + 1, _drop_b:, :, :])
+                                        cache.note_i8_fill(_r, _cb_b)
                                 else:
                                     k_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
                                         k[idx][_bi:_bi + 1, _drop_b:, :, :])
                                     v_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
                                         v[idx][_bi:_bi + 1, _drop_b:, :, :])
+                                _ends_list.append(_cb_b)
                                 _max_end = max(_max_end, _cb_b)
                             if _i8pair_e is not None:
                                 _ki, _vi, _ks, _vs = _i8pair_e
@@ -2652,7 +2665,15 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                                                 for _r in attn_params.batch_row_map[:batch_size])
                         else:
                             _stage_active = cache.i8_staging_active()
-                        if (_i8pair_e is not None
+                        if _bsl is not None and q_len > 32:
+                            # BATCHED PREFILL (B>1, large q_len, unequal prefixes):
+                            # per-row attention over each row's own fp16 staging KV
+                            # prefix + chunk (exact, no common-prefix approximation).
+                            attn_output = self._attn_batch_prefill(
+                                q[idx], k_cache[idx], v_cache[idx], dev,
+                                batch_size, q_len, _ends_list, _rmap,
+                                window = _swa_win)
+                        elif (_i8pair_e is not None
                                 and (q_len == 1 or not _stage_active)):
                             # QUANTIZED PRIMARY eager attention: decode (q_len=1) and
                             # verify (q_len>1, no fp16 staging for THESE rows) read the
@@ -3201,6 +3222,35 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         else:
             return hidden_states
 
+
+    def _attn_batch_prefill(self, q, k_cache, v_cache, dev, batch_size, q_len,
+                            ends, row_map, window = 0):
+        """Per-row prefill attention for BATCHED PREFILL (B>1, unequal prefixes).
+
+        Each batch row's query chunk attends to its OWN cache prefix + chunk via the
+        verified single-row ragged prefill kernel (smart_prefill: fa2 ragged / hd512),
+        looped over rows. Unlike the common-prefix verify warmup path, this is exact
+        for rows at different positions: row b reads k_cache[row_map[b], :ends[b]].
+        ``ends[b]`` is the row's KV frontier AFTER this chunk's write (ring-relative
+        for SWA, absolute for full layers). q: (B, q_len, nq, hd); k/v_cache:
+        (cache_rows, depth, nkv, hd) fp16 (prefill staging or fp16 primary).
+        """
+        from exllamav2 import attn_backend
+        outs = []
+        for b in range(batch_size):
+            r = row_map[b]
+            eb = int(ends[b])
+            qb = q[b:b + 1]
+            kb = k_cache[r:r + 1, :eb, :, :]
+            vb = v_cache[r:r + 1, :eb, :, :]
+            ob = attn_backend.smart_prefill(
+                qb, kb, vb,
+                sm_scale = self.scaling,
+                causal = True,
+                window_left = (window - 1) if window else -1,
+            )
+            outs.append(ob)
+        return torch.cat(outs, dim = 0)
 
     def _attn_int8_decode(self, q, dev, batch_size, kv_len_dev, i8pair, row_map = None,
                           window = 0):
