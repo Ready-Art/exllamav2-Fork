@@ -314,7 +314,10 @@ class ExLlamaV2Embedding(ExLlamaV2Module):
                 im = (input_ids >= ie.first_index) & (input_ids < (ie.first_index + ie.length))
                 if im.any():
                     for i in range(input_ids.shape[0]):
-                        idx = input_ids[i][im[i]] - ie.first_index
+                        # idx lives on the rank's device (from input_ids); the embedding
+                        # table is the CPU ref tensor -- index it on its OWN device, then
+                        # move the selected rows to the residual's device.
+                        idx = (input_ids[i][im[i]] - ie.first_index).to(ie.embeddings.device)
                         hidden_states[i][im[i]] = ie.embeddings[idx].to(
                             device = hidden_states.device, dtype = hidden_states.dtype)
 
