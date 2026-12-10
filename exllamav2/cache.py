@@ -876,7 +876,8 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
                     if i in sk and i in sv:
                         self._stage_dequant(i, r, 0, depth, sk[i][0], sv[i][0])
 
-    def begin_prefill_staging(self, needed: int, row: int | None = None):
+    def begin_prefill_staging(self, needed: int, row: int | None = None,
+                              rows: list | None = None):
         """Allocate (or grow) the fp16 prefill staging for the quantized sides and
         fill the prefix [0, current_seq_len) of the prefilled row(s) from the
         primary (continuation prefill). `needed` = past_len + prompt_len (the
@@ -901,6 +902,18 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         # serialized per slot, so this cuts the deep-context transient ~B-fold.
         if row is not None:
             self._begin_prefill_staging_row(row, depth)
+            return
+        # Batched prefill (row=None) with the prefilling rows supplied: reuse the
+        # serial path's PER-ROW lazy staging -- each row's full layers materialize one
+        # at a time on demand in the attention write path (_stage_layer_lazy), exactly
+        # like a serial prefill. The old whole-cache batch-width allocation staged every
+        # full layer for ALL batch rows at once (~num_full_layers * batch_size * depth
+        # fp16), which OOMs deep batched prefills on a tightly-packed TP rig even though
+        # the identical job prefills fine serially. Per-row lazy keeps the transient at
+        # serial levels; SWA rings are restored per row by the same helper.
+        if rows is not None and self._lazy_staging:
+            for _r in rows:
+                self._begin_prefill_staging_row(_r, depth)
             return
         # row=None is the scalar (batch-1 logical) path: row 0, current_seq_len.
         rows = set([0])

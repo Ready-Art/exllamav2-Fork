@@ -2592,14 +2592,27 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                                     _r_list.append(_r)
                                     # Batched prefill reads fp16 staging per row
                                     # (_attn_batch_prefill); fill it alongside the
-                                    # quantized primary. Whole-cache batch staging
-                                    # populates key_states[i] (batch-width); guard None
-                                    # for the per-row lazy path (serial prefill).
-                                    if _bp_stage and k_cache[idx] is not None:
-                                        k_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
-                                            k[idx][_bi:_bi + 1, _drop_b:, :, :])
-                                        v_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
-                                            v[idx][_bi:_bi + 1, _drop_b:, :, :])
+                                    # quantized primary. A persistent fp16 side / SWA
+                                    # ring (k_cache not None) is written in place; an
+                                    # INT8-primary full layer (k_cache None) uses the
+                                    # SAME per-row lazy staging as the serial prefill
+                                    # path -- one row/layer materialized on demand --
+                                    # instead of a whole-cache batch-width allocation,
+                                    # which OOMs deep batched prefills on a packed rig.
+                                    if _bp_stage:
+                                        if k_cache[idx] is not None:
+                                            k_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
+                                                k[idx][_bi:_bi + 1, _drop_b:, :, :])
+                                            v_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
+                                                v[idx][_bi:_bi + 1, _drop_b:, :, :])
+                                        else:
+                                            cache._stage_layer_lazy(_r, self.layer_idx)
+                                            _sk = cache._i8_stage_k[_r][self.layer_idx]
+                                            _sv = cache._i8_stage_v[_r][self.layer_idx]
+                                            _sk[0, _ca_b:_cb_b, :, :].copy_(
+                                                k[idx][_bi:_bi + 1, _drop_b:, :, :])
+                                            _sv[0, _ca_b:_cb_b, :, :].copy_(
+                                                v[idx][_bi:_bi + 1, _drop_b:, :, :])
                                         cache.note_i8_fill(_r, _cb_b)
                                 else:
                                     k_cache[idx][_r:_r + 1, _ca_b:_cb_b, :, :].copy_(
@@ -2672,7 +2685,8 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                             attn_output = self._attn_batch_prefill(
                                 q[idx], k_cache[idx], v_cache[idx], dev,
                                 batch_size, q_len, _ends_list, _rmap,
-                                window = _swa_win)
+                                window = _swa_win,
+                                cache = cache, layer_idx = self.layer_idx)
                         elif (_i8pair_e is not None
                                 and (q_len == 1 or not _stage_active)):
                             # QUANTIZED PRIMARY eager attention: decode (q_len=1) and
@@ -3224,7 +3238,7 @@ class ExLlamaV2Attention(ExLlamaV2Module):
 
 
     def _attn_batch_prefill(self, q, k_cache, v_cache, dev, batch_size, q_len,
-                            ends, row_map, window = 0):
+                            ends, row_map, window = 0, cache = None, layer_idx = None):
         """Per-row prefill attention for BATCHED PREFILL (B>1, unequal prefixes).
 
         Each batch row's query chunk attends to its OWN cache prefix + chunk via the
@@ -3234,6 +3248,12 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         ``ends[b]`` is the row's KV frontier AFTER this chunk's write (ring-relative
         for SWA, absolute for full layers). q: (B, q_len, nq, hd); k/v_cache:
         (cache_rows, depth, nkv, hd) fp16 (prefill staging or fp16 primary).
+
+        INT8-primary full layers keep NO batch-width fp16 buffer (k_cache is None):
+        the write path materialized each row's OWN (1, depth, nkv, hd) lazy staging
+        (_i8_stage_k[row][layer_idx], same mechanism as the serial prefill path), so
+        read that per-row buffer here. SWA rings / persistent fp16 sides still pass a
+        batch-width k_cache and are sliced by row exactly as before.
         """
         from exllamav2 import attn_backend
         outs = []
@@ -3241,8 +3261,12 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             r = row_map[b]
             eb = int(ends[b])
             qb = q[b:b + 1]
-            kb = k_cache[r:r + 1, :eb, :, :]
-            vb = v_cache[r:r + 1, :eb, :, :]
+            if k_cache is None:
+                kb = cache._i8_stage_k[r][layer_idx][:, :eb, :, :]
+                vb = cache._i8_stage_v[r][layer_idx][:, :eb, :, :]
+            else:
+                kb = k_cache[r:r + 1, :eb, :, :]
+                vb = v_cache[r:r + 1, :eb, :, :]
             ob = attn_backend.smart_prefill(
                 qb, kb, vb,
                 sm_scale = self.scaling,

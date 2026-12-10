@@ -370,9 +370,12 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 conn.send(("ok", _worker_kv_slice(ctx, *args)))
             elif cmd == "i8-stage-begin":
                 # INT8-primary batch prefill: open the fp16 staging for one row
-                # (the scheduler owns the lifecycle around its chunk loop).
-                row, needed = args
-                ctx["cache"].begin_prefill_staging(needed, row = row)
+                # (the scheduler owns the lifecycle around its chunk loop). The
+                # batched-prefill form passes row=None plus the prefilling rows so
+                # every rank opens the same per-row lazy staging as the serial path.
+                row, needed = args[0], args[1]
+                rows = args[2] if len(args) > 2 else None
+                ctx["cache"].begin_prefill_staging(needed, row = row, rows = rows)
                 conn.send(("ok", None))
             elif cmd == "i8-stage-end":
                 ctx["cache"].end_prefill_staging(row = args[0])
@@ -3979,17 +3982,19 @@ class TPProcessGroup:
         for device, w in sorted(self.workers.items()):
             w.recv()
 
-    def prefill_staging_begin_batch(self, needed):
-        """Whole-cache (batch-width) fp16 staging for BATCHED PREFILL: allocate
-        key_states[i]/value_states[i] at (batch_size, depth) for every quantized layer
-        so the batched attention reads a populated full-cache KV (the per-row lazy
-        staging used by serial prefill leaves key_states[i] None at B>1)."""
+    def prefill_staging_begin_batch(self, needed, rows=None):
+        """Open fp16 prefill staging for BATCHED PREFILL on every rank. With ``rows``
+        (the prefilling cache rows) and lazy staging on, each rank opens the SAME
+        per-row lazy staging the serial path uses -- full layers materialize one at a
+        time on demand in the attention write path, so the transient stays at serial
+        levels instead of a whole-cache batch-width allocation that OOMs deep batched
+        prefills. ``rows=None`` keeps the legacy whole-cache batch-width staging."""
         if not (getattr(self.cache, "int8_primary", False)
                 or getattr(self.cache, "swa_quant", False)):
             return
         for device, w in sorted(self.workers.items()):
-            w.send("i8-stage-begin", (None, needed))
-        self.cache.begin_prefill_staging(needed, row=None)
+            w.send("i8-stage-begin", (None, needed, rows))
+        self.cache.begin_prefill_staging(needed, row=None, rows=rows)
         for device, w in sorted(self.workers.items()):
             w.recv()
 
