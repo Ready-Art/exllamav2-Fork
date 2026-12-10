@@ -1511,6 +1511,12 @@ def _pack_row_offload(ctx, row, pos, wb):
     Transient pinned staging (freed once the caller clones the returned view),
     async copies + a single sync -- the kv-pack pattern."""
     cache = ctx["cache"]
+    # The committed primary was written on the HIGH-priority compute stream; this
+    # pack runs on the LOW-priority offload stream. Drain the whole device first so
+    # the D2H cannot read primary bytes the compute stream has not committed, and so
+    # no compute kernel is left in flight to race the row reset / re-prefill that
+    # follows this offload (mid-prefill cudaErrorLaunchFailure on the follow-up).
+    torch.cuda.synchronize()
     ring = getattr(cache, "kv_state_size", 0)
     n = max(0, min(pos - wb, ring))
     blocks = []
@@ -1588,7 +1594,10 @@ def _pack_row_offload(ctx, row, pos, wb):
         for t in srcs:
             stag[o:o + t.numel()].view(t.shape).copy_(t, non_blocking = True)
             o += t.numel()
-    torch.cuda.current_stream().synchronize()
+    # Full-device drain (not just current_stream): the copies may sit on the
+    # low-priority offload stream while other streams still hold work; the row is
+    # reset and re-prefilled the instant this returns, so every stream must be idle.
+    torch.cuda.synchronize()
     return stag[:total], (pos, wb, blocks)
 
 
