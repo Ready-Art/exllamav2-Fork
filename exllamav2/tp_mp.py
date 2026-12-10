@@ -1862,6 +1862,19 @@ def _worker_kv_pack(ctx, lf, fl0, fl1, ls, sl0, sl1, mode = "fp16"):
     return stag[:n]
 
 
+class _MMEmbeddingRef:
+    """Picklable stand-in for ExLlamaV2MMEmbedding sent to TP workers. Carries only
+    the fields the embedding module reads (first_index / length / embeddings); the
+    real object holds a model reference that cannot be pickled across the pipe."""
+
+    __slots__ = ("first_index", "length", "embeddings")
+
+    def __init__(self, first_index, length, embeddings):
+        self.first_index = first_index
+        self.length = length
+        self.embeddings = embeddings
+
+
 def _worker_forward(ctx, input_ids, past_len, seq_len, batch_size, last_id_only,
                     graph_verify = False, return_row_states = False, return_row_aux = False):
     """
@@ -4051,10 +4064,18 @@ class TPProcessGroup:
         model (master + workers). The embedding module reads them on any prefill
         forward; decode ids never match the placeholder ranges so this is inert on
         decode/graphs. Pass None to clear. Called on the scheduler thread at vision
-        job admission / finish (the union of active jobs' embeddings)."""
-        self.model._mm_indexed_embeddings = indexed_embeddings
+        job admission / finish (the union of active jobs' embeddings).
+
+        Only the picklable payload (first_index / length / embeddings tensor) crosses
+        the pipe -- NOT the ExLlamaV2MMEmbedding object itself, which holds a reference
+        to the whole model and fails to pickle (ArchParams local class)."""
+        refs = None
+        if indexed_embeddings:
+            refs = [_MMEmbeddingRef(ie.first_index, ie.length, ie.embeddings)
+                    for ie in indexed_embeddings]
+        self.model._mm_indexed_embeddings = refs
         for device, w in sorted(self.workers.items()):
-            w.send("set-mm-embeddings", (indexed_embeddings,))
+            w.send("set-mm-embeddings", (refs,))
         for device, w in sorted(self.workers.items()):
             w.recv()
 
