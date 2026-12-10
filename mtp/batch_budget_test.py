@@ -116,10 +116,13 @@ def test_observe_then_force_round():
     drv.pg = PG()
     drv.rows = {0: {"budget": b, "forcing": True, "pending": [],
                     "tokens": [0, 2, 3, 4], "n_prompt": 1}}
-    drv._first_bonus = lambda lg, s, t, q, ban, filters=None: int(lg.argmax())
+    drv._first_bonus = lambda lg, s, t, q, ban, filters=None, top_k=0: (int(lg.argmax()), None)
     drv._force_round([0], {0: None}, tok, {0: None}, {0: [F()]})
     row = drv.rows[0]
-    check("forced closer emitted", row["pending"] == [1])
+    # Resume bonus is queued for emission alongside the closer (pending_bonus
+    # invariant: every seed bonus is already in pending -- else its KV commits
+    # next round while the token never reaches the stream).
+    check("forced closer + resume bonus emitted", row["pending"] == [1, 6])
     check("position advanced", row["expected_pos"] == 11
           and drv.pg.cache.seq_lens[0] == 11)
     check("forcing cleared (queue empty)", row["forcing"] is False)
@@ -148,13 +151,13 @@ def test_force_multi_token_queue():
     drv.pg = PG()
     drv.rows = {0: {"budget": b, "forcing": True, "pending": [],
                     "tokens": [0, 2, 3, 4], "n_prompt": 1}}
-    drv._first_bonus = lambda lg, s, t, q, ban, filters=None: int(lg.argmax())
+    drv._first_bonus = lambda lg, s, t, q, ban, filters=None, top_k=0: (int(lg.argmax()), None)
     drv._force_round([0], {0: None}, tok, {0: None}, None)
     row = drv.rows[0]
     check("round 1 commits closer", row["pending"] == [1])
     check("still forcing", row["forcing"] is True and row["pending_bonus"] is None)
     drv._force_round([0], {0: None}, tok, {0: None}, None)
-    check("round 2 commits message", row["pending"] == [6])
+    check("round 2 commits message + resume bonus", row["pending"] == [6, 9])
     check("resume after spent", row["forcing"] is False and row["pending_bonus"] == 9)
     check("position 7", row["expected_pos"] == 7)
 

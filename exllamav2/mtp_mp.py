@@ -712,8 +712,16 @@ _accept_tls = threading.local()
 _FILTER_MASK_WARNED = False
 
 
+def _topk_pair(p, tok, k):
+    """Top-k reporting pair from a dense (V,) distribution: ((1,1,k) ids,
+    (1,1,k) probs, selected token's own prob). Mirrors the SP streaming path's
+    torch.topk(p, return_top_tokens) at consumption (streaming.py)."""
+    tv, ti = torch.topk(p, k)
+    return (ti.view(1, 1, k).long(), tv.view(1, 1, k).float(), float(p[tok]))
+
+
 def _accept_precompute(vl, settings, tokenizer, seq, ban, d, W, allow_mask=None,
-                       ban_filters=None):
+                       ban_filters=None, top_k=0):
     """Dense target probs + CDFs for one row's whole verify window, for the
     penalty-free fast path (probs at row k then do not depend on which earlier
     drafts were accepted, so all W+1 rows can be computed up front -- and in
@@ -787,7 +795,19 @@ def _accept_precompute(vl, settings, tokenizer, seq, ban, d, W, allow_mask=None,
     torch.div(R, s, out=R)
     torch.where(s > 1e-12, R, P, out=R)
     torch.cumsum(R, dim=-1, out=RC)
-    return P, C, RC
+    tops = None
+    if top_k > 0:
+        # Extract top-k HERE, while this row's thread-local P/R buffers are still
+        # live: the accept walk reads them after other rows' precomputes may have
+        # reused the same worker's buffers. Small fresh (W+1, k) tensors only.
+        pv, pt = torch.topk(P, top_k, dim=-1)
+        if W > 0:
+            rv, rt = torch.topk(R[:W], top_k, dim=-1)
+        else:
+            rv = torch.empty(0, top_k, dtype=torch.float32)
+            rt = torch.empty(0, top_k, dtype=torch.long)
+        tops = (pt, pv, rt, rv)
+    return P, C, RC, tops
 
 
 class MTPMPBatchDriver:
@@ -856,7 +876,8 @@ class MTPMPBatchDriver:
 
     def begin_row(self, r: int, prompt_ids: torch.Tensor, logits, state,
                   settings=None, tokenizer=None, seq_ids=None, ban_tokens=None,
-                  full_states=None, prefill_start: int = 0, filters=None):
+                  full_states=None, prefill_start: int = 0, filters=None,
+                  top_k: int = 0):
         """Arm row r after its prefill. ``logits``/``state`` are the prefill's last-row
         outputs (None forces the heal recommit). The first bonus is decided here and
         queued for emission; its KV is committed by the first verify round (mode B).
@@ -909,8 +930,8 @@ class MTPMPBatchDriver:
         if filters:
             for f in filters:
                 f.begin("")
-        bonus = self._first_bonus(logits, settings, tokenizer, seq_ids, ban_tokens,
-                                  filters=filters)
+        bonus, bonus_top = self._first_bonus(logits, settings, tokenizer, seq_ids,
+                                             ban_tokens, filters=filters, top_k=top_k)
         # The bonus is the FIRST token this row emits, so the filter must consume it
         # now -- the next round's mask is computed from the state after it.
         if filters:
@@ -934,6 +955,7 @@ class MTPMPBatchDriver:
         self.rows[r] = {
             "tokens": tokens,
             "pending": [bonus],
+            "pending_top": [bonus_top],
             "pending_bonus": bonus,
             "last_state": state,
             "expected_pos": n_prompt,
@@ -1044,7 +1066,9 @@ class MTPMPBatchDriver:
         return mask
 
     def _first_bonus(self, logits, settings, tokenizer, seq_ids, ban_tokens=None,
-                     filters=None):
+                     filters=None, top_k=0):
+        """Returns (token, top) where top is None unless top_k > 0, else the
+        _topk_pair of the distribution the bonus was drawn from."""
         import random as _random
         # settings is None -> greedy, exactly the scalar driver's contract. Any real
         # settings object goes through the full sampler pipeline (_dense_probs handles
@@ -1054,18 +1078,23 @@ class MTPMPBatchDriver:
         if filters:
             allow = MTPMPBatchDriver._filter_allow_mask(filters, logits.shape[-1])
         if settings is None:
+            lg = logits
             if allow is not None:
                 lg = logits.clone()
                 lg[:, :, ~allow] = -1e30
-                return int(lg.argmax(dim=-1).item())
-            return int(logits.argmax(dim=-1).item())
+            tok = int(lg.argmax(dim=-1).item())
+            top = (_topk_pair(torch.softmax(lg[0, -1].float(), dim=-1), tok, top_k)
+                   if top_k > 0 else None)
+            return tok, top
         if seq_ids is None:
             seq_ids = torch.zeros((1, 0), dtype=torch.long)
         probs = MTPMPDriver._dense_probs(logits, settings, tokenizer, seq_ids,
                                          ban_tokens, allow_mask=allow)
-        return MTPMPDriver._sample_from(probs, _random.random())
+        tok = MTPMPDriver._sample_from(probs, _random.random())
+        top = _topk_pair(probs, tok, top_k) if top_k > 0 else None
+        return tok, top
 
-    def _recommit_row(self, r, p, row, settings, tokenizer, seq_ids):
+    def _recommit_row(self, r, p, row, settings, tokenizer, seq_ids, top_k=0):
         """The row's cache moved outside the driver (external trim): rebuild its base
         with one solo decode-shaped forward, then re-arm a pending bonus (mode B)."""
         assert 1 <= p <= len(row["tokens"]), "batch MTP recommit: invalid position"
@@ -1089,8 +1118,8 @@ class MTPMPBatchDriver:
                 f.reset()
                 for t in hist:
                     f.feed(int(t))
-        bonus = self._first_bonus(bl, settings, tokenizer, seq_ids, None,
-                                  filters=filters)
+        bonus, bonus_top = self._first_bonus(bl, settings, tokenizer, seq_ids, None,
+                                             filters=filters, top_k=top_k)
         if filters:
             for f in filters:
                 f.feed(bonus)
@@ -1100,6 +1129,7 @@ class MTPMPBatchDriver:
         row["base_tok"] = base
         row["expected_pos"] = p
         row["pending"] = [bonus]
+        row["pending_top"] = [bonus_top]
         row["pending_bonus"] = bonus
 
     def _budget_truncate(self, row, bi, d, m_acc, cut, vstates, row_filters):
@@ -1118,7 +1148,8 @@ class MTPMPBatchDriver:
                     f.feed(int(t))
         return keep, None, last_state
 
-    def _force_round(self, force_rows, settings_map, tokenizer, seq_ids_map, filter_map):
+    def _force_round(self, force_rows, settings_map, tokenizer, seq_ids_map, filter_map,
+                     top_k_map=None):
         """Reasoning-budget forcing window: commit the next forced token (closer
         tag / budget message) on each row via a solo decode-shaped forward -- KV
         advances normally, one token per round, the scalar path's forcing scheme.
@@ -1136,6 +1167,8 @@ class MTPMPBatchDriver:
             bl = bl.float().cpu()
             st = st.float().cpu()
             row["pending"] = [tid]
+            # Forced tokens have no sampling distribution -> no logprobs entry.
+            row["pending_top"] = [None]
             row["last_state"] = st
             row["base_logits"] = bl
             row["base_tok"] = tid
@@ -1148,20 +1181,33 @@ class MTPMPBatchDriver:
                 row["pending_bonus"] = None
             else:
                 row["forcing"] = False
-                bonus = self._first_bonus(bl, settings_map.get(r), tokenizer,
-                                          seq_ids_map.get(r), None, filters=rf)
+                bonus, bonus_top = self._first_bonus(
+                    bl, settings_map.get(r), tokenizer, seq_ids_map.get(r), None,
+                    filters=rf, top_k=(top_k_map or {}).get(r, 0))
                 if rf:
                     for f in rf:
                         f.feed(bonus)
                 row["pending_bonus"] = bonus
+                # The resume bonus must be QUEUED for emission like every other
+                # pending_bonus (begin_row / _round invariant): the next verify
+                # commits its KV either way, so leaving it out of pending dropped
+                # the first post-forcing token from the stream while the cache
+                # advanced past it.
+                row["pending"].append(bonus)
+                row["pending_top"].append(bonus_top)
 
     # -- round orchestration -----------------------------------------------
 
     def step_batch(self, active, settings_map, tokenizer, seq_ids_map, ban_map=None,
-                   filter_map=None):
+                   filter_map=None, top_k_map=None):
         """One scheduler step: run a shared verify round for the rows whose pending
         queue ran dry, then DRAIN every active row's decided tokens. Returns
         {row: [tokens]} (a burst of m_acc+1 per refreshed row).
+
+        top_k_map ({row: k}, logprobs requests only): also returns a second dict
+        {row: [top]} aligned token-for-token with the burst, where top is None
+        (forced token) or ((1,1,k) ids, (1,1,k) probs, selected-token prob).
+        Without top_k_map the return shape and every computed value are unchanged.
 
         Draining fully (instead of popping one token per step) keeps every row's
         queue empty at round time, so EVERY round runs at the full active batch
@@ -1175,8 +1221,10 @@ class MTPMPBatchDriver:
         burst tail exactly as the old mid-round stops did (overshoot <= W)."""
         need = [r for r in active if not self.rows[r]["pending"]]
         if need:
-            self._round(need, settings_map, tokenizer, seq_ids_map, ban_map, filter_map)
+            self._round(need, settings_map, tokenizer, seq_ids_map, ban_map, filter_map,
+                        top_k_map=top_k_map)
         out = {}
+        out_top = {}
         for r in active:
             row = self.rows[r]
             if row["pending"]:
@@ -1184,10 +1232,15 @@ class MTPMPBatchDriver:
                 row["pending"] = []
                 row["tokens"].extend(ts)
                 out[r] = ts
+                if top_k_map is not None and r in top_k_map:
+                    out_top[r] = row.get("pending_top") or []
+                row["pending_top"] = []
+        if top_k_map is not None:
+            return out, out_top
         return out
 
     def _round(self, rows, settings_map, tokenizer, seq_ids_map, ban_map,
-               filter_map=None):
+               filter_map=None, top_k_map=None):
         pg = self.pg
         cache = pg.cache
         W = self.W
@@ -1212,14 +1265,16 @@ class MTPMPBatchDriver:
             row = self.rows[r]
             if cache.seq_lens[r] != row["expected_pos"]:
                 self._recommit_row(r, cache.seq_lens[r], row,
-                                   settings_map.get(r), tokenizer, seq_ids_map.get(r))
+                                   settings_map.get(r), tokenizer, seq_ids_map.get(r),
+                                   top_k=(top_k_map or {}).get(r, 0))
 
         # Reasoning-budget forcing window: these rows commit one forced token
         # (closer tag / budget message) via a solo decode forward this round and
         # sit out the batched verify. Mixed batches keep verifying the other rows.
         _force = [r for r in rows if self.rows[r].get("forcing")]
         if _force:
-            self._force_round(_force, settings_map, tokenizer, seq_ids_map, filter_map)
+            self._force_round(_force, settings_map, tokenizer, seq_ids_map, filter_map,
+                              top_k_map=top_k_map)
             rows = [r for r in rows if r not in _force]
             if not rows:
                 self.mtp_rounds += 1
@@ -1383,19 +1438,20 @@ class MTPMPBatchDriver:
             if seq_ is None:
                 seq_ = torch.zeros((1, 0), dtype=torch.long)
             ban_ = ban_map.get(r) if ban_map else None
-            pre[bi] = (vlogits[bi], st_, seq_, ban_, draft[bi].tolist(), row_filters_)
+            pre[bi] = (vlogits[bi], st_, seq_, ban_, draft[bi].tolist(), row_filters_,
+                       (top_k_map or {}).get(r, 0))
         if len(pre) > 1:
             _pool = _get_accept_pool()
             _futs = {bi: _pool.submit(_accept_precompute, vl_, st_, tokenizer, seq_, ban_, d_, W,
-                                      None, bf_)
-                     for bi, (vl_, st_, seq_, ban_, d_, bf_) in pre.items()}
+                                      None, bf_, k_)
+                     for bi, (vl_, st_, seq_, ban_, d_, bf_, k_) in pre.items()}
             _tp = self._time.perf_counter()
             pre = {bi: f.result() for bi, f in _futs.items()}
             self.t_pre += self._time.perf_counter() - _tp
         elif len(pre) == 1:
-            bi_, (vl_, st_, seq_, ban_, d_, bf_) = next(iter(pre.items()))
+            bi_, (vl_, st_, seq_, ban_, d_, bf_, k_) = next(iter(pre.items()))
             _tp = self._time.perf_counter()
-            pre = {bi_: _accept_precompute(vl_, st_, tokenizer, seq_, ban_, d_, W, None, bf_)}
+            pre = {bi_: _accept_precompute(vl_, st_, tokenizer, seq_, ban_, d_, W, None, bf_, k_)}
             self.t_pre += self._time.perf_counter() - _tp
         for bi, r in enumerate(rows):
             row = self.rows[r]
@@ -1405,6 +1461,13 @@ class MTPMPBatchDriver:
             ban = ban_map.get(r) if ban_map else None
             d = draft[bi].tolist()
             vl = vlogits[bi]                                    # (W+1, V)
+            # Logprobs reporting (top_k_map rows only): the distribution each
+            # emitted token was actually decided from -- accepted draft k -> target
+            # probs at verify row k; rejection bonus -> residual; full-accept bonus
+            # -> row W. Same semantics as the SP path's _mtp_accept_probabilistic.
+            K = (top_k_map or {}).get(r, 0)
+            tops_drafts = []
+            bonus_top = None
 
             if settings is None:
                 # Greedy rows still honor grammar filters: mask the verify logits
@@ -1428,22 +1491,33 @@ class MTPMPBatchDriver:
                         pred = int(rk.argmax())
                         if k < W and pred == d[k]:
                             m_acc = k + 1
+                            if K:
+                                tops_drafts.append(
+                                    _topk_pair(torch.softmax(rk, dim=-1), pred, K))
                             for f in row_filters:
                                 f.feed(pred)
                         else:
                             bonus_id = pred
+                            if K:
+                                bonus_top = _topk_pair(
+                                    torch.softmax(rk, dim=-1), pred, K)
                             break
                     for f in row_filters:
                         f.feed(bonus_id)
                 else:
                     allow = (MTPMPBatchDriver._filter_allow_mask(row_filters, vl.shape[-1])
                              if row_filters else None)
-                    va = (vl.argmax(dim=-1) if allow is None
-                          else vl.masked_fill(~allow.unsqueeze(0), float("-inf")).argmax(dim=-1))
+                    vm = (vl if allow is None
+                          else vl.masked_fill(~allow.unsqueeze(0), float("-inf")))
+                    va = vm.argmax(dim=-1)
                     m_acc = 0
                     while m_acc < W and int(va[m_acc]) == d[m_acc]:
                         m_acc += 1
                     bonus_id = int(va[m_acc])
+                    if K:
+                        ps = torch.softmax(vm, dim=-1)
+                        tops_drafts = [_topk_pair(ps[k], d[k], K) for k in range(m_acc)]
+                        bonus_top = _topk_pair(ps[m_acc], bonus_id, K)
                     if row_filters:
                         for t in d[:m_acc] + [bonus_id]:
                             for f in row_filters:
@@ -1460,23 +1534,38 @@ class MTPMPBatchDriver:
                 # draw on the first rejection, one bonus draw on full acceptance.
                 import random as _random
                 res = pre[bi]
-                P, C, RC = res.result() if hasattr(res, "result") else res
+                P, C, RC, tops_pre = res.result() if hasattr(res, "result") else res
+                PT, PV, RT, RV = tops_pre if tops_pre is not None else (None,) * 4
                 vocab = vl.shape[-1]
                 m_acc = 0
                 bonus_id = None
                 for k in range(W):
                     if _random.random() < float(P[k, d[k]]):
                         m_acc = k + 1
+                        if K:
+                            tops_drafts.append(
+                                (PT[k:k + 1].view(1, 1, K), PV[k:k + 1].view(1, 1, K),
+                                 float(P[k, d[k]])))
                         continue
                     bonus_id = min(int(torch.searchsorted(
                         RC[k], torch.tensor(_random.random(), dtype=torch.float32)
                     ).item()), vocab - 1)
+                    if K:
+                        # Residual prob of the bonus: P with the draft's point mass
+                        # removed, renormalized (the precompute's R row k).
+                        _s = 1.0 - float(P[k, d[k]])
+                        _pb = float(P[k, bonus_id])
+                        bonus_top = (RT[k:k + 1].view(1, 1, K), RV[k:k + 1].view(1, 1, K),
+                                     _pb / _s if _s > 1e-12 else _pb)
                     last_state = vstates[bi:bi + 1, k:k + 1].float().cpu()
                     break
                 if bonus_id is None:
                     bonus_id = min(int(torch.searchsorted(
                         C[W], torch.tensor(_random.random(), dtype=torch.float32)
                     ).item()), vocab - 1)
+                    if K:
+                        bonus_top = (PT[W:W + 1].view(1, 1, K), PV[W:W + 1].view(1, 1, K),
+                                     float(P[W, bonus_id]))
                     last_state = vstates[bi:bi + 1, W:W + 1].float().cpu()
                 # Advance the real ban filters over the emitted tokens (the
                 # precompute walked a state clone along the all-accepted chain).
@@ -1517,6 +1606,8 @@ class MTPMPBatchDriver:
                     dk = d[k]
                     if _random.random() < float(probs[dk]):
                         m_acc = k + 1
+                        if K:
+                            tops_drafts.append(_topk_pair(probs, dk, K))
                         seq = torch.cat([seq, torch.tensor([[dk]], dtype=torch.long)], dim=-1)
                         if row_filters:
                             for f in row_filters:
@@ -1527,6 +1618,8 @@ class MTPMPBatchDriver:
                     s = float(resid.sum())
                     resid = resid / s if s > 1e-12 else probs
                     bonus_id = MTPMPDriver._sample_from(resid, _random.random())
+                    if K:
+                        bonus_top = _topk_pair(resid, bonus_id, K)
                     last_state = vstates[bi:bi + 1, k:k + 1].float().cpu()
                     break
                 if bonus_id is None:
@@ -1534,6 +1627,8 @@ class MTPMPBatchDriver:
                     pW = MTPMPDriver._dense_probs(vl[W:W + 1].unsqueeze(0), settings,
                                                   tokenizer, seq, ban, allow_mask=allow)
                     bonus_id = MTPMPDriver._sample_from(pW, _random.random())
+                    if K:
+                        bonus_top = _topk_pair(pW, bonus_id, K)
                     last_state = vstates[bi:bi + 1, W:W + 1].float().cpu()
                 # The new bonus is emitted next; advance the filter over it so the
                 # following round starts from the correct state.
@@ -1565,6 +1660,9 @@ class MTPMPBatchDriver:
             rewind = p + m_acc + 1
             new_lens[r] = rewind
             row["pending"] = d[:m_acc] + ([bonus_id] if bonus_id is not None else [])
+            # Aligned with pending (budget truncation slices both the same way).
+            row["pending_top"] = (tops_drafts[:m_acc]
+                                  + ([bonus_top] if bonus_id is not None else [])) if K else []
             if _dbg_tokens_on():
                 with torch.no_grad():
                     _rows = vl[:W]
