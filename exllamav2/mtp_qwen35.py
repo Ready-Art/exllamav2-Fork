@@ -6,6 +6,7 @@ from torch import nn
 from exllamav2.stloader import STFile
 from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
 from exllamav2.compat import safe_move_tensor
+from exllamav2.capture_gate import capture_gate
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -1055,7 +1056,7 @@ class Qwen35MTPDrafter:
                             step_fn()
                     torch.cuda.current_stream(dev).wait_stream(s)
                     g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g, pool=torch.cuda.graph_pool_handle()):
+                    with capture_gate(), torch.cuda.graph(g, pool=torch.cuda.graph_pool_handle()):
                         step_fn()
                 ent["graph"] = g
             self._draft_graphs[B] = ent

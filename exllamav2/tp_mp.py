@@ -574,7 +574,9 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                     del flat
                 except Exception as _e:
                     if os.environ.get("EXL2_OFFLOAD_DEBUG", "0") == "1":
-                        import traceback
+                        # NOTE: no inner `import traceback` here -- it would make
+                        # `traceback` function-local and UnboundLocalError the
+                        # worker error handler below (module import at top covers it).
                         print(f"[offload-dbg] row {row} WORKER PACK FAILED "
                               f"(dev {ctx['device']}): {type(_e).__name__}: {_e}\n"
                               f"{traceback.format_exc()}", flush=True)
@@ -4365,7 +4367,6 @@ class TPProcessGroup:
             del flat
         except Exception as _e:
             if _dbg:
-                import traceback
                 print(f"[offload-dbg] row {row} MASTER PACK FAILED: "
                       f"{type(_e).__name__}: {_e}\n{traceback.format_exc()}",
                       flush=True)

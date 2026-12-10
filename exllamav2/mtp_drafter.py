@@ -43,6 +43,7 @@ import torch
 import torch.nn.functional as F
 
 from exllamav2.compat import safe_move_tensor
+from exllamav2.capture_gate import capture_gate
 from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
 
 # The drafter's own geometry (google/gemma-4-31B-it-assistant). These are read from
@@ -1469,7 +1470,7 @@ class Gemma4AssistantDrafter:
                             window_fn()
                     torch.cuda.current_stream(dev).wait_stream(s)
                     g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g, pool = torch.cuda.graph_pool_handle()):
+                    with capture_gate(), torch.cuda.graph(g, pool = torch.cuda.graph_pool_handle()):
                         window_fn()
                 ent["graph"] = g
                 if _dist:
@@ -1793,7 +1794,7 @@ class Gemma4AssistantDrafter:
                         window_fn()
                 torch.cuda.current_stream(dev).wait_stream(s)
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, pool = torch.cuda.graph_pool_handle()):
+                with capture_gate(), torch.cuda.graph(g, pool = torch.cuda.graph_pool_handle()):
                     window_fn()
             self._draft_graph = g
             if _dist:

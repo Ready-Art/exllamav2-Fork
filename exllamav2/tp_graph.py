@@ -53,6 +53,7 @@ import os
 import torch
 
 from exllamav2.ext import exllamav2_ext as ext_c
+from exllamav2.capture_gate import capture_gate
 
 # BUG 110: dump the Python stack of every thread on SIGSEGV so a graph-replay crash
 # pinpoint the offending runner/key instead of only the native cuGraphLaunch frame.
@@ -135,6 +136,12 @@ class TPGraphRunner:
             c.gdn_backup_pos.update(s["bp"])
 
     def capture(self):
+        # Global-mode capture forbids other-thread GPU work in this process
+        # (embedding executor); hold the gate for the whole warmup+capture.
+        with capture_gate():
+            self._capture_impl()
+
+    def _capture_impl(self):
         """
         Warm up, then capture. Raises on failure.
 

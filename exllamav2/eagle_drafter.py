@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from exllamav2.stloader import STFile
+from exllamav2.capture_gate import capture_gate
 from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
 
 from typing import TYPE_CHECKING
@@ -1900,7 +1901,7 @@ class EagleMistralDrafter:
                             full_fn()
                     torch.cuda.current_stream(dev).wait_stream(s)
                     g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g, pool=torch.cuda.graph_pool_handle()):
+                    with capture_gate(), torch.cuda.graph(g, pool=torch.cuda.graph_pool_handle()):
                         full_fn()
                 ent["graph"] = g
                 if self._int8_kv:
