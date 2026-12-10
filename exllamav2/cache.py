@@ -2411,6 +2411,13 @@ def _lazy_stage_layer(cache, row, i, dequant):
     stage_k, stage_v = (cache._stage_sides(i) if hasattr(cache, "_stage_sides")
                         else (True, True))
     fresh = False
+    # Drain this device BEFORE allocating/freeing staging. Under deep-cache VRAM
+    # pressure the caching allocator satisfies torch.zeros by recycling freed
+    # blocks; if an async kernel on ANY stream (compute/attention/offload) still
+    # reads a block, recycling it corrupts that kernel -> cudaErrorLaunchFailure
+    # mid-prefill. A full-device sync here makes every recycle safe (the later
+    # per-free and pre-dequant syncs only covered subsets of this).
+    torch.cuda.synchronize(device)
     with torch.inference_mode():
         if stage_k:
             cur = sk.get(i)
