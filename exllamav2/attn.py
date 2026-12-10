@@ -2004,6 +2004,17 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
         past_len = 0 if cache is None else cache.current_seq_len
 
+        # Crash breadcrumbs (prefill-sized forwards only by default; EXL2_CRASH_DEBUG=2
+        # marks decode/verify too). The CUDA fault is async, so these host-side marks
+        # localize the stage dispatched just before it surfaced. See crash_debug.py.
+        from exllamav2 import crash_debug as _cd
+        _dbg = _cd.prefill_mark_ok(q_len)
+        if _dbg:
+            _row = getattr(cache, "_row", None)
+            _cd.crumb("attn:enter", "L%s hd=%s kvh=%s q=%s past=%s B=%s row=%s swa=%s"
+                      % (self.layer_idx, self.head_dim, self.num_key_value_heads,
+                         q_len, past_len, batch_size, _row, bool(self.sliding_window)))
+
         # NOTE: ExLlamaV2Attention is a container, not a linear layer, so it has no
         # `q_handle` of its own — the projections do. The original assert here was
         # vestigial and fired on every layer once TP actually reached this path.
@@ -2223,10 +2234,17 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         # than writing in place.
         v = [v_.view(batch_size, q_len, v_.shape[1] // self.head_dim, self.head_dim) for v_ in v]
 
+        if _dbg:
+            _cd.mark("attn:qkv", split[0][0], "L%s q/k/v+norm+rope done q=%s past=%s"
+                     % (self.layer_idx, q_len, past_len))
         if cache:
             k_cache, v_cache = cache.get_kv_state(self.layer_idx, batch_size, 0, past_len)
         else:
             k_cache, v_cache = None, None
+        if _dbg:
+            _cd.crumb("attn:kvstate", "L%s kcache=%s"
+                      % (self.layer_idx,
+                         None if not k_cache or k_cache[0] is None else tuple(k_cache[0].shape)))
 
         attn_outputs = []
         for idx in range(len(split)):
@@ -2666,6 +2684,11 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                             else:
                                 k_cache[idx][:batch_size, cache_a:cache_b, :, :].copy_(k[idx][:, _drop:, :, :])
                                 v_cache[idx][:batch_size, cache_a:cache_b, :, :].copy_(v[idx][:, _drop:, :, :])
+                        if _dbg:
+                            _cd.mark("attn:kvwrite", dev,
+                                     "L%s dev=%s cache_a=%s cache_b=%s q=%s drop=%s i8=%s swa=%s"
+                                     % (self.layer_idx, dev, cache_a, cache_b, q_len, _drop,
+                                        _i8pair_e is not None, bool(_swa_win)))
                         # Per-batch-row staging check: a decode/verify round for NON-
                         # prefilling rows must read the INT8 primary even while ANOTHER
                         # row is prefilling. The old global i8_staging_active() routed
@@ -2834,6 +2857,9 @@ class ExLlamaV2Attention(ExLlamaV2Module):
 
             attn_output = attn_output.view(batch_size * q_len, (b - a) * self.head_dim * self.num_key_value_groups)
             attn_outputs.append(attn_output)
+            if _dbg:
+                _cd.mark("attn:attn-done", dev, "L%s dev=%s out=%s"
+                         % (self.layer_idx, dev, tuple(attn_output.shape)))
 
 
         if os.environ.get("EXL2_TP_DUMP") and self.layer_idx == 0:

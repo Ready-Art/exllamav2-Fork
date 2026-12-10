@@ -2620,6 +2620,10 @@ class ExLlamaV2:
 
         if graph_runner is None:
 
+            # Crash breadcrumbs for the eager module loop (prefill-sized by default).
+            from exllamav2 import crash_debug as _cd
+            _dbg_mod = _cd.prefill_mark_ok(seq_len)
+
             # Eager TP: apply every registered adapter, gated by the per-row masks
             # (base rows get mask 0; the host-active flag skips unused adapters' GEMMs).
             _loras_eff = loras
@@ -2676,7 +2680,13 @@ class ExLlamaV2:
                 if idx == self.head_layer_idx and not getattr(self, "_tp_has_head", True):
                     break
 
+                if _dbg_mod:
+                    _cd.crumb("module", "idx=%s key=%s q=%s past=%s"
+                              % (idx, getattr(module, "key", type(module).__name__), seq_len, past_len))
                 x = module.forward(x, cache = cache, attn_params = attn_params, past_len = past_len, loras = _loras_eff, **kwargs)
+                if _dbg_mod:
+                    _cd.mark("module-done", getattr(module, "device_idx", None),
+                             "idx=%s key=%s" % (idx, getattr(module, "key", type(module).__name__)))
 
                 # Sequence-parallel: the replicated embedding output enters the block
                 # stack as this rank's hidden shard (pure local slice, no collective).

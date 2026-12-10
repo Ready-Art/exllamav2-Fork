@@ -103,6 +103,8 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
 
     try:
         torch.cuda.set_device(device)
+        from exllamav2 import crash_debug
+        crash_debug.set_rank(rank)
         ctx = _init_pg(device, world_size, rank, init_method, uuid_hex)
 
         from exllamav2 import ExLlamaV2, ExLlamaV2Config
@@ -167,6 +169,11 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
 
         cmd, args = msg
         try:
+            from exllamav2 import crash_debug as _cd
+            if cmd in ("forward", "forward-row", "forward-state-row", "forward-row-states",
+                       "forward-prefill-batch", "forward-batch", "i8-stage-begin", "i8-stage-end"):
+                _a = args if isinstance(args, (tuple, list)) else (args,)
+                _cd.crumb("cmd:" + cmd, "args0=%s" % (str(_a[0])[:48] if _a else "",))
             if cmd == "forward":
                 # args: (input_ids, past_len, seq_len, batch_size, last_id_only,
                 #        graph_verify, return_row_states[, return_row_aux])
@@ -691,6 +698,14 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
             tb = "".join(traceback.format_exception(e))
             sys.stderr.write("[rank%d] worker error:\n%s\n" % (rank, tb))
             sys.stderr.flush()
+            # Crash breadcrumbs: the CUDA fault is async/sticky, so the traceback above
+            # only shows where it surfaced. Dump the recent stage trail to localize the
+            # kernel that actually faulted (see exllamav2/crash_debug.py).
+            try:
+                from exllamav2 import crash_debug
+                crash_debug.dump(e, header="worker command '%s' failed" % cmd)
+            except Exception:
+                pass
             conn.send(("error", tb))
 
 
@@ -2034,9 +2049,13 @@ def _worker_forward_state_row(ctx, row, input_ids, last_id_only):
     dev = ctx["device"]
     if input_ids.device.index != dev:
         input_ids = input_ids.to(dev)
+    from exllamav2 import crash_debug as _cd
+    _cd.crumb("state-row:begin", "row=%s qlen=%s past=%s wb=%s dev=%s"
+              % (row, input_ids.shape[-1], cache.seq_lens[row], cache.window_begs[row], dev))
     r = model.forward(input_ids, cache = cache.row_view(row),
                       last_id_only = last_id_only, return_last_state = True,
                       cpu_logits = True, use_graphs = False)
+    _cd.crumb("state-row:end", "row=%s qlen=%s" % (row, input_ids.shape[-1]))
     if ctx["rank"] != 0:
         return None
     if isinstance(r, tuple):

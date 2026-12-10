@@ -1313,6 +1313,9 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
             f"Cannot shift the ring by {shift_tokens} of {self.kv_state_size} tokens"
 
         n = self.kv_state_size
+        from exllamav2 import crash_debug as _cd
+        _cd.crumb("ring-shift", "L%s row=%s shift=%s ring=%s seq=%s wb=%s"
+                  % (layer_idx, row, shift_tokens, n, self.seq_lens[row], self.window_begs[row]))
         for t in self._ring_shift_tensors(layer_idx):
             t = t[row]
             t[:n - shift_tokens].copy_(t[shift_tokens:].clone())
@@ -2401,6 +2404,7 @@ def _lazy_stage_layer(cache, row, i, dequant):
     sides keep their eager staging/storage. `dequant(i, row, a, b, kdst, vdst)`
     restores rows [a, b) from the primary. EXL2_KV_LAZY_STAGING=0 restores the
     eager all-layers staging."""
+    from exllamav2 import crash_debug as _cd
     sk = cache._i8_stage_k.setdefault(row, {})
     sv = cache._i8_stage_v.setdefault(row, {})
     depth = cache._i8_stage_depth.get(row, cache.max_seq_len)
@@ -2411,12 +2415,17 @@ def _lazy_stage_layer(cache, row, i, dequant):
     stage_k, stage_v = (cache._stage_sides(i) if hasattr(cache, "_stage_sides")
                         else (True, True))
     fresh = False
+    _cd.crumb("stage:enter", "L%s row=%s dev=%s idepth=%s seq=%s fill=%s sides=(%s,%s) swa=%s"
+              % (i, row, device, idepth, seq, cache._i8_stage_fill[row]
+                 if row < len(cache._i8_stage_fill) else "?", stage_k, stage_v,
+                 cache.is_swa_layer[i]))
     # Drain this device BEFORE allocating/freeing staging. Under deep-cache VRAM
     # pressure the caching allocator satisfies torch.zeros by recycling freed
     # blocks; if an async kernel on ANY stream (compute/attention/offload) still
     # reads a block, recycling it corrupts that kernel -> cudaErrorLaunchFailure
     # mid-prefill. A full-device sync here makes every recycle safe (the later
     # per-free and pre-dequant syncs only covered subsets of this).
+    _cd.crumb("stage:pre-alloc-sync", "L%s row=%s dev=%s" % (i, row, device))
     torch.cuda.synchronize(device)
     with torch.inference_mode():
         if stage_k:
@@ -2433,6 +2442,7 @@ def _lazy_stage_layer(cache, row, i, dequant):
                 fresh = True
         else:
             sv[i] = cache.value_states[i][row:row + 1]
+        _cd.crumb("stage:alloc", "L%s row=%s fresh=%s shape=%s" % (i, row, fresh, shape))
         # Free every OTHER full layer's transient staging for this row. SWA
         # rings stay (bounded, restored whole); persistent fp16 sides are
         # storage views, cheap to drop and re-create on next access.
@@ -2450,10 +2460,12 @@ def _lazy_stage_layer(cache, row, i, dequant):
                 _free_devs.add(cache.model.cache_map.get(l, cache.fixed_device))
         for _d in _free_devs:
             torch.cuda.synchronize(_d)
+        _freed = [l for l in sk.keys() if l != i and not cache.is_swa_layer[l]]
         for l in list(sk.keys()):
             if l != i and not cache.is_swa_layer[l]:
                 sk.pop(l, None)
                 sv.pop(l, None)
+        _cd.crumb("stage:freed", "L%s row=%s freed=%s devs=%s" % (i, row, _freed, sorted(_free_devs)))
         if fresh and seq > 0:
             # The prefix being restored was quantized into the primary by the
             # PREVIOUS chunk's KV-write, which runs async on the compute stream.
@@ -2462,9 +2474,13 @@ def _lazy_stage_layer(cache, row, i, dequant):
             # committed yet (deterministic mid-prefill launch failure at the first
             # chunk that restores a non-empty prefix).
             torch.cuda.synchronize(device)
+            _cd.crumb("stage:dequant-begin", "L%s row=%s seq=%s dev=%s" % (i, row, seq, device))
             dequant(i, row, 0, seq, sk[i][0, :seq], sv[i][0, :seq])
             cache._i8_stage_fill[row] = seq
+            _cd.crumb("stage:dequant-end", "L%s row=%s seq=%s" % (i, row, seq))
     torch.cuda.synchronize(device)
+    _cd.crumb("stage:exit", "L%s row=%s fill=%s" % (i, row, cache._i8_stage_fill[row]
+              if row < len(cache._i8_stage_fill) else "?"))
 
 
 class _RankCacheView(ExLlamaV2CacheBase):
