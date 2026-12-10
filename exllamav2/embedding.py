@@ -172,14 +172,12 @@ class ExLlamaV2Embedding(ExLlamaV2Module):
         input_ids = hidden_states
         hidden_states = hidden_states.clamp(min = 0)
 
-        if getattr(self, "_tp_vocab_shard", None) is not None:
-            if kwargs.get("indexed_embeddings"):
-                raise NotImplementedError(
-                    "vocab-sharded embedding does not support indexed_embeddings")
-
-        # Apply indexed embeddings
-
-        indexed_embeddings = kwargs.get("indexed_embeddings")
+        # Apply indexed embeddings. The fork TP/MTP paths publish the active jobs'
+        # multimodal embeddings on the model (set_mm_embeddings) rather than threading
+        # them through every prefill forward; fall back to that registry here. Decode
+        # ids never reach EMBEDDING_INDEX, so a lingering registry is inert on decode.
+        indexed_embeddings = kwargs.get("indexed_embeddings") \
+            or getattr(self.model, "_mm_indexed_embeddings", None)
         if indexed_embeddings:
 
             # Split prompt
@@ -191,7 +189,13 @@ class ExLlamaV2Embedding(ExLlamaV2Module):
                 for e in indexed_embeddings
             ]
 
-        if indexed_embeddings and any(im.any() for im in indexed_masks):
+        # The combined-tensor path below looks up standard ids in self.embedding, which
+        # is the LOCAL vocab slice on the vocab-sharded TP path -- global ids would index
+        # the wrong rows. The sharded path instead handles indexed embeddings by zeroing
+        # the out-of-range placeholder ids in the masked lookup and scattering the
+        # full-width features after the SUM-reduce (see the tail of this method).
+        if indexed_embeddings and any(im.any() for im in indexed_masks) \
+                and getattr(self, "_tp_vocab_shard", None) is None:
 
             # Create combined tensor on the target device
 
@@ -299,6 +303,20 @@ class ExLlamaV2Embedding(ExLlamaV2Module):
                 hidden_states = hidden_states.float()
             if self.archparams.normalize_embeddings:
                 hidden_states *= cfg.hidden_size ** 0.5
+
+        # Vocab-sharded TP + indexed embeddings: the placeholder ids (>= EMBEDDING_INDEX)
+        # fell outside every rank's vocab slice, so the masked lookup + SUM-reduce left
+        # them ZERO. Scatter the full-width image features (identical on every rank) into
+        # those positions AFTER normalization -- raw/unscaled, matching HF masked_scatter.
+        # No extra collective: each rank inserts the same rows into its full-width result.
+        if getattr(self, "_tp_vocab_shard", None) is not None and indexed_embeddings:
+            for ie in indexed_embeddings:
+                im = (input_ids >= ie.first_index) & (input_ids < (ie.first_index + ie.length))
+                if im.any():
+                    for i in range(input_ids.shape[0]):
+                        idx = input_ids[i][im[i]] - ie.first_index
+                        hidden_states[i][im[i]] = ie.embeddings[idx].to(
+                            device = hidden_states.device, dtype = hidden_states.dtype)
 
         # Rows with negative tokens during quantization are noise tokens
 

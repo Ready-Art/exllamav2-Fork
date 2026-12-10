@@ -55,6 +55,17 @@ import torch
 from exllamav2.ext import exllamav2_ext as ext_c
 from exllamav2.capture_gate import capture_gate
 
+# EXL2_TP_GRAPH_LOG=1: opt-in [TP graph] capture / first-replay telemetry. Default OFF --
+# with KV-envelope recaptures + per-(B,q_len) shapes these lines spam steady serving.
+_GRAPH_LOG = None
+
+
+def _graph_log_on():
+    global _GRAPH_LOG
+    if _GRAPH_LOG is None:
+        _GRAPH_LOG = os.environ.get("EXL2_TP_GRAPH_LOG", "0") == "1"
+    return _GRAPH_LOG
+
 # BUG 110: dump the Python stack of every thread on SIGSEGV so a graph-replay crash
 # pinpoint the offending runner/key instead of only the native cuGraphLaunch frame.
 faulthandler.enable()
@@ -347,7 +358,8 @@ class TPGraphRunner:
         torch.cuda.synchronize(dev0)
 
         torch.cuda.synchronize(dev0)
-        print(f"[TP graph] captured key={self.key} dev={dev0}", flush=True)
+        if _graph_log_on():
+            print(f"[TP graph] captured key={self.key} dev={dev0}", flush=True)
 
     def release(self):
         """
@@ -368,7 +380,7 @@ class TPGraphRunner:
         self.aux_buf = None
 
     def replay(self):
-        if self.num_replays == 0:
+        if self.num_replays == 0 and _graph_log_on():
             print(f"[TP graph] first replay key={self.key}", flush=True)
         self.graph.replay()
         self.num_replays += 1

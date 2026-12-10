@@ -186,6 +186,12 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 # collective; a divergent tap set would desync the graph state mode).
                 ctx["model"]._dflash_aux_taps = list(args[0])
                 conn.send(("ok", None))
+            elif cmd == "set-mm-embeddings":
+                # Multimodal (vision) indexed embeddings for the active jobs. Published
+                # on the model so EVERY prefill forward path picks them up via the
+                # embedding module without per-command threading. None clears.
+                ctx["model"]._mm_indexed_embeddings = args[0]
+                conn.send(("ok", None))
             elif cmd == "load-lora":
                 # LoRA on MP (theplan.md §13): every rank loads the adapter onto its
                 # own shard (A/B views + embed shard prepared by update_loras).
@@ -4039,6 +4045,18 @@ class TPProcessGroup:
         for device, w in sorted(self.workers.items()):
             w.recv()
         return out
+
+    def set_mm_embeddings(self, indexed_embeddings):
+        """Publish the active jobs' multimodal indexed embeddings on EVERY rank's
+        model (master + workers). The embedding module reads them on any prefill
+        forward; decode ids never match the placeholder ranges so this is inert on
+        decode/graphs. Pass None to clear. Called on the scheduler thread at vision
+        job admission / finish (the union of active jobs' embeddings)."""
+        self.model._mm_indexed_embeddings = indexed_embeddings
+        for device, w in sorted(self.workers.items()):
+            w.send("set-mm-embeddings", (indexed_embeddings,))
+        for device, w in sorted(self.workers.items()):
+            w.recv()
 
     def forward_row_states(self, row, input_ids):
         """Eager prefill chunk on one row returning (logits, row_states) where

@@ -81,6 +81,19 @@ def _dbg_tokens_on():
     return _DBG_TOKENS
 
 
+# EXL2_MTP_BATCH_LOG=1: opt-in verbose [mtp-mp-batch] telemetry (the every-50-round
+# acc/emit/ms summary + acc-bypass engage/disengage transitions). Default OFF -- these
+# spam the console under steady serving. Genuine warnings stay unconditional.
+_BATCH_LOG = None
+
+
+def _batch_log_on():
+    global _BATCH_LOG
+    if _BATCH_LOG is None:
+        _BATCH_LOG = os.environ.get("EXL2_MTP_BATCH_LOG", "0") == "1"
+    return _BATCH_LOG
+
+
 def _eagle_dbg_round(tag, pos, mode_b, W, draft, tgt_pred, p_draft, m_acc,
                      bonus_id, emitted, tokenizer):
     def dec(ids):
@@ -1610,23 +1623,25 @@ class MTPMPBatchDriver:
                             self._bypass = False
                             self._full_rounds = 0
                             self._acc_ema = 0.0
-                            print(f"[mtp-mp-batch] acc-bypass DISENGAGED: probe "
-                                  f"acc/round {_pavg:.3f} -- drafting restored", flush=True)
+                            if _batch_log_on():
+                                print(f"[mtp-mp-batch] acc-bypass DISENGAGED: probe "
+                                      f"acc/round {_pavg:.3f} -- drafting restored", flush=True)
                 elif not self._bypass and self._full_rounds >= 24 \
                         and self._acc_ema < 0.15:
                     self._bypass = True
                     self._bypass_rounds = 0
                     self._next_probe = 256
-                    print(f"[mtp-mp-batch] acc-bypass ENGAGED: acc/round EMA "
-                          f"{self._acc_ema:.3f} < 0.15 -- 1-row decode rounds "
-                          f"(draft skipped); probe every 256 rounds", flush=True)
+                    if _batch_log_on():
+                        print(f"[mtp-mp-batch] acc-bypass ENGAGED: acc/round EMA "
+                              f"{self._acc_ema:.3f} < 0.15 -- 1-row decode rounds "
+                              f"(draft skipped); probe every 256 rounds", flush=True)
         # Sparse draft head: count every row's committed tokens (accepted drafts +
         # bonus) in ONE observation -- the scalar driver's per-round observe, batched.
         if hasattr(self.drafter, "observe_tokens"):
             self.drafter.observe_tokens(torch.tensor(
                 [t for r in rows + _force for t in self.rows[r]["pending"]],
                 dtype=torch.long))
-        if self.mtp_rounds % 50 == 0:
+        if self.mtp_rounds % 50 == 0 and _batch_log_on():
             r = self.mtp_rounds
             agree = (self.draft_agree_sum / self.draft_agree_n
                      if self.draft_agree_n else 0.0)
