@@ -2448,6 +2448,13 @@ def _lazy_stage_layer(cache, row, i, dequant):
                 sk.pop(l, None)
                 sv.pop(l, None)
         if fresh and seq > 0:
+            # The prefix being restored was quantized into the primary by the
+            # PREVIOUS chunk's KV-write, which runs async on the compute stream.
+            # Drain this device before the dequant reads the primary, so a chunk-2
+            # restore cannot read primary bytes the chunk-1 quantize has not
+            # committed yet (deterministic mid-prefill launch failure at the first
+            # chunk that restores a non-empty prefix).
+            torch.cuda.synchronize(device)
             dequant(i, row, 0, seq, sk[i][0, :seq], sv[i][0, :seq])
             cache._i8_stage_fill[row] = seq
     torch.cuda.synchronize(device)
