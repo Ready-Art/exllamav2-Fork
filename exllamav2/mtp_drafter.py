@@ -1344,6 +1344,7 @@ class Gemma4AssistantDrafter:
                  and getattr(getattr(self.target, "cache", None), "int8_primary", False))
         if B in self._b_graph_failed or (not _ipc and self._b_st is None):
             return None
+        _capture_sent = False
         try:
             import flashinfer
             from exllamav2 import attn_backend
@@ -1462,6 +1463,7 @@ class Gemma4AssistantDrafter:
                     for d, w in sorted(self.target.workers.items()):
                         w.send("draft-xattn-graph", ("capture", ent["dist_specs"], _fl, _sl,
                                                      list(self._b_rows), W, B, self.num_q_heads, self.num_kv_heads))
+                    _capture_sent = True
                 with torch.cuda.device(dev):
                     s = torch.cuda.Stream(dev)
                     s.wait_stream(torch.cuda.current_stream(dev))
@@ -1482,6 +1484,10 @@ class Gemma4AssistantDrafter:
         except Exception as e:
             self._b_graph_failed.add(B)
             self._b_graphs.pop(B, None)
+            # A capture that raised AFTER fanning out "capture" leaves the workers'
+            # completion replies undrained -> pipe desync (2026-12-10 crash). Drain them.
+            if _capture_sent:
+                self.target._drain_pending_replies()
             print(f"[mtp-drafter] batch graph capture failed B={B} "
                   f"({type(e).__name__}: {e}); eager fallback", flush = True)
             return None
@@ -1508,10 +1514,15 @@ class Gemma4AssistantDrafter:
                 w.send("draft-xattn-graph", ("replay", ent["dist_specs"], _fl, _sl,
                                              list(self._b_rows), self.num_draft_tokens, B,
                                              self.num_q_heads, self.num_kv_heads))
-        ent["graph"].replay()
-        if ent.get("dist"):
-            for d, w in sorted(self.target.workers.items()):
-                w.recv()
+        try:
+            ent["graph"].replay()
+            if ent.get("dist"):
+                for d, w in sorted(self.target.workers.items()):
+                    w.recv()
+        except Exception:
+            if ent.get("dist"):
+                self.target._drain_pending_replies()
+            raise
         return ent["ids"].cpu()                          # (B, window)
 
     # ------------------------------------------------------------------ draft graph (FI)
@@ -1678,6 +1689,7 @@ class Gemma4AssistantDrafter:
         _ipc = self._ipc_graph_ok()
         if not _ipc and self._kf_base is None and not self._int8_kv:
             return
+        _capture_sent = False
         try:
             import flashinfer
             from exllamav2 import attn_backend
@@ -1786,6 +1798,7 @@ class Gemma4AssistantDrafter:
                 for d, w in sorted(self.target.workers.items()):
                     w.send("draft-xattn-graph", ("capture", _dist_specs, _fl, _sl, _rm,
                                                  W, 1, self.num_q_heads, self.num_kv_heads))
+                _capture_sent = True
             with torch.cuda.device(dev):
                 s = torch.cuda.Stream(dev)
                 s.wait_stream(torch.cuda.current_stream(dev))
@@ -1806,6 +1819,10 @@ class Gemma4AssistantDrafter:
             self._graph_failed = True
             self._draft_graph = None
             self._gpu_embed = None   # don't hold 2.7 GB for a path that won't be used
+            # Drain workers' undrained capture replies so a failed capture can't desync
+            # the pipe (2026-12-10 draft_head_rows_assist None-part crash).
+            if _capture_sent:
+                self.target._drain_pending_replies()
             print(f"[mtp-drafter] graph capture failed ({type(e).__name__}: {e}); "
                   f"eager fallback", flush = True)
 
@@ -1834,10 +1851,15 @@ class Gemma4AssistantDrafter:
             for d, w in sorted(self.target.workers.items()):
                 w.send("draft-xattn-graph", ("replay", self._dist_specs, _fl, _sl, _rm,
                                              self.num_draft_tokens, 1, self.num_q_heads, self.num_kv_heads))
-        self._draft_graph.replay()
-        if getattr(self, "_g_dist", False):
-            for d, w in sorted(self.target.workers.items()):
-                w.recv()
+        try:
+            self._draft_graph.replay()
+            if getattr(self, "_g_dist", False):
+                for d, w in sorted(self.target.workers.items()):
+                    w.recv()
+        except Exception:
+            if getattr(self, "_g_dist", False):
+                self.target._drain_pending_replies()
+            raise
         return self._g_ids.cpu()                         # (1, window)
 
     def _probe_hidden(self, last_token, last_state, pos):

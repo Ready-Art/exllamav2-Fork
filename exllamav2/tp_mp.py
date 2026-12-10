@@ -2712,24 +2712,66 @@ class TPProcessGroup:
         for _, w in sorted(self.workers.items()):
             w.recv()
 
+    def _drain_pending_replies(self, timeout=0.5):
+        """Discard undrained worker replies after a fanout's master-side step raised
+        BEFORE its recv() loop. Left in the pipe, a stale ('ok', None) desyncs every
+        later fanout: a discard-style recv (draft_head_logits_assist / cross_attn_dist)
+        silently absorbs it, shifting the pipe until a result-using fanout
+        (draft_head_rows_assist) unpacks None -- the 2026-12-10 TypeError crash. Poll
+        each worker with a short timeout; a worker blocked mid-NCCL rendezvous holds no
+        reply (poll times out) and the group is already deadlocked, so skipping loses
+        nothing. Never raises."""
+        for _, w in sorted(self.workers.items()):
+            try:
+                # Wait briefly for the worker's reply (it may still be completing), then
+                # drain any further immediately-available replies without waiting. A
+                # silent/blocked worker costs one timeout; a replied worker drains fast.
+                if w.conn.poll(timeout):
+                    w.conn.recv()
+                    while w.conn.poll(0):
+                        w.conn.recv()
+            except Exception:
+                pass
+
     def draft_head_logits_assist(self, hidden):
         hc = hidden.detach().cpu()
         for device, w in sorted(self.workers.items()):
             w.send("draft-head-assist", (hc,))
-        with torch.cuda.stream(_compute_stream(self.master_ctx["device"])):
-            out = _worker_draft_head_assist(self.master_ctx, hidden)
-            torch.cuda.current_stream().synchronize()
-        for _, w in sorted(self.workers.items()):
-            w.recv()
+        try:
+            with torch.cuda.stream(_compute_stream(self.master_ctx["device"])):
+                out = _worker_draft_head_assist(self.master_ctx, hidden)
+                torch.cuda.current_stream().synchronize()
+            for _, w in sorted(self.workers.items()):
+                w.recv()
+        except Exception:
+            self._drain_pending_replies()
+            raise
         return out
 
     def draft_head_rows_assist(self, ids):
         ids_cpu = ids.detach().cpu().long()
         for device, w in sorted(self.workers.items()):
             w.send("head-rows-assist", (ids_cpu,))
-        parts = [_worker_head_rows_assist(self.master_ctx, ids_cpu)]
-        for _, w in sorted(self.workers.items()):
-            parts.append(w.recv())
+        try:
+            parts = [_worker_head_rows_assist(self.master_ctx, ids_cpu)]
+            for _, w in sorted(self.workers.items()):
+                parts.append(w.recv())
+        except Exception:
+            self._drain_pending_replies()
+            raise
+        # Desync guard: every part must be a (gids, rows) pair. A None or wrong-type
+        # part means a stale reply from an earlier interrupted fanout leaked into this
+        # one. Fail loudly WITH the breadcrumb trail (localizes the originating fanout)
+        # instead of a cryptic TypeError unpacking None.
+        if any(not isinstance(p, (tuple, list)) or len(p) != 2 for p in parts):
+            from exllamav2 import crash_debug
+            crash_debug.crumb("head-rows:DESYNC", "malformed part types=%s (stale worker reply)"
+                              % [type(p).__name__ for p in parts])
+            crash_debug.dump(header="draft_head_rows_assist pipe desync (malformed part)")
+            self._drain_pending_replies()
+            raise RuntimeError(
+                "draft_head_rows_assist: worker pipe desync (malformed part) -- an earlier "
+                "fanout left an undrained reply; see [crash-dbg] trail above")
         H = self.master_ctx["draft_head_shard"].shape[1]
         out = torch.empty(ids_cpu.numel(), H, dtype=torch.half)
         for gids, rows in parts:
@@ -3048,10 +3090,14 @@ class TPProcessGroup:
                 None if row_map is None else list(row_map), nq_global, total_kvh, B)
         for device, w in sorted(self.workers.items()):
             w.send("draft-xattn-dist", args)
-        with torch.cuda.stream(_compute_stream(self.master_ctx["device"])):
-            out = _worker_draft_xattn_dist(self.master_ctx, *args)
-        for device, w in sorted(self.workers.items()):
-            w.recv()
+        try:
+            with torch.cuda.stream(_compute_stream(self.master_ctx["device"])):
+                out = _worker_draft_xattn_dist(self.master_ctx, *args)
+            for device, w in sorted(self.workers.items()):
+                w.recv()
+        except Exception:
+            self._drain_pending_replies()
+            raise
         return out.to(q.device)
 
     def draft_cross_attn_dist_graph(self, q, layer_idx, q_buf, p_buf, kvl, rmap,
