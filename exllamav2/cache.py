@@ -2429,6 +2429,20 @@ def _lazy_stage_layer(cache, row, i, dequant):
         # Free every OTHER full layer's transient staging for this row. SWA
         # rings stay (bounded, restored whole); persistent fp16 sides are
         # storage views, cheap to drop and re-create on next access.
+        #
+        # The attention kernel that consumed a staging buffer runs ASYNC on its
+        # device's compute stream. Dropping the last reference here hands the block
+        # back to the caching allocator at once; under VRAM pressure (deep
+        # cache_size) the next allocation reuses it while that kernel still reads
+        # it -> cudaErrorLaunchFailure mid-prefill. The trailing synchronize below
+        # only covers THIS layer's device, not the freed layers' devices, so drain
+        # each freed buffer's device BEFORE releasing it.
+        _free_devs = set()
+        for l in sk.keys():
+            if l != i and not cache.is_swa_layer[l]:
+                _free_devs.add(cache.model.cache_map.get(l, cache.fixed_device))
+        for _d in _free_devs:
+            torch.cuda.synchronize(_d)
         for l in list(sk.keys()):
             if l != i and not cache.is_swa_layer[l]:
                 sk.pop(l, None)
