@@ -490,6 +490,11 @@ class ExLlamaV2:
             self.loaded = True
             cleanup_stfiles()
 
+            # Per-layer on-demand requant (opt-in; EXL2_REQUANT_WEIGHTS / _MAP).
+            if not lazy:
+                from exllamav2.requant import apply_requant
+                apply_requant(self)
+
 
     def load_tp(
         self,
@@ -850,6 +855,12 @@ class ExLlamaV2:
             # first TP GEMM dereferences a NULL ctx->streams[dev].
             self.tp_context.finalize()
 
+        # Per-layer on-demand requant (opt-in; EXL2_REQUANT_WEIGHTS / EXL2_REQUANT_MAP).
+        # Each rank requantizes its OWN shard with the identical map/mode, so the
+        # never-upcast decision is consistent across ranks. No-op when off.
+        from exllamav2.requant import apply_requant
+        apply_requant(self)
+
     def load_autosplit(
         self,
         cache: ExLlamaV2CacheBase,
@@ -1061,8 +1072,30 @@ class ExLlamaV2:
             self.loaded = True
             cleanup_stfiles()
 
+            # Per-layer on-demand requant (opt-in; EXL2_REQUANT_WEIGHTS / _MAP).
+            from exllamav2.requant import apply_requant
+            apply_requant(self)
+
         if 'yield' in locals():
             yield
+
+
+    def requantize_layers(self, spec: dict) -> dict:
+        """Runtime on-demand requant (hot swap). spec = {"target": fmt} and/or
+        {"map": {pattern: target}}. Enforces the never-upcast guard, requantizes
+        eligible layers in place, then releases the captured TP graphs so they
+        recapture against the new weight addresses (BUG 121: weight tensors are
+        graph-baked; freeing them under a live graph corrupts replay). The caller
+        must ensure the model is IDLE (no in-flight generation) -- see the tabby
+        admin endpoint. MP: TPProcessGroup.requantize_layers broadcasts this to
+        every rank so the per-layer decision is identical across shards."""
+        from exllamav2.requant import requantize_layers
+        from exllamav2.capture_gate import capture_gate
+        report = requantize_layers(self, spec)
+        if report["requanted"] and getattr(self, "tp_graph", None) is not None:
+            with capture_gate():
+                self.tp_graph.clear()
+        return report
 
 
     def unload(self):

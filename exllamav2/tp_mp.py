@@ -215,6 +215,13 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                     _l.unload()
                 ctx["loras"] = []
                 conn.send(("ok", None))
+            elif cmd == "requant":
+                # Per-layer on-demand requant (hot swap): this rank requantizes its
+                # OWN shard with the identical spec (never-upcast guard), then
+                # releases its captured TP graphs so they recapture at the new weight
+                # addresses. Must be called while the model is idle.
+                result = ctx["model"].requantize_layers(args)
+                conn.send(("ok", result))
             elif cmd == "set-lora-row":
                 # Per-cache-row adapter identity (0 = base). The graph replay staging
                 # derives the per-row LoRA masks from this on every rank.
@@ -4023,6 +4030,23 @@ class TPProcessGroup:
         if lids:
             for r in range(len(lids)):
                 self.set_row_lora(r, 0)
+
+    def requantize_layers(self, spec: dict) -> dict:
+        """Runtime on-demand requant on EVERY rank (master + workers). Each rank
+        requantizes its own shard with the identical spec and releases its TP graphs
+        (recapture at the new weight addresses). Must be called while idle. Returns
+        the master's report; worker reports are checked for requant-count agreement."""
+        for device, w in sorted(self.workers.items()):
+            w.send("requant", spec)
+        reports = []
+        for device, w in sorted(self.workers.items()):
+            reports.append(w.recv())
+        master = self.model.requantize_layers(spec)
+        for r in reports:
+            if isinstance(r, dict) and r.get("requanted") != master["requanted"]:
+                print(f"[requant] WARNING: rank requant count {r.get('requanted')} != "
+                      f"master {master['requanted']} (shard geometry differs)", flush=True)
+        return master
 
     def set_row_lora(self, row: int, lora_id: int):
         """Assign a cache row's adapter identity on every rank. The scheduler calls

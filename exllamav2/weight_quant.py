@@ -156,6 +156,42 @@ def dequant_q6(q: torch.Tensor, s: torch.Tensor, group: int) -> torch.Tensor:
     return out
 
 
+INT8_GROUP = 128
+
+
+def int8_group_for(K: int) -> int:
+    """Group size for a K-wide INT8 weight: 128 when it divides K, else 0 (caller
+    stays as-is). Per-group(128) matches the lm_head / drafter INT8 scheme; finer
+    fallbacks are not used because the mtp_int8_gemm kernel is validated at 128."""
+    return INT8_GROUP if K % INT8_GROUP == 0 else 0
+
+
+def quantize_int8(w: torch.Tensor, group: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric per-group INT8 (range -127..127). w (N, K) fp16/fp32 ->
+    (q int8 (N, K), fp16 scales (N, K/group)). Requires K % group == 0."""
+    N, K = w.shape
+    assert K % group == 0, f"quantize_int8: group {group} must divide K {K}"
+    ng = K // group
+    q = torch.empty((N, K), dtype=torch.int8, device=w.device)
+    s = torch.empty((N, ng), dtype=torch.half, device=w.device)
+    for i in range(0, N, 4096):
+        blk = w[i:i + 4096].float().view(-1, ng, group)
+        sc = blk.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+        q[i:i + blk.shape[0]] = torch.round(blk / sc).clamp_(-127, 127).to(torch.int8).view(-1, K)
+        s[i:i + blk.shape[0]] = sc.squeeze(-1).half()
+    return q.contiguous(), s.contiguous()
+
+
+def dequant_int8(q: torch.Tensor, s: torch.Tensor, group: int) -> torch.Tensor:
+    """fp16 reconstruction of per-group INT8 rows (cold / large-m paths only).
+    q (n, K) int8, s (n, K/group) fp16 -> (n, K) fp16."""
+    n, K = q.shape
+    out = torch.empty((n, K), dtype=torch.half, device=q.device)
+    for i in range(0, n, 32768):
+        out[i:i + 32768] = q[i:i + 32768].half() * s[i:i + 32768].repeat_interleave(group, dim=1)
+    return out
+
+
 def dequant_int4(q: torch.Tensor, s: torch.Tensor, group: int) -> torch.Tensor:
     """fp16 reconstruction of packed INT4 rows (cold paths only: sparse-head
     rebuild row fetch, DFlash full-head assembly, W8A16 prefill blocks).

@@ -124,6 +124,13 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         self._head_int8 = False
         self._w8_scale = None
         self._head_bits = 8
+        # Per-layer on-demand requant (exllamav2/requant.py): weight-only storage in
+        # the EXL2.5 rotated space; the activation transform still applies at forward.
+        self._requant = False
+        self._rq_weight = None
+        self._rq_scale = None
+        self._rq_bits = 0
+        self._rq_group = 0
         self.offload = False
         self.q_tensors_cpu = None
         self._offload_shared = None
@@ -330,6 +337,11 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         self._head_int8 = False
         self._w8_scale = None
         self._head_bits = 8
+        self._requant = False
+        self._rq_weight = None
+        self._rq_scale = None
+        self._rq_bits = 0
+        self._rq_group = 0
 
         if self.q_handle is not None:
             for h in (self.q_handle if isinstance(self.q_handle, list) else [self.q_handle]):
@@ -472,7 +484,16 @@ class ExLlamaV2Linear(ExLlamaV2Module):
 
         else:
 
-            if self._head_int8:
+            if self._requant:
+                # Per-layer requant (weight-only in EXL2.5 rotated space): apply the
+                # activation transform + weight-only matmul. Output width is the local
+                # shard N (== out_features on the single-device path).
+                from exllamav2.requant import requant_gemm
+                _x = hidden_states.view(-1, hidden_states.shape[-1])
+                hidden_states_out = requant_gemm(
+                    self, _x, kwargs.get("pre_transformed", False)).view(
+                    hidden_states.shape[:-1] + (self._rq_weight.shape[0],))
+            elif self._head_int8:
                 # INT8/INT4 weight-only head (EXL2_HEAD_WEIGHTS / EXL2_HEAD_INT8):
                 # same raw logits contract as the fp16 matmul -- bias/prescale/
                 # LoRA-head select/vocab AG below are unchanged.
@@ -662,17 +683,27 @@ class ExLlamaV2Linear(ExLlamaV2Module):
                 eager_large_ok = True
             )
 
-        # BUG 66: C++ takes Sequence[int]; a rank-local worker has a scalar handle.
-        _handles = self.q_handle if isinstance(self.q_handle, (list, tuple)) else [self.q_handle]
-        ext_c.gemm_half_q_half_tp(
-            hidden_states,
-            _handles,
-            outputs,
-            force_cuda,
-            ctx.ext_tp_context,
-            -1,
-            kwargs.get("pre_transformed", False)
-        )
+        if self._requant:
+            # Per-layer requant: weight-only GEMM per shard (scalar-shard / MP
+            # rank-local only; in-process-TP list shards are not requantized). The
+            # broadcast/output-buffer/LoRA/gather contract above/below is unchanged.
+            from exllamav2.requant import requant_gemm
+            _pre_tf = kwargs.get("pre_transformed", False)
+            assert len(hidden_states) == 1, "requant supports scalar-shard (MP rank-local) only"
+            for hs, out in zip(hidden_states, outputs):
+                out.copy_(requant_gemm(self, hs, _pre_tf))
+        else:
+            # BUG 66: C++ takes Sequence[int]; a rank-local worker has a scalar handle.
+            _handles = self.q_handle if isinstance(self.q_handle, (list, tuple)) else [self.q_handle]
+            ext_c.gemm_half_q_half_tp(
+                hidden_states,
+                _handles,
+                outputs,
+                force_cuda,
+                ctx.ext_tp_context,
+                -1,
+                kwargs.get("pre_transformed", False)
+            )
 
         # Per-row LoRA (theplan.md §13), column-parallel: A replicated (in, r), B sliced
         # to this shard's output range (zero-copy view). The input is full-width on every
