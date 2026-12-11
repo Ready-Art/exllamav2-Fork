@@ -115,6 +115,46 @@ def _eagle_dbg_round(tag, pos, mode_b, W, draft, tgt_pred, p_draft, m_acc,
           f"bonus={bonus_id} {dec([bonus_id])!r}", flush=True)
 
 
+def _adaptive_window(W_base, cur_W, acc_ema, draft_step, nondraft):
+    """Ctx-adaptive draft window: pick W in [1, W_base] maximizing modeled
+    throughput (1 + p + ... + p^W) / (nondraft + W*draft_step), where p is the
+    per-position acceptance probability fitted to the recent acc/round EMA
+    (acc = p + p^2 + ... + p^cur_W, geometric draft-survival model). Acceptance
+    falls as context grows (drafter feature drift), so the optimum W shrinks
+    with kv automatically -- no context threshold to tune. Hysteresis: switch
+    only on a >3% modeled gain over the current W."""
+    if W_base <= 1 or cur_W < 1 or draft_step <= 0 or nondraft <= 0:
+        return cur_W
+    lo, hi = 0.01, 0.99
+    for _ in range(14):
+        mid = (lo + hi) * 0.5
+        s = 0.0
+        pw = 1.0
+        for _i in range(cur_W):
+            pw *= mid
+            s += pw
+        if s < acc_ema:
+            lo = mid
+        else:
+            hi = mid
+    p = (lo + hi) * 0.5
+
+    def tp(W):
+        emit = 1.0
+        pw = 1.0
+        for _i in range(W):
+            pw *= p
+            emit += pw
+        return emit / (nondraft + W * draft_step)
+
+    best_W, best_tp = cur_W, tp(cur_W)
+    for W in range(1, W_base + 1):
+        t = tp(W)
+        if t > best_tp:
+            best_W, best_tp = W, t
+    return best_W if best_tp > tp(cur_W) * 1.03 else cur_W
+
+
 class MTPMPDriver:
     """One-token-at-a-time MTP speculation over a ``TPProcessGroup`` target."""
 
@@ -871,6 +911,14 @@ class MTPMPBatchDriver:
         self._probe_rounds = 0
         self._acc_ema = 0.0
         self._full_rounds = 0
+        # Ctx-adaptive draft window (EXL2_MTP_ADAPTIVE_W, default ON): shrink W
+        # when long-context acceptance drops, grow it back when acceptance is
+        # high. Uses the same acc EMA as the bypass plus per-round cost EMAs.
+        self._adaptive_enabled = os.environ.get("EXL2_MTP_ADAPTIVE_W", "1") != "0"
+        self._ad_draft_step = 0.0
+        self._ad_nondraft = 0.0
+        self._ad_W = int(window)
+        self._ad_next_eval = 32
 
     # -- per-row lifecycle -------------------------------------------------
 
@@ -1261,6 +1309,21 @@ class MTPMPBatchDriver:
                 W = 0
                 self._bypass_rounds += 1
 
+        # Ctx-adaptive window: re-evaluate every 16 rounds once acceptance and
+        # cost stats exist (long-context acceptance drop shrinks W; recovery
+        # grows it back toward the configured base).
+        if self._adaptive_enabled and not self._bypass and W > 0 and not _probing \
+                and self._full_rounds >= 32 and self.mtp_rounds >= self._ad_next_eval:
+            self._ad_next_eval = self.mtp_rounds + 16
+            _nw = _adaptive_window(self.W, W, self._acc_ema,
+                                   self._ad_draft_step, self._ad_nondraft)
+            if _nw != W:
+                if _batch_log_on():
+                    print(f"[mtp-mp-batch] adaptive W: {W} -> {_nw} "
+                          f"(acc EMA {self._acc_ema:.3f})", flush=True)
+                W = _nw
+            self._ad_W = W
+
         for r in rows:
             row = self.rows[r]
             if cache.seq_lens[r] != row["expected_pos"]:
@@ -1306,7 +1369,8 @@ class MTPMPBatchDriver:
                 base_tok, base_state, list(pos), W)             # (B, W) CPU
         else:
             draft = torch.zeros((len(rows), 0), dtype=torch.long)
-        self.t_draft += self._time.perf_counter() - _t
+        _draft_dt = self._time.perf_counter() - _t
+        self.t_draft += _draft_dt
 
         # Batched verify: [bonus, drafts] per row. Row 0 commits the bonus KV; rows
         # 1..W write the drafts. vlogits[k] predicts the token after verify row k.
@@ -1704,14 +1768,24 @@ class MTPMPBatchDriver:
         self.t_rewind += self._time.perf_counter() - _t
         self.mtp_rounds += 1
         self.mtp_emitted += sum(len(self.rows[r]["pending"]) for r in rows + _force)
-        self.t_round += self._time.perf_counter() - _t0
-        # Acceptance-gated bypass bookkeeping (per-round accepted drafts / row).
-        if self._bypass_enabled and self.W > 0:
+        _round_wall = self._time.perf_counter() - _t0
+        self.t_round += _round_wall
+        # Acceptance-gated bypass + adaptive-window bookkeeping (per-round
+        # accepted drafts / row).
+        if (self._bypass_enabled or self._adaptive_enabled) and self.W > 0:
             if W > 0:
                 _a = (self.mtp_acc - _acc_before) / max(1, len(rows))
                 self._full_rounds += 1
                 self._acc_ema = _a if self._full_rounds == 1 else \
                     self._acc_ema + (_a - self._acc_ema) / 16.0
+                if self._adaptive_enabled:
+                    _ds = _draft_dt / W
+                    _nd = _round_wall - _draft_dt
+                    if self._full_rounds == 1:
+                        self._ad_draft_step, self._ad_nondraft = _ds, _nd
+                    else:
+                        self._ad_draft_step += (_ds - self._ad_draft_step) / 16.0
+                        self._ad_nondraft += (_nd - self._ad_nondraft) / 16.0
                 if _probing:
                     self._probe_acc += _a
                     self._probe_rounds += 1
