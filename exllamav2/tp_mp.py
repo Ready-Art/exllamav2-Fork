@@ -42,6 +42,7 @@ import signal
 import threading
 import traceback
 import uuid
+import functools
 from multiprocessing import Process, Pipe
 
 import torch
@@ -2235,6 +2236,26 @@ class TPWorkerHandle:
 
 from exllamav2.mtp_mp import MTPMPDriver   # MTP driver for the MP backend
 
+
+def _fanout_drain(fn):
+    """Wrap a TP fanout so ANY exception drains undrained worker replies before
+    re-raising. A fanout whose master-side step raises AFTER send() but BEFORE its
+    recv() loop leaves the workers' ("ok", None) acks in the pipe; a later
+    result-using fanout (draft_head_rows_assist) then unpacks a stale None -- the
+    worker-pipe desync crash. Draining on the error path keeps the pipe aligned.
+    Happy path is untouched (no extra recv/poll); a worker blocked mid-NCCL holds
+    no reply, so the bounded drain poll times out harmlessly. See
+    _drain_pending_replies. Applied to every fanout that sends to workers."""
+    @functools.wraps(fn)
+    def wrapper(self, *a, **k):
+        try:
+            return fn(self, *a, **k)
+        except Exception:
+            self._drain_pending_replies()
+            raise
+    return wrapper
+
+
 class TPProcessGroup:
     """
     Spawns and owns one worker process per GPU.
@@ -2557,6 +2578,7 @@ class TPProcessGroup:
             except Exception:
                 pass
 
+    @_fanout_drain
     def _enable_dflash(self, drafter):
         """DFlash wiring: aux taps on every rank, the full lm_head copy (vocab
         shards gathered), the drafter's KV allocation, and load-time warmup of
@@ -2639,6 +2661,7 @@ class TPProcessGroup:
                 except Exception:
                     pass
 
+    @_fanout_drain
     def forward_state(self, input_ids, last_id_only = True, cpu_logits = True,
                       return_row_aux = False):
         """Distributed forward that returns ``(logits, last_state)``.
@@ -2665,6 +2688,7 @@ class TPProcessGroup:
             return logits, state, aux
         return out
 
+    @_fanout_drain
     def draft_head_logits(self, hidden):
         """Multi-GPU drafter: full-head logits via the target's vocab-parallel head
         shards (no full head copy on the master). hidden (B, H) -> (B, vocab) on
@@ -2679,6 +2703,7 @@ class TPProcessGroup:
             w.recv()
         return out
 
+    @_fanout_drain
     def draft_head_rows(self, ids):
         """Gather head rows for global vocab ids from the ranks' shards (drafter
         sparse-head rebuild). ids sorted ascending -> (len(ids), H) fp16 on master."""
@@ -2711,6 +2736,7 @@ class TPProcessGroup:
     # the target lm_head, so it is sharded from the assistant checkpoint over the
     # same VC vocab ranges and fanned out separately from draft_head_logits.
 
+    @_fanout_drain
     def load_draft_head_shards(self, draft_dir):
         # Each rank computes its OWN VC range (geometry is rank-local at this point).
         for device, w in sorted(self.workers.items()):
@@ -2787,6 +2813,7 @@ class TPProcessGroup:
             out[torch.searchsorted(ids_cpu, gids)] = rows
         return out.to(self.master_ctx["device"])
 
+    @_fanout_drain
     def fanout_eagle_tp_draft(self, tok, h, slots, W):
         """TP-sharded EAGLE draft: send the seed to the workers (they run the
         matching W-step eagle_tp_step loop in NCCL lockstep on draft_group). The
@@ -2809,6 +2836,7 @@ class TPProcessGroup:
         return _eagle_tp_head_gather(hl, self.master_ctx["draft_group"], split,
                                      self.config.vocab_size, hl.device)
 
+    @_fanout_drain
     def setup_xattn_ipc(self, drafter):
         """No-shadow graph-safe cross-attn: map every rank's source-layer KV buffers via
         IPC so the master can attend them IN PLACE via P2P (no gathered copy, no per-step
@@ -3207,6 +3235,7 @@ class TPProcessGroup:
             page_size=page, pos_encoding_mode="NONE", window_left=window_left,
             logits_soft_cap=None, sm_scale=1.0, q_data_type=torch.half, kv_data_type=torch.half)
 
+    @_fanout_drain
     def draft_cross_attn(self, q, layer_idx, kv_lens, window_left, nq_global, total_kvh, row_map=None):
         """No-shadow distributed drafter cross-attention. q (B, nq_global, hd) RoPE'd on
         the drafter device; each rank attends its native target-cache KV slice for its
@@ -3223,6 +3252,7 @@ class TPProcessGroup:
             parts.append(w.recv())
         return torch.cat(parts, dim=1).to(q.device)
 
+    @_fanout_drain
     def mtp_set_seq_len(self, n):
         """Distributed rewind: moves the master cache AND every worker cache to ``n``.
         The SWA ring shift is a deterministic function of ``current_seq_len`` (BUG 94),
@@ -3249,6 +3279,7 @@ class TPProcessGroup:
         if hasattr(self.mtp_drafter, "trim") and not getattr(self.mtp_drafter, "is_dflash", False):
             self.mtp_drafter.trim(n)
 
+    @_fanout_drain
     def snapshot_prompt_ring(self):
         """Save every rank's SWA ring + window_beg at the current position (the end
         of a fresh prompt prefill). Enables exact restore to this prompt boundary
@@ -3268,6 +3299,7 @@ class TPProcessGroup:
             w.recv()
         self._ring_backup_seq = seq
 
+    @_fanout_drain
     def restore_prompt_ring(self, seq):
         """Rewind every rank to the snapshot position and copy the saved rings back.
         Returns False if no snapshot exists for exactly this position."""
@@ -3292,6 +3324,7 @@ class TPProcessGroup:
             self.mtp_drafter.trim(seq)
         return True
 
+    @_fanout_drain
     def mtp_reset_cache(self):
         """Distributed full cache reset (current_seq_len = window_beg = 0 on every rank).
         Used by the same-process validation to re-prefill cleanly between runs."""
@@ -3587,6 +3620,7 @@ class TPProcessGroup:
         split = self.model.tp_context.geometry_splits[(hd, qh, kvh, full)]["kv"][0]
         return {dev: b - a for dev, a, b in split}
 
+    @_fanout_drain
     def gather_kv_mtp(self):
         """Give the drafter the target's last full (59) and sliding (58) K/V, joined
         along the kv-head axis, on the drafter's device.
@@ -3780,6 +3814,7 @@ class TPProcessGroup:
                 st["ks"][:swa_len], st["vs"][:swa_len],
                 seq_len, window_beg)
 
+    @_fanout_drain
     def gather_kv_mtp_batch(self, rows):
         """Multi-batch incremental gather: refresh the joined shadow rows for ``rows``
         (the active verify batch). Same delta protocol as gather_kv_mtp, per row: mirror
@@ -3923,6 +3958,7 @@ class TPProcessGroup:
             st["wbs"][r] = mc.window_begs[r]
         return st
 
+    @_fanout_drain
     def forward(self, input_ids, past_len, seq_len, batch_size, last_id_only,
                 graph_verify = False, return_row_states = False, return_row_aux = False):
         """
@@ -3972,6 +4008,7 @@ class TPProcessGroup:
         """Persistent row-scoped cache facade (eager prefill / solo streaming runs)."""
         return self.cache.row_view(row)
 
+    @_fanout_drain
     def forward_batch(self, input_ids, seq_lens, row_map, last_id_only = True,
                       graph_verify = False, return_row_states = False):
         """One graphed multi-batch step. ``seq_lens``/``row_map`` are per-BATCH-ROW
@@ -3997,6 +4034,7 @@ class TPProcessGroup:
             w.recv()
         return out
 
+    @_fanout_drain
     def load_lora(self, directory: str, scaling: float = 1.0) -> int:
         """Load an adapter on EVERY rank (theplan.md §13). Returns the 1-based
         lora_id used for per-row routing (0 = base). Load order must match across
@@ -4018,6 +4056,7 @@ class TPProcessGroup:
         assert all(i == lid for i in ids), "LoRA load order desync across ranks"
         return lid
 
+    @_fanout_drain
     def unload_loras(self):
         for device, w in sorted(self.workers.items()):
             w.send("unload-loras", ())
@@ -4031,6 +4070,7 @@ class TPProcessGroup:
             for r in range(len(lids)):
                 self.set_row_lora(r, 0)
 
+    @_fanout_drain
     def requantize_layers(self, spec: dict) -> dict:
         """Runtime on-demand requant on EVERY rank (master + workers). Each rank
         requantizes its own shard with the identical spec and releases its TP graphs
@@ -4048,6 +4088,7 @@ class TPProcessGroup:
                       f"master {master['requanted']} (shard geometry differs)", flush=True)
         return master
 
+    @_fanout_drain
     def set_row_lora(self, row: int, lora_id: int):
         """Assign a cache row's adapter identity on every rank. The scheduler calls
         this at job admission / reset / clone / cold-restore; reuse matching must
@@ -4065,6 +4106,7 @@ class TPProcessGroup:
         lids = getattr(self.cache, "lora_ids", None)
         return lids[row] if lids else 0
 
+    @_fanout_drain
     def prefill_staging_begin(self, row, needed):
         """INT8-primary batch prefill: open the fp16 staging for row ``row`` on
         every rank (depth >= needed = the position this prefill will reach).
@@ -4080,6 +4122,7 @@ class TPProcessGroup:
         for device, w in sorted(self.workers.items()):
             w.recv()
 
+    @_fanout_drain
     def prefill_staging_begin_batch(self, needed, rows=None):
         """Open fp16 prefill staging for BATCHED PREFILL on every rank. With ``rows``
         (the prefilling cache rows) and lazy staging on, each rank opens the SAME
@@ -4096,6 +4139,7 @@ class TPProcessGroup:
         for device, w in sorted(self.workers.items()):
             w.recv()
 
+    @_fanout_drain
     def prefill_staging_end_batch(self):
         """Free the whole-cache batched staging (row=None)."""
         if not (getattr(self.cache, "int8_primary", False)
@@ -4107,6 +4151,7 @@ class TPProcessGroup:
         for device, w in sorted(self.workers.items()):
             w.recv()
 
+    @_fanout_drain
     def prefill_staging_end(self, row):
         """Close the row's fp16 staging (frees the full-depth fp16 buffers once
         no row is prefilling). Safe to call when staging was never opened."""
@@ -4119,6 +4164,7 @@ class TPProcessGroup:
         for device, w in sorted(self.workers.items()):
             w.recv()
 
+    @_fanout_drain
     def forward_row(self, row, input_ids, last_id_only = True, preprocess_only = False):
         """Eager prefill chunk into one cache row (the scheduler drives the chunk loop
         so decode rounds can interleave between chunks). Returns the master's logits
@@ -4131,6 +4177,7 @@ class TPProcessGroup:
             w.recv()
         return out
 
+    @_fanout_drain
     def forward_prefill_batch(self, input_ids, seq_lens, window_begs, row_map,
                               return_row_states = False, preprocess_only = False,
                               last_id_only = True):
@@ -4152,6 +4199,7 @@ class TPProcessGroup:
             w.recv()
         return out
 
+    @_fanout_drain
     def forward_state_row(self, row, input_ids, last_id_only = True):
         """Solo decode-shaped forward on one row returning (logits, last_state) — the
         MTP heal / recommit path. Eager on every rank (no row-view graph captures)."""
@@ -4162,6 +4210,7 @@ class TPProcessGroup:
             w.recv()
         return out
 
+    @_fanout_drain
     def set_mm_embeddings(self, indexed_embeddings):
         """Publish the active jobs' multimodal indexed embeddings on EVERY rank's
         model (master + workers). The embedding module reads them on any prefill
@@ -4182,6 +4231,7 @@ class TPProcessGroup:
         for device, w in sorted(self.workers.items()):
             w.recv()
 
+    @_fanout_drain
     def forward_row_states(self, row, input_ids):
         """Eager prefill chunk on one row returning (logits, row_states) where
         row_states is (1, T, H) pre-final-norm state per position. Built-in MTP
@@ -4200,6 +4250,7 @@ class TPProcessGroup:
             w.recv()
         return out
 
+    @_fanout_drain
     def mtp_set_seq_lens(self, seq_lens):
         """Distributed per-row rewind: replace every rank's seq_lens list at once."""
         seq_lens = list(seq_lens)
@@ -4214,6 +4265,7 @@ class TPProcessGroup:
             w.recv()
         self.cache.seq_lens[:] = seq_lens
 
+    @_fanout_drain
     def mtp_set_seq_len_row(self, row, n):
         for device, w in sorted(self.workers.items()):
             w.send("set-seqlen-row", (row, n))
@@ -4224,6 +4276,7 @@ class TPProcessGroup:
         if d is not None and getattr(d, "is_builtin", False) and hasattr(d, "trim_row"):
             d.trim_row(row, n)
 
+    @_fanout_drain
     def mtp_gdn_trim(self, n):
         """Job-end hybrid trim (scalar): rewind the GDN recurrent state to the
         emitted frontier using the last verify window, on every rank. The caller
@@ -4241,6 +4294,7 @@ class TPProcessGroup:
         if d is not None and getattr(d, "is_builtin", False):
             d.trim(n)
 
+    @_fanout_drain
     def mtp_gdn_trim_row(self, row, n):
         """Job-end hybrid trim (batch): one row; other rows rewind to their own
         current positions (no-op replays / skipped by the row-rewind bounds)."""
@@ -4259,6 +4313,7 @@ class TPProcessGroup:
         if d is not None and getattr(d, "is_builtin", False) and hasattr(d, "trim_row"):
             d.trim_row(row, n)
 
+    @_fanout_drain
     def mtp_reset_row(self, row):
         """Full reset of one slot (new lineage): position + ring origin + shadow row.
         Other slots are untouched; a stale disconnect abort must not leak across jobs."""
@@ -4273,6 +4328,7 @@ class TPProcessGroup:
         self.abort_flag.clear()
         self.set_row_lora(row, 0)  # new lineage starts at base identity (§13)
 
+    @_fanout_drain
     def clone_row(self, src, dst, p):
         """Shared-prefix prompt cache: copy slot ``src``'s committed K/V state at
         position ``p`` into slot ``dst`` on EVERY rank (full layers [0, p), SWA ring
@@ -4355,6 +4411,7 @@ class TPProcessGroup:
         for device, w in sorted(self.workers.items()):
             w.recv()
 
+    @_fanout_drain
     def truncate_row(self, row, p):
         """Partial prefix reuse: rewind slot ``row`` to position ``p`` on every rank,
         keeping its K/V (full layers ignore rows >= p via seq_len; the SWA ring's valid
@@ -4375,6 +4432,7 @@ class TPProcessGroup:
         for device, w in sorted(self.workers.items()):
             w.recv()
 
+    @_fanout_drain
     def truncate_cache(self, p):
         """Scalar (batch-1) partial prefix reuse: rewind to ``p`` on every rank,
         keeping the K/V. The scalar current_seq_len / window_beg fields are the
@@ -4395,6 +4453,7 @@ class TPProcessGroup:
             st["fl"] = min(st["fl"], p)
             st["sl"] = min(st["sl"], p)
 
+    @_fanout_drain
     def snapshot_prompt_ring_row(self, row):
         """Per-slot prompt-boundary ring snapshot (pinned CPU on every rank)."""
         seq = self.cache.seq_lens[row]
@@ -4415,6 +4474,7 @@ class TPProcessGroup:
             w.recv()
         self._ring_backup_rows_seq[row] = seq
 
+    @_fanout_drain
     def restore_prompt_ring_row(self, row, seq):
         """Restore slot ``row`` to its snapshot position (exact ring copy-back).
         Returns False if no snapshot exists for exactly this position."""
@@ -4433,6 +4493,7 @@ class TPProcessGroup:
         self._reset_mtp_kv_row(row)
         return True
 
+    @_fanout_drain
     def restore_prompt_gdn_row(self, row, seq):
         """Hybrid prompt-boundary restore: copy the row's GDN prompt-boundary
         snapshot back into the live recurrent state on every rank and rewind the
@@ -4458,6 +4519,7 @@ class TPProcessGroup:
 
     # ------------------------------------------------------------------ prompt-cache RAM offload
 
+    @_fanout_drain
     def offload_row(self, row, pos = None, wb = None, entry_id = None,
                     prompt_boundary = None):
         """Offload ONE idle row's committed K/V state to host RAM (opt-in prompt
@@ -4594,6 +4656,7 @@ class TPProcessGroup:
                      + shadow_bytes + builtin_bytes,
         }
 
+    @_fanout_drain
     def restore_row(self, row, bundle, p = None, attach_snapshot = False):
         """Restore an offloaded lineage into ONE idle row at position p (default:
         the bundle's full committed position). p must sit inside the bundle's ring
@@ -4641,6 +4704,7 @@ class TPProcessGroup:
             w.recv()
         return True
 
+    @_fanout_drain
     def drop_offload_bundle(self, bundle):
         """Free an offloaded lineage: worker-local KV storage + detached ring
         snapshots on every rank, then the parent's own tensors (GC). Idempotent;
@@ -4665,6 +4729,7 @@ class TPProcessGroup:
 
     # ------------------------------------------------------------------ disk tier
 
+    @_fanout_drain
     def disk_save_bundle(self, bundle, directory):
         """Persist an offloaded lineage to the DISK prompt-cache tier: every rank
         writes its OWN shard file in parallel (the KV never crosses the pipe), the
@@ -4705,6 +4770,7 @@ class TPProcessGroup:
             self.disk_delete_files(eid, directory)
         return ok
 
+    @_fanout_drain
     def disk_load_bundle(self, eid, directory, rec):
         """Materialize a DISK-tier lineage back into host RAM: every rank reads its
         shard file in parallel, the master reads its own; returns a bundle dict
