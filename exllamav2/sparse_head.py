@@ -120,6 +120,7 @@ class SparseHead:
         self._ids_cpu = None
         self.probes = 0
         self.misses = 0
+        self.argmax_misses = 0
         self.disabled = False
         self._disabled_at = None     # observed count when the miss gate last disabled
         self.window_count = 0
@@ -273,6 +274,7 @@ class SparseHead:
                     self.subset8, self.subset_s = q, s
         self.probes = 0
         self.misses = 0
+        self.argmax_misses = 0
         self.disabled = False
         self._disabled_at = None
         self._windows_at_rebuild = self.window_count
@@ -320,7 +322,17 @@ class SparseHead:
         return self.window_count % _PROBE_EVERY == 0
 
     def probe(self, x: torch.Tensor):
-        """Full-vs-sparse argmax on the same hidden state (the exl3 'probe' flag)."""
+        """Coverage probe: is the full-head argmax token IN the subset?
+
+        The old gate compared full-vs-sparse ARGMAX equality, which conflates
+        subset coverage with quantization noise: with an int4 subset vs the int4
+        serving head, near-tie argmaxes flip at a few percent even when the
+        correct token is present. Each false trip disabled the head for 8192
+        tokens AND dropped the TP draft graph (full-head fanout is eager-only),
+        collapsing draft speed. Coverage misses are the real defect (the subset
+        cannot draft the token at all); a catastrophic argmax divergence (>50%,
+        far above any noise floor) still trips as a broken-subset guard.
+        """
         if not self.active:
             return
         # Prefer the provider's full-logits fn: it computes on the serving device
@@ -332,15 +344,19 @@ class SparseHead:
             full_id = (x @ self.full.t()).argmax(dim = -1)
         sparse_id = self.argmax(x)
         self.probes += int(full_id.numel())
-        self.misses += int((full_id != sparse_id).sum())
+        self.misses += int((~torch.isin(full_id, self.ids)).sum())
+        self.argmax_misses += int((full_id != sparse_id).sum())
         _rate = self.misses / max(1, self.probes)
-        _early_bad = self.probes >= _PROBE_EARLY and _rate > _EARLY_MISS_MAX
-        if _early_bad or (self.probes >= _PROBE_MIN and _rate > _MISS_RATE_MAX):
+        _amax_rate = self.argmax_misses / max(1, self.probes)
+        _early_bad = self.probes >= _PROBE_EARLY and (_rate > _EARLY_MISS_MAX
+                                                     or _amax_rate > _EARLY_MISS_MAX)
+        if _early_bad or (self.probes >= _PROBE_MIN and (_rate > _MISS_RATE_MAX
+                                                         or _amax_rate > 0.5)):
             self.disabled = True
             self._disabled_at = self.observed
-            print(f"[sparse-head] miss rate {self.misses}/{self.probes} > "
-                  f"{_MISS_RATE_MAX:.0%}; disabling sparse draft head (full head resumes; "
-                  f"re-enables after {_REENABLE_TOKENS} new tokens)", flush = True)
+            print(f"[sparse-head] coverage miss {_rate:.1%} ({self.misses}/{self.probes}), "
+                  f"argmax miss {_amax_rate:.1%}; disabling sparse draft head (full head "
+                  f"resumes; re-enables after {_REENABLE_TOKENS} new tokens)", flush = True)
 
 
 def stats_key_for(model_dir: str, vocab_size: int) -> str:

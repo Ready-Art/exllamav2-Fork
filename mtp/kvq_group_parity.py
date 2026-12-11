@@ -31,7 +31,7 @@ def check(name, err, gate):
         FAILS.append(name)
 
 
-def kv_case(kb, vb, hd, kvh, depth=384, int8_group=0):
+def kv_case(kb, vb, hd, kvh, depth=384, int8_group=0, gqa=4):
     os.environ["EXL2_KV_INT8_GROUP"] = str(int8_group)
     B = 2
     g = torch.Generator(device=DEV).manual_seed(1234)
@@ -95,7 +95,7 @@ def kv_case(kb, vb, hd, kvh, depth=384, int8_group=0):
     check(f"{tag} dequant partial V", rel_l2(ov3, rv[100:300]), 1e-3)
 
     # Attention: full 4-D vs [0:1] row view (EAGLE _i8_attn_decode/verify rank).
-    nq = kvh * 4
+    nq = kvh * gqa
     for q_len in (1, 3):
         q = (torch.randn(1, q_len, nq, hd, generator=g, device=DEV) * 0.3).half()
         kvl = torch.tensor([depth], dtype=torch.int32, device=DEV)
@@ -113,6 +113,35 @@ def kv_case(kb, vb, hd, kvh, depth=384, int8_group=0):
                      ks[0:1] if ks is not None else None,
                      vs[0:1] if vs is not None else None)
         check(f"{tag} attn q_len{q_len} row-view", rel_l2(o_row, o_full), 1e-3)
+        # fp32 torch reference on the DEQUANTIZED KV -- gates the GQA smem-tiled
+        # decode kernel's numerics/layout (row-view parity alone compares the
+        # same kernel on both sides and cannot catch a wrong-tile/scale bug).
+        qf = q[0].float()
+        rep = nq // kvh
+        kf = rk.float().repeat_interleave(rep, dim=1)
+        vf = rv.float().repeat_interleave(rep, dim=1)
+        ref = torch.empty(q_len, nq, hd, device=DEV)
+        for r in range(q_len):
+            front = depth - q_len + r + 1
+            sc = torch.einsum("nh,knh->nk", qf[r], kf[:front]) * (hd ** -0.5)
+            pr = torch.softmax(sc, dim=-1)
+            ref[r] = torch.einsum("nk,knh->nh", pr, vf[:front])
+        check(f"{tag} attn q_len{q_len} fp32-ref", rel_l2(o_full[0], ref), 0.02)
+
+    # Sliding-window ring (kvq GQA window path): only the last `win` keys.
+    win = 128
+    q1 = (torch.randn(1, 1, nq, hd, generator=g, device=DEV) * 0.3).half()
+    po = torch.empty(1, splits, nq, hd, dtype=torch.float32, device=DEV)
+    pl = torch.empty(1, splits, nq, 2, dtype=torch.float32, device=DEV)
+    ow = torch.empty(1, 1, nq, hd, dtype=torch.half, device=DEV)
+    kvq_attn(q1, kq, vq, ks, vs, ow, po, pl, kvl, 1, 1, nq, kvh,
+             splits, hd ** -0.5, hd, window=win)
+    rep = nq // kvh
+    kf = rk.float().repeat_interleave(rep, dim=1)[depth - win:]
+    vf = rv.float().repeat_interleave(rep, dim=1)[depth - win:]
+    sc = torch.einsum("nh,knh->nk", q1[0, 0].float(), kf) * (hd ** -0.5)
+    refw = torch.einsum("nk,knh->nh", torch.softmax(sc, dim=-1), vf)
+    check(f"{tag} attn window{win} fp32-ref", rel_l2(ow[0, 0], refw), 0.02)
 
     # Group helper: row views must report the same granularity as full tensors.
     if ks is not None:
@@ -165,6 +194,9 @@ def main():
     kv_case(4, 4, 256, 2)          # SWA int4
     kv_case(8, 8, 512, 1, int8_group=32)   # legacy per-group int8
     kv_case(8, 8, 512, 1)          # legacy per-head int8 (working config)
+    kv_case(8, 8, 512, 1, gqa=8)   # Gemma-4 full-layer GQA group 8 (GQA smem kernel)
+    kv_case(4, 4, 512, 1, gqa=8)   # int4 KV, group 8
+    kv_case(6, 6, 256, 2, gqa=2)   # SWA-class hd256, group 2
     kv_case(16, 8, 512, 1)         # mixed fp16 K / per-head int8 V
     print("[q6 weight parity] quantize_q6 -> mtp_q6_gemm vs fp32 reference")
     from exllamav2.weight_quant import q6_group_for

@@ -58,7 +58,8 @@ __global__ void p2p_allgather_kernel
     int flags_off,
     int acks_off,
     int counter_off,
-    int wait_ack
+    int wait_ack,
+    const int* layout
 )
 {
     __shared__ unsigned long long round;
@@ -74,18 +75,32 @@ __global__ void p2p_allgather_kernel
     // whole shard at r*shard_bytes) only coincides with this for rows == 1:
     // decode was coherent, but the MTP verify window (rows = W+1) reshaped the
     // slot to (rows, world*width) and read every row scrambled -> gibberish.
-    int rows = shard_bytes / row_bytes;
-    int n16 = row_bytes / 16;
+    //
+    // Uneven splits (VRAM-proportional RS widths): `layout` holds cumulative
+    // per-rank BYTE offsets (world+1 entries, layout[world] = full row bytes).
+    // Rank r writes layout[r+1]-layout[r] bytes at layout[r] in each full row.
+    // NULL = legacy equal-width geometry.
+    int my_off = rank * row_bytes;
+    int my_row_bytes = row_bytes;
+    int full_row_bytes = world * row_bytes;
+    if (layout)
+    {
+        my_off = layout[rank];
+        my_row_bytes = layout[rank + 1] - my_off;
+        full_row_bytes = layout[world];
+    }
+    int rows = shard_bytes / my_row_bytes;
+    int n16 = my_row_bytes / 16;
     for (int p = 0; p < world; p++)
     {
         char* peer = (char*)peer_ptrs[p] + slot_off;
         for (int i = 0; i < rows; i++)
         {
-            char* dst = peer + (i * world + rank) * row_bytes;
-            const char* src = shard + i * row_bytes;
+            char* dst = peer + i * full_row_bytes + my_off;
+            const char* src = shard + i * my_row_bytes;
             for (int j = threadIdx.x; j < n16; j += blockDim.x)
                 ((int4*)dst)[j] = ((const int4*)src)[j];
-            for (int t = n16 * 16 + threadIdx.x; t < row_bytes; t += blockDim.x)
+            for (int t = n16 * 16 + threadIdx.x; t < my_row_bytes; t += blockDim.x)
                 dst[t] = src[t];
         }
     }
@@ -191,7 +206,8 @@ __global__ void p2p_ag_norm_res_kernel
     half* __restrict__ out,
     int rows,
     int hidden,
-    float eps
+    float eps,
+    const int* layout
 )
 {
     __shared__ unsigned long long round;
@@ -202,18 +218,28 @@ __global__ void p2p_ag_norm_res_kernel
     unsigned long long r = round;
 
     // One-sided writes (NCCL all_gather(dim=1) row-interleaved layout), as allgather.
-    int nrows = shard_bytes / row_bytes;
-    int n16 = row_bytes / 16;
+    // `layout` (nullable) = cumulative per-rank byte offsets for uneven RS splits.
+    int my_off = rank * row_bytes;
+    int my_row_bytes = row_bytes;
+    int full_row_bytes = world * row_bytes;
+    if (layout)
+    {
+        my_off = layout[rank];
+        my_row_bytes = layout[rank + 1] - my_off;
+        full_row_bytes = layout[world];
+    }
+    int nrows = shard_bytes / my_row_bytes;
+    int n16 = my_row_bytes / 16;
     for (int p = 0; p < world; p++)
     {
         char* peer = (char*)peer_ptrs[p] + slot_off;
         for (int i = 0; i < nrows; i++)
         {
-            char* dst = peer + (i * world + rank) * row_bytes;
-            const char* src = shard + i * row_bytes;
+            char* dst = peer + i * full_row_bytes + my_off;
+            const char* src = shard + i * my_row_bytes;
             for (int j = threadIdx.x; j < n16; j += blockDim.x)
                 ((int4*)dst)[j] = ((const int4*)src)[j];
-            for (int t = n16 * 16 + threadIdx.x; t < row_bytes; t += blockDim.x)
+            for (int t = n16 * 16 + threadIdx.x; t < my_row_bytes; t += blockDim.x)
                 dst[t] = src[t];
         }
     }
@@ -379,12 +405,13 @@ void p2p_allgather_cuda
     int acks_off,
     int counter_off,
     int wait_ack,
+    const int* layout,
     cudaStream_t stream
 )
 {
     p2p_allgather_kernel<<<1, P2P_THREADS, 0, stream>>>
         (arena, peer_ptrs, shard, slot_off, shard_bytes, row_bytes, world, rank,
-         flags_off, acks_off, counter_off, wait_ack);
+         flags_off, acks_off, counter_off, wait_ack, layout);
 }
 
 void p2p_barrier_cuda
@@ -450,11 +477,13 @@ void p2p_ag_norm_res_cuda
     int rows,
     int hidden,
     float eps,
+    const int* layout,
     cudaStream_t stream
 )
 {
     p2p_ag_norm_res_kernel<<<1, P2P_THREADS, 0, stream>>>
         (arena, peer_ptrs, shard, slot_off, shard_bytes, row_bytes, world, rank,
          flags_off, acks_off, counter_off, wait_ack,
-         (const half*)weight, (const half*)residual, (half*)out, rows, hidden, eps);
+         (const half*)weight, (const half*)residual, (half*)out, rows, hidden, eps,
+         layout);
 }

@@ -1761,10 +1761,18 @@ class TPContext:
         # prefill gathers and uneven splits stay on NCCL below. Symmetric decision
         # on every rank (same shapes, same enabled flag agreed at init).
         _p2p = self.p2p
-        if _p2p is not None and _p2p.enabled \
-                and len(set(widths)) == 1 and widths[0] == local.shape[1]:
-            _out = _p2p.allgather(local, (tag, broadcast_type, widths[0], dtype),
-                                  (rows, world * widths[0]))
+        if _p2p is not None and _p2p.enabled and self.rank is not None \
+                and widths[self.rank] == local.shape[1]:
+            if len(set(widths)) == 1:
+                _out = _p2p.allgather(local, (tag, broadcast_type, widths[0], dtype),
+                                      (rows, world * widths[0]))
+            else:
+                # Uneven (VRAM-proportional) splits: per-rank byte layout; the
+                # kernel writes each rank's row at its cumulative offset. Keeps
+                # decode off the padded NCCL path (zero-fill + gather + cat).
+                _out = _p2p.allgather(local, (tag, broadcast_type, tuple(widths), dtype),
+                                      (rows, sum(widths)),
+                                      widths_bytes=[w * local.element_size() for w in widths])
             if _out is not None:
                 return _out
 
@@ -1964,10 +1972,11 @@ class TPContext:
             return None
         split = self.get_split_full(BROADCAST_RS)
         widths = [(b - a) for _, a, b in split]
-        if len(set(widths)) != 1 or shard.shape[1] != widths[0]:
+        if self.rank is None or shard.shape[1] != widths[self.rank]:
             return None
         rows = shard.shape[0]
-        hidden = widths[0] * len(split)
+        hidden = sum(widths)
+        uneven = len(set(widths)) != 1
         key = (tag, rows, hidden)
         bufs = getattr(self, "_agnr_cache", None)
         if bufs is None:
@@ -1981,8 +1990,10 @@ class TPContext:
                 out = torch.empty((rows, hidden), dtype=torch.half, device=shard.device)
             if not _eager_large:
                 bufs[key] = out
-        return p2p.ag_norm_res(shard, (tag, BROADCAST_RS, widths[0], torch.half),
-                               (rows, hidden), weight, residual, out, eps)
+        return p2p.ag_norm_res(shard,
+                               (tag, BROADCAST_RS, tuple(widths) if uneven else widths[0], torch.half),
+                               (rows, hidden), weight, residual, out, eps,
+                               widths_bytes=[w * 2 for w in widths] if uneven else None)
 
     def reduce_scatter_hidden(self, partial: torch.Tensor) -> torch.Tensor:
         """

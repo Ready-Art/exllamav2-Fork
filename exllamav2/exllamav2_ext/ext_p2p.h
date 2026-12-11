@@ -26,7 +26,8 @@ void p2p_allgather
     int64_t flags_off,
     int64_t acks_off,
     int64_t counter_off,
-    int64_t wait_ack
+    int64_t wait_ack,
+    int64_t layout_ptr
 );
 
 void p2p_barrier
@@ -58,7 +59,8 @@ void p2p_ag_norm_res
     torch::Tensor out,
     int64_t rows,
     int64_t hidden,
-    double eps
+    double eps,
+    int64_t layout_ptr
 );
 
 void p2p_allreduce

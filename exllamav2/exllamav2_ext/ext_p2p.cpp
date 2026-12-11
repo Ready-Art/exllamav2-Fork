@@ -101,7 +101,8 @@ void p2p_allgather
     int64_t flags_off,
     int64_t acks_off,
     int64_t counter_off,
-    int64_t wait_ack
+    int64_t wait_ack,
+    int64_t layout_ptr
 )
 {
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -119,6 +120,7 @@ void p2p_allgather
         (int)acks_off,
         (int)counter_off,
         (int)wait_ack,
+        (const int*)layout_ptr,
         stream
     );
 }
@@ -165,7 +167,8 @@ void p2p_ag_norm_res
     torch::Tensor out,
     int64_t rows,
     int64_t hidden,
-    double eps
+    double eps,
+    int64_t layout_ptr
 )
 {
     TORCH_CHECK(weight.is_cuda() && weight.dtype() == torch::kHalf
@@ -194,6 +197,7 @@ void p2p_ag_norm_res
         (int)rows,
         (int)hidden,
         (float)eps,
+        (const int*)layout_ptr,
         stream
     );
 }

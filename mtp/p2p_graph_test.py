@@ -123,6 +123,83 @@ def main():
         else:
             log(rank, "[p2p-test] multi-row: PASS (eager + 5 graph replays, 7x64 shards)")
 
+    # ---- 1c) UNEVEN-WIDTH allgather + fused ag_norm_res (VRAM-proportional RS) ----
+    if not fails:
+        uw = [64 + 16 * (p % 3) for p in range(world)]
+        uwb = [w * 2 for w in uw]
+        offs = [0]
+        for w in uw:
+            offs.append(offs[-1] + w)
+        hidden = offs[-1]
+        R = 5
+        u_shard = torch.empty((R, uw[rank]), dtype=torch.half, device=dev)
+        for i in range(R):
+            u_shard[i].fill_(float((rank + 1) * 100 + i))
+
+        def u_expect(mult):
+            e = torch.empty((R, hidden), dtype=torch.half, device=dev)
+            for p in range(world):
+                for i in range(R):
+                    e[i, offs[p]:offs[p + 1]].fill_(float((p + 1) * 100 + i) * mult)
+            return e
+
+        out = p2p.allgather(u_shard, ("uneven_eager",), (R, hidden), widths_bytes=uwb)
+        torch.cuda.synchronize(dev)
+        if out is None or not torch.equal(out, u_expect(1.0)):
+            fails.append(("UNEVEN_EAGER", -1,
+                          None if out is None else out[0, :8].tolist(),
+                          u_expect(1.0)[0, :8].tolist()))
+        else:
+            def u_step():
+                p2p.barrier()
+                return p2p.allgather(u_shard, ("uneven_graph",), (R, hidden), widths_bytes=uwb)
+            p2p.begin_graph()
+            for _ in range(3):
+                u_step()
+            torch.cuda.synchronize(dev)
+            gg = torch.cuda.CUDAGraph()
+            ss = torch.cuda.Stream(device=dev)
+            ss.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(ss):
+                u_view = u_step()
+            torch.cuda.current_stream(dev).wait_stream(ss)
+            torch.cuda.synchronize(dev)
+            with torch.cuda.graph(gg):
+                u_view = u_step()
+            p2p.end_graph()
+            for it in range(5):
+                mult = float(it + 1)
+                for i in range(R):
+                    u_shard[i].fill_(float((rank + 1) * 100 + i) * mult)
+                gg.replay()
+                torch.cuda.synchronize(dev)
+                if u_view is None or not torch.equal(u_view, u_expect(mult)):
+                    fails.append(("UNEVEN_GRAPH", it,
+                                  None if u_view is None else u_view[0, :8].tolist(),
+                                  u_expect(mult)[0, :8].tolist()))
+                    break
+        # Fused AG+norm+residual on the uneven geometry vs a torch reference.
+        if not fails:
+            wt = torch.linspace(0.5, 1.5, hidden, dtype=torch.half, device=dev)
+            res = torch.full((R, hidden), 0.25, dtype=torch.half, device=dev)
+            obuf = torch.empty((R, hidden), dtype=torch.half, device=dev)
+            eps = 1e-6
+            got = p2p.ag_norm_res(u_shard, ("uneven_agnr",), (R, hidden),
+                                  wt, res, obuf, eps, widths_bytes=uwb)
+            torch.cuda.synchronize(dev)
+            g = u_expect(float(1.0)).float()
+            inv = torch.rsqrt(g.pow(2).mean(dim=-1, keepdim=True) + eps)
+            ref = (g * inv * wt.float() + res.float()).half()
+            if got is None or not torch.allclose(got, ref, atol=2e-2, rtol=2e-2):
+                fails.append(("UNEVEN_AGNR", -1,
+                              None if got is None else got[0, :8].tolist(),
+                              ref[0, :8].tolist()))
+        if fails:
+            log(rank, f"[p2p-test] uneven: FAIL {fails[-1]}")
+        else:
+            log(rank, f"[p2p-test] uneven: PASS (eager + 5 graph replays + fused ag_norm_res, "
+                      f"widths={uw})")
+
     # ---- 2) GRAPHED allgather + allreduce, many replays, changing inputs ----
     # Static input tensors (graph-safe). Capture a small "step" of several collectives
     # with distinct keys (exercises slot allocation + alternation + counter evolution).

@@ -495,6 +495,157 @@ kvq_attn_kernel
     }
 }
 
+// Smem-tiled GQA decode for symmetric quantized KV (int4/q6/int8, q_len=1):
+// one CTA per (batch, kv_head, split); the packed K/V tile is loaded ONCE and
+// shared by all G = nq/nkv query-head warps. The warp-per-head-row kernel above
+// re-reads the same KV bytes G times through L2 (G=8 on Gemma-4 full layers),
+// capping effective bandwidth at ~155 GB/s. Same numerics (per-group fp16
+// scales, fp32 exp2 online softmax) and po/pl layout -> int8_merge unchanged.
+// `window` > 0 serves the SWA ring. Graph-safe: device-side kv_len, fixed bufs.
+template <int HD, int BITS, int G>
+__global__ void __launch_bounds__(G * 32)
+kvq_attn_gqa_kernel
+(
+    const half* __restrict__ q,
+    const void* __restrict__ kq,
+    const void* __restrict__ vq,
+    const half* __restrict__ k_scale,
+    const half* __restrict__ v_scale,
+    float* __restrict__ po,
+    float* __restrict__ pl,
+    const int* __restrict__ kv_len_dev,
+    const int* __restrict__ row_map,
+    int depth,
+    int num_qo_heads,
+    int num_kv_heads,
+    int num_splits,
+    int batch_size,
+    float scale_log2e,
+    int group,
+    int window
+)
+{
+    constexpr int DPL = HD / 32;
+    constexpr int RB = HD * BITS / 8;             // packed bytes per key row
+    constexpr int T = 16384 / (2 * RB);           // keys per tile (<=16KB K+V)
+    constexpr int NGMAX = HD / 32;                // max groups (group_size >= 32)
+    __shared__ uint8_t sk[2][T * RB];
+    __shared__ uint8_t sv[2][T * RB];
+    __shared__ half ssk[2][T * NGMAX];
+    __shared__ half ssv[2][T * NGMAX];
+
+    const int tid = threadIdx.x;
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = lane * DPL;
+    const int b = blockIdx.x / (num_kv_heads * num_splits);
+    const int rem = blockIdx.x % (num_kv_heads * num_splits);
+    const int kvh = rem / num_splits;
+    const int split = rem % num_splits;
+    const int h = kvh * G + w;
+    const int br = row_map ? row_map[b] : b;
+    int kv_len = kv_len_dev[b];
+    if (kv_len > depth || kv_len < 0)
+    {
+        if (tid == 0)
+            printf("[kvq-gqa-badlen] b %d kv_len_dev %d depth %d\n", b, kv_len_dev[b], depth);
+        kv_len = kv_len > depth ? depth : 0;
+    }
+    const int ng = (group > 0 && group < HD) ? HD / group : 1;
+    const int gs = (ng > 1) ? group : HD;
+    const int gidx = (ng > 1) ? d0 / gs : 0;
+
+    const int lo = (window > 0 && kv_len > window) ? kv_len - window : 0;
+    const int span = kv_len - lo;
+    const int chunk = (span + num_splits - 1) / num_splits;
+    const int kv_begin = lo + split * chunk;
+    int kv_end = kv_begin + chunk;
+    if (kv_end > kv_len) kv_end = kv_len;
+
+    float qf[DPL];
+    {
+        const half* qp = q + ((long)b * num_qo_heads + h) * HD + d0;
+        #pragma unroll
+        for (int i = 0; i < DPL; i++) qf[i] = __half2float(qp[i]) * scale_log2e;
+    }
+    float oacc[DPL];
+    #pragma unroll
+    for (int i = 0; i < DPL; i++) oacc[i] = 0.0f;
+    float m_i = -1e30f, l_i = 0.0f;
+
+    const long row = (long)br * depth * num_kv_heads + kvh;
+    const uint8_t* kbase = (const uint8_t*)kq + row * RB;
+    const uint8_t* vbase = (const uint8_t*)vq + row * RB;
+    const long stride = (long)num_kv_heads * RB;
+    const half* skbase = k_scale ? k_scale + row * ng : nullptr;
+    const half* svbase = v_scale ? v_scale + row * ng : nullptr;
+    const long sstride = (long)num_kv_heads * ng;
+
+    int buf = 0;
+    for (int t0 = kv_begin; t0 < kv_end; t0 += T, buf ^= 1)
+    {
+        const int nu = min(T, kv_end - t0);
+        for (int off = tid * 16; off < T * RB; off += blockDim.x * 16)
+        {
+            const int key = off / RB;
+            if (key < nu)
+            {
+                *((int4*)&sk[buf][off]) = *((const int4*)(kbase + (long)(t0 + key) * stride + (off % RB)));
+                *((int4*)&sv[buf][off]) = *((const int4*)(vbase + (long)(t0 + key) * stride + (off % RB)));
+            }
+            else
+            {
+                *((int4*)&sk[buf][off]) = make_int4(0, 0, 0, 0);
+                *((int4*)&sv[buf][off]) = make_int4(0, 0, 0, 0);
+            }
+        }
+        for (int i = tid; i < T * ng; i += blockDim.x)
+        {
+            const int key = i / ng;
+            const int g = i % ng;
+            ssk[buf][i] = (key < nu && skbase) ? skbase[(long)(t0 + key) * sstride + g] : __float2half(0.0f);
+            ssv[buf][i] = (key < nu && svbase) ? svbase[(long)(t0 + key) * sstride + g] : __float2half(0.0f);
+        }
+        __syncthreads();
+
+        for (int u = 0; u < nu; u++)
+        {
+            typename KVQVal<BITS>::type kr[DPL], vr[DPL];
+            kvq_load_dims<BITS, DPL>(kr, &sk[buf][u * RB], d0);
+            kvq_load_dims<BITS, DPL>(vr, &sv[buf][u * RB], d0);
+            const float skf = __half2float(ssk[buf][u * ng + gidx]);
+            const float svf = __half2float(ssv[buf][u * ng + gidx]);
+            float s = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < DPL; i++)
+                s = fmaf(qf[i], kvq_v2f<BITS>(kr[i]) * skf, s);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                s += __shfl_xor_sync(0xffffffffu, s, off);
+            const float mnew = fmaxf(m_i, s);
+            const float alpha = exp2f(m_i - mnew);
+            const float p = exp2f(s - mnew);
+            l_i = l_i * alpha + p;
+            #pragma unroll
+            for (int i = 0; i < DPL; i++)
+                oacc[i] = oacc[i] * alpha + p * (kvq_v2f<BITS>(vr[i]) * svf);
+            m_i = mnew;
+        }
+        __syncthreads();
+    }
+
+    const int HR = num_qo_heads;
+    const long pbase = (((long)b * num_splits + split) * HR + h) * HD;
+    #pragma unroll
+    for (int i = 0; i < DPL; i++) po[pbase + d0 + i] = oacc[i];
+    if (lane == 0)
+    {
+        const long mi = (((long)b * num_splits + split) * HR + h) * 2;
+        pl[mi + 0] = m_i;
+        pl[mi + 1] = l_i;
+    }
+}
+
 // ------------------------------------------------------------- dispatch
 
 #define KVQ_BITS_CASES(CALL, A) \
@@ -661,6 +812,52 @@ void kvq_attn_cuda
     const int total = HR * num_splits * batch_size;
     const dim3 grid((total + KVQ_WARPS_PER_CTA - 1) / KVQ_WARPS_PER_CTA, 1, 1);
     const int bits = k_bits * 16 + v_bits;
+
+    // GQA smem-tiled decode: symmetric int4/q6/int8, q_len=1, whole query
+    // groups (G 2/4/8). Loads KV once per CTA instead of G times through L2.
+    // Mixed precision / other G keep the warp kernel below.
+    if (q_len == 1 && k_bits == v_bits && k_group == v_group
+            && (k_group == 0 || k_group >= 32)
+            && (k_bits == 4 || k_bits == 6 || k_bits == 8)
+            && (head_dim == 512 || head_dim == 256 || head_dim == 128))
+    {
+        const int G = num_qo_heads / num_kv_heads;
+        if (G == 2 || G == 4 || G == 8)
+        {
+            const int ggrid = num_kv_heads * num_splits * batch_size;
+            #define KVQ_GQA_CALL(HDV, BV, GV) \
+                kvq_attn_gqa_kernel<HDV, BV, GV><<<ggrid, GV * 32, 0, stream>>>( \
+                    q, kq, vq, k_scale, v_scale, po, pl, kv_len_dev, row_map, \
+                    depth, num_qo_heads, num_kv_heads, num_splits, batch_size, \
+                    scale_log2e, k_group, window)
+            #define KVQ_GQA_G(HDV, BV) \
+                if (G == 8) KVQ_GQA_CALL(HDV, BV, 8); \
+                else if (G == 4) KVQ_GQA_CALL(HDV, BV, 4); \
+                else KVQ_GQA_CALL(HDV, BV, 2)
+            if (head_dim == 512)
+            {
+                if (k_bits == 4) KVQ_GQA_G(512, 4);
+                else if (k_bits == 6) KVQ_GQA_G(512, 6);
+                else KVQ_GQA_G(512, 8);
+            }
+            else if (head_dim == 256)
+            {
+                if (k_bits == 4) KVQ_GQA_G(256, 4);
+                else if (k_bits == 6) KVQ_GQA_G(256, 6);
+                else KVQ_GQA_G(256, 8);
+            }
+            else
+            {
+                if (k_bits == 4) KVQ_GQA_G(128, 4);
+                else if (k_bits == 6) KVQ_GQA_G(128, 6);
+                else KVQ_GQA_G(128, 8);
+            }
+            #undef KVQ_GQA_G
+            #undef KVQ_GQA_CALL
+            int8_merge_cuda(po, pl, o, HR, batch_size, num_splits, head_dim, stream);
+            return;
+        }
+    }
 
     if (head_dim == 512)
     {

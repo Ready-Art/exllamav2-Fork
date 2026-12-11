@@ -162,6 +162,144 @@ int8_attn_fast_kernel
     }
 }
 
+// Smem-tiled GQA decode (q_len=1, per-(token,head) scales): one CTA per
+// (batch, kv_head, split). The K/V tile is loaded ONCE into shared memory and
+// shared by all G = nq/nkv query-head warps -- the warp-per-head-row kernel
+// above re-reads the same KV bytes G times through L2 (G=8 on Gemma-4 full
+// layers), which caps it at ~155 GB/s effective. Same numerics (fp32 online
+// softmax, exp2, per-lane DPL dims) and the same po/pl partial layout, so
+// int8_merge_cuda is unchanged. Graph-safe: device-side kv_len, fixed buffers.
+template <int HD, int G>
+__global__ void __launch_bounds__(G * 32)
+int8_attn_gqa_kernel
+(
+    const half* __restrict__ q,
+    const int8_t* __restrict__ k_i8,
+    const int8_t* __restrict__ v_i8,
+    const half* __restrict__ k_scale,
+    const half* __restrict__ v_scale,
+    float* __restrict__ po,
+    float* __restrict__ pl,
+    const int* __restrict__ kv_len_dev,
+    const int* __restrict__ row_map,
+    int depth,
+    int num_qo_heads,
+    int num_kv_heads,
+    int num_splits,
+    int batch_size,
+    float scale_log2e
+)
+{
+    constexpr int DPL = HD / 32;
+    constexpr int T = 16384 / HD;                 // keys per tile (8KB K + 8KB V)
+    __shared__ int8_t sk[2][T * HD];
+    __shared__ int8_t sv[2][T * HD];
+    __shared__ half ssk[2][T];
+    __shared__ half ssv[2][T];
+
+    const int tid = threadIdx.x;
+    const int w = tid >> 5;                       // query head within the group
+    const int lane = tid & 31;
+    const int d0 = lane * DPL;
+    const int b = blockIdx.x / (num_kv_heads * num_splits);
+    const int rem = blockIdx.x % (num_kv_heads * num_splits);
+    const int kvh = rem / num_splits;
+    const int split = rem % num_splits;
+    const int h = kvh * G + w;
+    const int br = row_map ? row_map[b] : b;
+    const int kv_len = kv_len_dev[b];
+    const int chunk = (kv_len + num_splits - 1) / num_splits;
+    const int kv_begin = split * chunk;
+    int kv_end = kv_begin + chunk;
+    if (kv_end > kv_len) kv_end = kv_len;
+
+    float qf[DPL];
+    {
+        const half* qp = q + ((long)b * num_qo_heads + h) * HD + d0;
+        #pragma unroll
+        for (int i = 0; i < DPL; i++) qf[i] = __half2float(qp[i]) * scale_log2e;
+    }
+    float oacc[DPL];
+    #pragma unroll
+    for (int i = 0; i < DPL; i++) oacc[i] = 0.0f;
+    float m_i = -1e30f, l_i = 0.0f;
+
+    const int8_t* kbase = k_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD;
+    const int8_t* vbase = v_i8 + ((long)br * depth) * num_kv_heads * HD + (long)kvh * HD;
+    const half* skbase = k_scale + (long)br * depth * num_kv_heads + kvh;
+    const half* svbase = v_scale + (long)br * depth * num_kv_heads + kvh;
+    const long sstride = num_kv_heads;
+
+    int buf = 0;
+    for (int t0 = kv_begin; t0 < kv_end; t0 += T, buf ^= 1)
+    {
+        const int nu = min(T, kv_end - t0);
+        // Cooperative tile load: K/V rows for nu keys, zero-fill the rest so
+        // smem reads stay in bounds (masked out of the softmax below).
+        for (int off = tid * 16; off < T * HD; off += blockDim.x * 16)
+        {
+            int key = off / HD;
+            int4 zk = make_int4(0, 0, 0, 0);
+            if (key < nu)
+            {
+                zk = *((const int4*)(kbase + (long)(t0 + key) * num_kv_heads * HD + (off % HD)));
+                *((int4*)&sk[buf][off]) = zk;
+                zk = *((const int4*)(vbase + (long)(t0 + key) * num_kv_heads * HD + (off % HD)));
+                *((int4*)&sv[buf][off]) = zk;
+            }
+            else
+            {
+                *((int4*)&sk[buf][off]) = make_int4(0, 0, 0, 0);
+                *((int4*)&sv[buf][off]) = make_int4(0, 0, 0, 0);
+            }
+        }
+        for (int i = tid; i < T; i += blockDim.x)
+        {
+            ssk[buf][i] = i < nu ? skbase[(long)(t0 + i) * sstride] : __float2half(0.0f);
+            ssv[buf][i] = i < nu ? svbase[(long)(t0 + i) * sstride] : __float2half(0.0f);
+        }
+        __syncthreads();
+
+        for (int u = 0; u < nu; u++)
+        {
+            int8_t kr[DPL], vr[DPL];
+            int8_load_dims<DPL>(kr, &sk[buf][u * HD + d0]);
+            int8_load_dims<DPL>(vr, &sv[buf][u * HD + d0]);
+            float skf = __half2float(ssk[buf][u]);
+            float svf = __half2float(ssv[buf][u]);
+            float s = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < DPL; i++)
+                s = fmaf(qf[i], (float)kr[i] * skf, s);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                s += __shfl_xor_sync(0xffffffffu, s, off);
+            float mnew = fmaxf(m_i, s);
+            float alpha = exp2f(m_i - mnew);
+            float p = exp2f(s - mnew);
+            l_i = l_i * alpha + p;
+            #pragma unroll
+            for (int i = 0; i < DPL; i++)
+                oacc[i] = oacc[i] * alpha + p * ((float)vr[i] * svf);
+            m_i = mnew;
+        }
+        // The next tile loads into buf^1, whose previous compute finished
+        // before this tile's post-load barrier (double-buffer contract).
+        __syncthreads();
+    }
+
+    const int HR = num_qo_heads;
+    long pbase = (((long)b * num_splits + split) * HR + h) * HD;
+    #pragma unroll
+    for (int i = 0; i < DPL; i++) po[pbase + d0 + i] = oacc[i];
+    if (lane == 0)
+    {
+        long mi = (((long)b * num_splits + split) * HR + h) * 2;
+        pl[mi + 0] = m_i;
+        pl[mi + 1] = l_i;
+    }
+}
+
 void int8_attn_fast_cuda
 (
     const half* q,
@@ -191,6 +329,53 @@ void int8_attn_fast_cuda
     int HR = num_qo_heads * q_len;
     int total = HR * num_splits * batch_size;
     dim3 grid((total + WARPS_PER_CTA - 1) / WARPS_PER_CTA, 1, 1);
+
+    // GQA smem-tiled decode: q_len=1, per-(token,head) scales (group_size 0),
+    // whole query groups per kv head, G in {1,2,4,8}. Loads KV once per CTA
+    // instead of G times through L2. Other geometries keep the warp kernel.
+    if (q_len == 1 && group_size == 0 && num_kv_heads > 0
+            && num_qo_heads % num_kv_heads == 0)
+    {
+        int G = num_qo_heads / num_kv_heads;
+        int ggrid = num_kv_heads * num_splits * batch_size;
+        bool served = true;
+        #define GQA_LAUNCH(HDV, GV) \
+            int8_attn_gqa_kernel<HDV, GV><<<ggrid, GV * 32, 0, stream>>> \
+                (q, k_i8, v_i8, k_scale, v_scale, po, pl, kv_len_dev, row_map, \
+                 depth, num_qo_heads, num_kv_heads, num_splits, batch_size, scale_log2e)
+        if (head_dim == 512)
+        {
+            if (G == 8) GQA_LAUNCH(512, 8);
+            else if (G == 4) GQA_LAUNCH(512, 4);
+            else if (G == 2) GQA_LAUNCH(512, 2);
+            else if (G == 1) GQA_LAUNCH(512, 1);
+            else served = false;
+        }
+        else if (head_dim == 256)
+        {
+            if (G == 8) GQA_LAUNCH(256, 8);
+            else if (G == 4) GQA_LAUNCH(256, 4);
+            else if (G == 2) GQA_LAUNCH(256, 2);
+            else if (G == 1) GQA_LAUNCH(256, 1);
+            else served = false;
+        }
+        else if (head_dim == 128)
+        {
+            if (G == 8) GQA_LAUNCH(128, 8);
+            else if (G == 4) GQA_LAUNCH(128, 4);
+            else if (G == 2) GQA_LAUNCH(128, 2);
+            else if (G == 1) GQA_LAUNCH(128, 1);
+            else served = false;
+        }
+        else served = false;
+        #undef GQA_LAUNCH
+        if (served)
+        {
+            int8_merge_cuda(po, pl, o, HR, batch_size, num_splits, head_dim, stream);
+            return;
+        }
+    }
+
     if (head_dim == 512)
     {
         int8_attn_fast_kernel<512><<<grid, 128, 0, stream>>>

@@ -279,25 +279,65 @@ class P2PComm:
         ext_c.p2p_barrier(self.arena.data_ptr(), self.peer_ptrs_dev.data_ptr(),
                           a_off, c_off, self.world, self.rank)
 
-    def allgather(self, shard: torch.Tensor, key, full_shape):
+    def allgather(self, shard: torch.Tensor, key, full_shape, widths_bytes=None):
         """
-        Equal-split allgather of ``shard`` (this rank's contiguous slice) into a
-        full-width tensor. Returns a view of the arena slot (consumed before the
-        next collective on the same stream, same contract as the NCCL buffers),
-        or None if the shape does not fit a slot (caller falls back to NCCL).
+        Allgather of ``shard`` (this rank's contiguous slice) into a full-width
+        tensor. Equal splits by default; ``widths_bytes`` (per-rank row byte
+        widths) enables UNEVEN splits (VRAM-proportional RS widths). Returns a
+        view of the arena slot (consumed before the next collective on the same
+        stream, same contract as the NCCL buffers), or None if the shape does
+        not fit a slot / alignment (caller falls back to NCCL).
         """
         if not self.enabled:
             return None
-        return self._ag_raw(shard, key, full_shape)
+        return self._ag_raw(shard, key, full_shape, widths_bytes)
 
-    def _ag_raw(self, shard: torch.Tensor, key, full_shape):
+    def _layout(self, key, widths_bytes):
+        """Cached device int32[world+1] of cumulative byte offsets (graph-stable:
+        built once per key at first eager use, never freed or mutated)."""
+        cache = getattr(self, "_layout_cache", None)
+        if cache is None:
+            cache = self._layout_cache = {}
+        ent = cache.get(key)
+        if ent is None:
+            offs = [0]
+            for wb in widths_bytes:
+                offs.append(offs[-1] + wb)
+            ent = torch.tensor(offs, dtype=torch.int32, device=self.rank)
+            cache[key] = ent
+        return ent
+
+    def _ag_raw(self, shard: torch.Tensor, key, full_shape, widths_bytes=None):
         from exllamav2.ext import ext_c
         shard_bytes = shard.numel() * shard.element_size()
         full_numel = 1
         for d in full_shape:
             full_numel *= d
-        if shard_bytes * self.world > self.SLOT_BYTES or shard_bytes == 0:
+        rows = full_shape[0] if len(full_shape) > 1 else 1
+        if rows < 1:
             return None
+        layout_ptr = 0
+        if widths_bytes is not None:
+            # Uneven splits: every cumulative byte offset must be 16-aligned for
+            # the int4 P2P writes; zero-width ranks are not supported here.
+            off = 0
+            for wb in widths_bytes:
+                if wb <= 0 or wb % 16 or off % 16:
+                    return None
+                off += wb
+            full_row_bytes = off
+            if full_row_bytes * rows > self.SLOT_BYTES:
+                return None
+            row_bytes = widths_bytes[self.rank]
+            if shard_bytes != row_bytes * rows:
+                return None
+            layout_ptr = self._layout(key, widths_bytes).data_ptr()
+        else:
+            if shard_bytes * self.world > self.SLOT_BYTES or shard_bytes == 0:
+                return None
+            if shard_bytes % rows != 0:
+                return None
+            row_bytes = shard_bytes // rows
         slot = self._slot(key)
         if slot is None:
             return None
@@ -305,14 +345,10 @@ class P2PComm:
             shard = shard.contiguous()
         # NCCL all_gather(dim=1) layout: result row i interleaves the ranks' row i
         # ([rank0_row_i | rank1_row_i | ...]). row_bytes is one row of this rank's
-        # (rows, width) shard; the kernel scatters it at (i*world + rank)*row_bytes.
+        # (rows, width) shard; the kernel scatters it at the rank's row offset.
         # A 1-D shard (the probe) is a single row. rows == 1 reduces to the old
         # contiguous rank-block write, so decode is byte-identical; multi-row
         # verify windows were row-scrambled by the rank-block layout (gibberish).
-        rows = full_shape[0] if len(full_shape) > 1 else 1
-        if rows < 1 or shard_bytes % rows != 0:
-            return None
-        row_bytes = shard_bytes // rows
         # Eager ops (epoch 0) keep the full per-op ack rendezvous; graphed ops skip
         # the ack spin -- the graph-start barrier() covers the cross-replay hazard
         # (see the deferred-ack comment in p2p.cu).
@@ -321,18 +357,21 @@ class P2PComm:
             self.arena.data_ptr(), self.peer_ptrs_dev.data_ptr(), shard.data_ptr(),
             slot * self.SLOT_BYTES, shard_bytes, row_bytes, self.world, self.rank,
             f_off, a_off, c_off,
-            1 if self._epoch == 0 else 0)
+            1 if self._epoch == 0 else 0,
+            layout_ptr)
         off = slot * self.SLOT_BYTES
         nbytes = full_numel * shard.element_size()
         return self.arena[off:off + nbytes].view(shard.dtype).reshape(full_shape)
 
-    def ag_norm_res(self, shard: torch.Tensor, key, full_shape, weight, residual, out, eps):
+    def ag_norm_res(self, shard: torch.Tensor, key, full_shape, weight, residual, out, eps,
+                    widths_bytes=None):
         """
         Fused allgather + RMSNorm + residual add for the decode_repl block tail. Gathers
         this rank's RS output shard to full width (same arena slot/protocol as allgather),
         then out = RMSNorm(gathered, weight, eps) + residual in ONE kernel. ``out`` is a
-        caller-owned graph-stable (rows, hidden) fp16 buffer. Returns ``out`` or None if
-        the shape/dtype does not fit (caller falls back to the unfused AG+norm+add).
+        caller-owned graph-stable (rows, hidden) fp16 buffer. ``widths_bytes`` enables
+        uneven RS splits. Returns ``out`` or None if the shape/dtype does not fit
+        (caller falls back to the unfused AG+norm+add).
         """
         if not self.enabled:
             return None
@@ -344,17 +383,33 @@ class P2PComm:
         full_numel = 1
         for d in full_shape:
             full_numel *= d
-        if shard_bytes * self.world > self.SLOT_BYTES or shard_bytes == 0:
+        rows = full_shape[0] if len(full_shape) > 1 else 1
+        if rows < 1:
             return None
+        layout_ptr = 0
+        if widths_bytes is not None:
+            off = 0
+            for wb in widths_bytes:
+                if wb <= 0 or wb % 16 or off % 16:
+                    return None
+                off += wb
+            if off * rows > self.SLOT_BYTES:
+                return None
+            row_bytes = widths_bytes[self.rank]
+            if shard_bytes != row_bytes * rows:
+                return None
+            layout_ptr = self._layout(key, widths_bytes).data_ptr()
+        else:
+            if shard_bytes * self.world > self.SLOT_BYTES or shard_bytes == 0:
+                return None
+            if shard_bytes % rows != 0:
+                return None
+            row_bytes = shard_bytes // rows
         slot = self._slot(key)
         if slot is None:
             return None
         if not shard.is_contiguous():
             shard = shard.contiguous()
-        rows = full_shape[0] if len(full_shape) > 1 else 1
-        if rows < 1 or shard_bytes % rows != 0:
-            return None
-        row_bytes = shard_bytes // rows
         hidden = full_shape[-1]
         if not weight.is_contiguous():
             weight = weight.contiguous()
@@ -366,7 +421,8 @@ class P2PComm:
             slot * self.SLOT_BYTES, shard_bytes, row_bytes, self.world, self.rank,
             f_off, a_off, c_off,
             1 if self._epoch == 0 else 0,
-            weight, residual, out, rows, hidden, eps)
+            weight, residual, out, rows, hidden, eps,
+            layout_ptr)
         return out
 
     def allreduce(self, t: torch.Tensor, key="__ar__") -> bool:
