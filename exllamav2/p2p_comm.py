@@ -597,8 +597,15 @@ class P2PComm:
         if local.numel() * es != my_bytes:
             return _rej(f"numel {local.numel() * es} != {my_bytes}")
         buf = self._large_alt
-        if not self._ensure_large(buf, full_bytes + my_bytes):
-            return _rej(f"ensure_large need={full_bytes + my_bytes}")
+        # Grow decision must be rank-symmetric: with uneven widths my_bytes
+        # differs per rank, so a rank-local need can fit the smallest rank's
+        # arena while larger ranks enter the collective grow -- the small rank
+        # skips to the P2P fence and spins while peers hang in the grow
+        # all_reduce (live NCCL-watchdog crash 2026-12-11). Size every arena
+        # for the worst rank: full gather + largest staging block.
+        need = full_bytes + rows * max(wb)
+        if not self._ensure_large(buf, need):
+            return _rej(f"ensure_large need={need}")
         if not local.is_contiguous():
             local = local.contiguous()
         base = self._large[buf].data_ptr()
@@ -647,7 +654,8 @@ class P2PComm:
         # Receive layout: world contiguous blocks of MY slice width, block q =
         # rank q's partial sliced to my range. (Sender-width prefix spacing would
         # overlap when widths differ.)
-        if not self._ensure_large(buf, self.world * my_bytes):
+        # Rank-symmetric grow decision (see ag_large): worst-case slice width.
+        if not self._ensure_large(buf, self.world * rows * max(wb)):
             return None
         if not partial.is_contiguous():
             partial = partial.contiguous()

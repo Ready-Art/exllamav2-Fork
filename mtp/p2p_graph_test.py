@@ -18,6 +18,7 @@ Interpretation:
 
 Only rank 0 prints the verdict; every rank checks its own outputs and reports failures.
 """
+import datetime
 import os
 import torch
 import torch.distributed as dist
@@ -29,7 +30,9 @@ def log(rank, msg):
 
 
 def main():
-    dist.init_process_group("nccl")
+    # Bounded watchdog: a rank-divergent collective decision must fail the test
+    # in ~90 s instead of the 10-min default (grow-window regression below).
+    dist.init_process_group("nccl", timeout=datetime.timedelta(seconds=90))
     rank = dist.get_rank()
     world = dist.get_world_size()
     torch.cuda.set_device(rank)
@@ -246,6 +249,55 @@ def main():
             log(rank, f"[p2p-test] bulk: FAIL {fails[-1]}")
         else:
             log(rank, f"[p2p-test] bulk: PASS (6 interleaved AG+RS, R={R}, widths={uw})")
+
+    # ---- 1e) BULK grow-window regression (uneven widths, live crash 2026-12-11) ----
+    # The arena grow decision must be IDENTICAL on every rank. A rank-local
+    # `need` (full + MY staging bytes) let the smallest-width rank skip the
+    # collective grow while larger-width peers entered its all_reduce/barrier:
+    # the small rank spun in the P2P fence, peers hung in NCCL until the
+    # watchdog aborted the server. Sequence per buffer: call A grows the arena
+    # to the 48 MB floor (symmetric); call B's smallest-rank need still fits
+    # but the largest-rank need does not (the asymmetric window).
+    if not fails:
+        uw2 = [64 + 16 * (p % 3) for p in range(world)]
+        offs2 = [0]
+        for w in uw2:
+            offs2.append(offs2[-1] + w)
+        hid2 = offs2[-1]
+        es = 2
+        floor = 48 * (1 << 20)
+        wmin, wmax = min(uw2), max(uw2)
+        grow_ok = wmax > wmin  # equal widths cannot hit the window
+        if grow_ok:
+            rb_ag = floor // (es * (hid2 + wmin))
+            rb_rs = floor // (world * es * wmin)
+            for tag, rows in (("A_ag", rb_ag // 2), ("A_rs", rb_rs // 2),
+                              ("B_ag", rb_ag), ("B_rs", rb_rs)):
+                is_rs = tag.endswith("rs")
+                if is_rs:
+                    partial = torch.empty((rows, hid2), dtype=torch.half, device=dev)
+                    for q in range(world):
+                        partial[:, offs2[q]:offs2[q + 1]].fill_(float((rank + 1) * 10 + q))
+                    rout = p2p.rs_large(partial, rows, uw2)
+                    rexp = sum((q + 1) * 10 + rank for q in range(world))
+                    if rout is None or not torch.equal(rout, torch.full((rows, uw2[rank]), float(rexp), dtype=torch.half, device=dev)):
+                        grow_ok = False
+                        fails.append(("BULK_GROW_RS", tag, "None" if rout is None else "mismatch"))
+                        break
+                else:
+                    sh = torch.full((rows, uw2[rank]), float(rank + 1), dtype=torch.half, device=dev)
+                    out = p2p.ag_large(sh, rows, uw2)
+                    exp = torch.empty((rows, hid2), dtype=torch.half, device=dev)
+                    for p in range(world):
+                        exp[:, offs2[p]:offs2[p + 1]].fill_(float(p + 1))
+                    if out is None or not torch.equal(out, exp):
+                        grow_ok = False
+                        fails.append(("BULK_GROW_AG", tag, "None" if out is None else "mismatch"))
+                        break
+        if grow_ok:
+            log(rank, f"[p2p-test] bulk grow-window: PASS (widths={uw2})")
+        elif fails:
+            log(rank, f"[p2p-test] bulk grow-window: FAIL {fails[-1]}")
 
     # ---- 2) GRAPHED allgather + allreduce, many replays, changing inputs ----
     # Static input tensors (graph-safe). Capture a small "step" of several collectives
