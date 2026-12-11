@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import os
 import threading
+import random as _random
 
 import torch
 
@@ -182,6 +183,10 @@ class MTPMPDriver:
         self.pending_tokens = []     # BUG 104: cache token id expected for each pending row
         self.pending_pos = 0         # BUG 104: sequence position of the first pending row
         self.resyncs = 0             # BUG 104: sampling deviations that forced rewind+recommit
+        # Per-job seeded RNG (settings.seed). None = unseeded -> global random, the
+        # byte-identical legacy draw path. _ensure_rng installs it once per job.
+        self._rng = None
+        self._rng_seed = None
         # Bonus-forward elimination: the decided bonus token whose KV is NOT yet in the
         # cache (it becomes row 0 of the next verify). last_state is the pre-final-norm
         # state of the last COMMITTED token (cache.current_seq_len - 1) -- the drafter's
@@ -300,6 +305,21 @@ class MTPMPDriver:
             print(f"[mtp-mp] commit_base pos={self.state[2]} tok={self.tokens[base_pos]}",
                   flush=True)
 
+    # ------------------------------------------------------------------ seeded RNG
+    def _ensure_rng(self, settings):
+        """Install a per-job seeded RNG when settings.seed is set (once per job).
+        Unseeded (None) keeps self._rng = None so _rand() falls back to the global
+        random module -- byte-identical to the legacy draw path."""
+        seed = getattr(settings, "seed", None) if settings is not None else None
+        if seed is None:
+            return
+        if self._rng is None or self._rng_seed != seed:
+            self._rng = _random.Random(int(seed))
+            self._rng_seed = seed
+
+    def _rand(self):
+        return self._rng.random() if self._rng is not None else _random.random()
+
     # ------------------------------------------------------------------ step
     def step(self, settings=None, tokenizer=None, sequence_ids=None,
              random_value=None, prefix_token=None, ban_tokens=None,
@@ -313,6 +333,7 @@ class MTPMPDriver:
         cache, and the round's bonus token is KV-committed by the NEXT round's verify
         (row 0) under bonus-forward elimination (or by the legacy bonus forward).
         """
+        self._ensure_rng(settings)
         if not self.pending_tokens:
             # MTP (bonus-elim): decide the first bonus from the base logits so EVERY
             # round is mode B -- the exl3 reference always drafts from an uncommitted
@@ -329,12 +350,11 @@ class MTPMPDriver:
                         r = r.masked_fill(~allow, float("-inf"))
                     self.pending_bonus = int(r.argmax())
                 else:
-                    import random as _random
                     if sequence_ids is None:
                         sequence_ids = torch.tensor([self.tokens], dtype=torch.long)
                     p = self._dense_probs(self.base_logits, settings, tokenizer,
                                           sequence_ids, ban_tokens, allow_mask=allow)
-                    self.pending_bonus = self._sample_from(p, _random.random())
+                    self.pending_bonus = self._sample_from(p, self._rand())
                 if filters:
                     for f in filters:
                         f.feed(self.pending_bonus)
@@ -416,7 +436,7 @@ class MTPMPDriver:
 
     def _round(self, settings=None, tokenizer=None, sequence_ids=None, ban_tokens=None,
                filters=None):
-        import random as _random
+        self._ensure_rng(settings)
         # ---- begin a round ----
         # The cache must sit exactly where the previous round left it: committed tokens
         # only. A pending bonus (if any) is NOT in the cache yet -- the next verify writes
@@ -587,7 +607,7 @@ class MTPMPDriver:
                 p = self._dense_probs(row, settings, tokenizer, seq, ban_tokens,
                                       allow_mask=allow)
                 dk = draft_flat[k]
-                if _random.random() < float(p[dk]):
+                if self._rand() < float(p[dk]):
                     m_acc = k + 1
                     seq = torch.cat([seq, torch.tensor([[dk]], dtype=torch.long)], dim=-1)
                     if filters:
@@ -598,7 +618,7 @@ class MTPMPDriver:
                 resid[dk] = 0.0
                 s = float(resid.sum())
                 resid = resid / s if s > 1e-12 else p
-                bonus_id = self._sample_from(resid, _random.random())
+                bonus_id = self._sample_from(resid, self._rand())
                 break
             if bonus_id is None:
                 last_row = vlogits[:, W:W + 1, :] if mode_b else vlogits[:, W - 1:W, :]
@@ -606,7 +626,7 @@ class MTPMPDriver:
                          if filters else None)
                 pW = self._dense_probs(last_row, settings, tokenizer, seq, ban_tokens,
                                        allow_mask=allow)
-                bonus_id = self._sample_from(pW, _random.random())
+                bonus_id = self._sample_from(pW, self._rand())
             if filters:
                 for f in filters:
                     f.feed(bonus_id)
@@ -978,8 +998,13 @@ class MTPMPBatchDriver:
         if filters:
             for f in filters:
                 f.begin("")
+        # Per-row seeded RNG (settings.seed). Offset by the row so concurrent rows
+        # with the same seed don't draw identical streams. None = unseeded (legacy).
+        _seed = getattr(settings, "seed", None) if settings is not None else None
+        row_rng = _random.Random(int(_seed) + r) if _seed is not None else None
         bonus, bonus_top = self._first_bonus(logits, settings, tokenizer, seq_ids,
-                                             ban_tokens, filters=filters, top_k=top_k)
+                                             ban_tokens, filters=filters, top_k=top_k,
+                                             rng=row_rng)
         # The bonus is the FIRST token this row emits, so the filter must consume it
         # now -- the next round's mask is computed from the state after it.
         if filters:
@@ -1013,6 +1038,7 @@ class MTPMPBatchDriver:
             "filters": filters or None,
             "budget": budget,
             "forcing": False,
+            "rng": row_rng,
         }
         if os.environ.get("EXL2_BATCH_THINK_DBG", "0") == "1":
             _sl = self.pg.cache.seq_lens[r]
@@ -1114,9 +1140,10 @@ class MTPMPBatchDriver:
         return mask
 
     def _first_bonus(self, logits, settings, tokenizer, seq_ids, ban_tokens=None,
-                     filters=None, top_k=0):
+                     filters=None, top_k=0, rng=None):
         """Returns (token, top) where top is None unless top_k > 0, else the
-        _topk_pair of the distribution the bonus was drawn from."""
+        _topk_pair of the distribution the bonus was drawn from. rng: the row's
+        seeded RNG (None = global random, the legacy draw path)."""
         import random as _random
         # settings is None -> greedy, exactly the scalar driver's contract. Any real
         # settings object goes through the full sampler pipeline (_dense_probs handles
@@ -1138,9 +1165,16 @@ class MTPMPBatchDriver:
             seq_ids = torch.zeros((1, 0), dtype=torch.long)
         probs = MTPMPDriver._dense_probs(logits, settings, tokenizer, seq_ids,
                                          ban_tokens, allow_mask=allow)
-        tok = MTPMPDriver._sample_from(probs, _random.random())
+        tok = MTPMPDriver._sample_from(probs, rng.random() if rng is not None else _random.random())
         top = _topk_pair(probs, tok, top_k) if top_k > 0 else None
         return tok, top
+
+    def _row_rand(self, r):
+        """Per-row seeded draw (settings.seed at begin_row). Unseeded rows fall back
+        to the global random module -- byte-identical to the legacy draw path."""
+        row = self.rows.get(r)
+        rng = row.get("rng") if row else None
+        return rng.random() if rng is not None else _random.random()
 
     def _recommit_row(self, r, p, row, settings, tokenizer, seq_ids, top_k=0):
         """The row's cache moved outside the driver (external trim): rebuild its base
@@ -1167,7 +1201,8 @@ class MTPMPBatchDriver:
                 for t in hist:
                     f.feed(int(t))
         bonus, bonus_top = self._first_bonus(bl, settings, tokenizer, seq_ids, None,
-                                             filters=filters, top_k=top_k)
+                                             filters=filters, top_k=top_k,
+                                             rng=row.get("rng"))
         if filters:
             for f in filters:
                 f.feed(bonus)
@@ -1231,7 +1266,8 @@ class MTPMPBatchDriver:
                 row["forcing"] = False
                 bonus, bonus_top = self._first_bonus(
                     bl, settings_map.get(r), tokenizer, seq_ids_map.get(r), None,
-                    filters=rf, top_k=(top_k_map or {}).get(r, 0))
+                    filters=rf, top_k=(top_k_map or {}).get(r, 0),
+                    rng=row.get("rng"))
                 if rf:
                     for f in rf:
                         f.feed(bonus)
@@ -1604,7 +1640,7 @@ class MTPMPBatchDriver:
                 m_acc = 0
                 bonus_id = None
                 for k in range(W):
-                    if _random.random() < float(P[k, d[k]]):
+                    if self._row_rand(r) < float(P[k, d[k]]):
                         m_acc = k + 1
                         if K:
                             tops_drafts.append(
@@ -1612,7 +1648,7 @@ class MTPMPBatchDriver:
                                  float(P[k, d[k]])))
                         continue
                     bonus_id = min(int(torch.searchsorted(
-                        RC[k], torch.tensor(_random.random(), dtype=torch.float32)
+                        RC[k], torch.tensor(self._row_rand(r), dtype=torch.float32)
                     ).item()), vocab - 1)
                     if K:
                         # Residual prob of the bonus: P with the draft's point mass
@@ -1625,7 +1661,7 @@ class MTPMPBatchDriver:
                     break
                 if bonus_id is None:
                     bonus_id = min(int(torch.searchsorted(
-                        C[W], torch.tensor(_random.random(), dtype=torch.float32)
+                        C[W], torch.tensor(self._row_rand(r), dtype=torch.float32)
                     ).item()), vocab - 1)
                     if K:
                         bonus_top = (PT[W:W + 1].view(1, 1, K), PV[W:W + 1].view(1, 1, K),
@@ -1668,7 +1704,7 @@ class MTPMPBatchDriver:
                     probs = MTPMPDriver._dense_probs(lg_row, settings, tokenizer, seq, ban,
                                                      allow_mask=allow)
                     dk = d[k]
-                    if _random.random() < float(probs[dk]):
+                    if self._row_rand(r) < float(probs[dk]):
                         m_acc = k + 1
                         if K:
                             tops_drafts.append(_topk_pair(probs, dk, K))
@@ -1681,7 +1717,7 @@ class MTPMPBatchDriver:
                     resid[dk] = 0.0
                     s = float(resid.sum())
                     resid = resid / s if s > 1e-12 else probs
-                    bonus_id = MTPMPDriver._sample_from(resid, _random.random())
+                    bonus_id = MTPMPDriver._sample_from(resid, self._row_rand(r))
                     if K:
                         bonus_top = _topk_pair(resid, bonus_id, K)
                     last_state = vstates[bi:bi + 1, k:k + 1].float().cpu()
@@ -1690,7 +1726,7 @@ class MTPMPBatchDriver:
                     allow = _mask_for(row_filters)
                     pW = MTPMPDriver._dense_probs(vl[W:W + 1].unsqueeze(0), settings,
                                                   tokenizer, seq, ban, allow_mask=allow)
-                    bonus_id = MTPMPDriver._sample_from(pW, _random.random())
+                    bonus_id = MTPMPDriver._sample_from(pW, self._row_rand(r))
                     if K:
                         bonus_top = _topk_pair(pW, bonus_id, K)
                     last_state = vstates[bi:bi + 1, W:W + 1].float().cpu()

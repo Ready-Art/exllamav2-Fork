@@ -112,6 +112,12 @@ class ExLlamaV2Sampler:
         xtc_threshold: float = 0.1
         xtc_ignore_tokens: frozenset[int] | None = None
 
+        # Per-request RNG seed for the fork's Python sampling paths (the MTP
+        # probabilistic accept walk). None = unseeded -> the global random module,
+        # byte-identical to the legacy behaviour. A set seed makes that job's
+        # sampling reproducible (and a fresh random seed per call varies it).
+        seed: int | None = None
+
         @staticmethod
         def greedy(**kwargs) -> ExLlamaV2Sampler.Settings:
             defaults = {
