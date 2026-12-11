@@ -4493,6 +4493,23 @@ class TPProcessGroup:
         self._reset_mtp_kv_row(row)
         return True
 
+    def ring_snapshot_meta(self, row=None):
+        """(seq, window_beg) of the prompt-boundary ring snapshot for a row
+        (row=None = the scalar row-0 backup), or None when no snapshot exists.
+        Lets the prompt-cache decision test whether restoring the snapshot would
+        cover a prefix point BELOW the live ring origin (a regenerate/edit whose
+        divergence generation shifted the live SWA ring past) without performing
+        the restore. The full-attn K/V prefix stays live regardless; only the SWA
+        ring needs the rewind."""
+        if row is None:
+            if self._ring_backup_local is None:
+                return None
+            return (self._ring_backup_seq, self._ring_backup_wb)
+        backups = getattr(self, "_ring_backup_rows", None)
+        if backups is None or row not in backups:
+            return None
+        return (self._ring_backup_rows_seq[row], self._ring_backup_rows_wb[row])
+
     @_fanout_drain
     def restore_prompt_gdn_row(self, row, seq):
         """Hybrid prompt-boundary restore: copy the row's GDN prompt-boundary
