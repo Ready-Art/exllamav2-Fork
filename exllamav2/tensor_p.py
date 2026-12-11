@@ -1819,6 +1819,14 @@ class TPContext:
         # hazard entirely (nothing is reused), and prefill gains nothing from the reuse
         # anyway (measured 1.6% = noise, see above).
         _eager_large = rows > 32 and not self.graph_mode
+        # Bulk P2P large-collective path (EXL2_TP_P2P_LARGE, default ON): copy-engine
+        # one-sided DMA over IPC arenas + one flag rendezvous -- near-raw PCIe
+        # bandwidth vs NCCL ring / batched-isend protocol overhead. Eager fp16 only;
+        # None (disabled / too large / setup failure) falls through to the paths below.
+        if _eager_large and dtype == torch.half and self.p2p is not None:
+            _out = self.p2p.ag_large(local, rows, widths)
+            if _out is not None:
+                return _out
         # INT8 TP communication (EXL2_TP_INT8_COMM, default ON): eager prefill allgathers
         # carry the activation shard as int8 + per-channel dynamic scales instead of fp16,
         # halving the dominant collective's wire bytes (the prefill bottleneck on PCIe).
@@ -2033,6 +2041,12 @@ class TPContext:
                             partial.numel() * partial.element_size(), "rs"):
                 dist.reduce_scatter_tensor(out, pt)
             return out.t().contiguous()
+        # Uneven eager RS: true slice-exchange reduce-scatter over P2P DMA (half the
+        # wire bytes of the full-allreduce+slice fallback below).
+        if not self.graph_mode and self.p2p is not None:
+            _out = self.p2p.rs_large(partial, rows, widths)
+            if _out is not None:
+                return _out
         with _CollTimer(_trace,
                         partial.numel() * partial.element_size(), "ar_rs"):
             dist.all_reduce(partial, op = dist.ReduceOp.SUM)

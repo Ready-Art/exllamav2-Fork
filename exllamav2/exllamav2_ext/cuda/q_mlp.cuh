@@ -204,4 +204,15 @@ void act_mul_cuda
     bool act_gelu
 );
 
+// Fused decode MLP activation, fp32 intermediates + fp16-range clamp (see q_mlp.cu).
+void mlp_act_mul_f32_cuda
+(
+    const half* g,
+    const half* u,
+    half* out,
+    int n,
+    bool act_gelu,
+    cudaStream_t stream
+);
+
 #endif

@@ -434,3 +434,89 @@ void QMoEMLP::forward_
         free(h_logits);
     }
 }
+
+// Fused decode MLP activation: out = clamp(act(gate) * up, +-65504) with FP32
+// intermediates, fp16 in/out. Replaces the 6-kernel torch chain (cast -> act ->
+// cast -> mul -> clamp -> cast) that dominated the decode elementwise launch
+// storm (~360 launches/step at 60 layers). The fp32 intermediate + clamp is
+// load-bearing: Gemma-4/Mistral massive-activation channels (~3000 magnitude)
+// overflow/lose precision in fp16 products (the MP-vs-fused cos 0.63 divergence).
+// Numerics mirror the torch reference: gelu tanh approx / silu = x*sigmoid(x).
+template <bool act_gelu>
+__global__ void mlp_act_mul_f32_kernel
+(
+    const half* __restrict__ g,
+    const half* __restrict__ u,
+    half* __restrict__ out,
+    int n
+)
+{
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    if (i + 8 <= n)
+    {
+        int4 gv = *((const int4*) (g + i));
+        int4 uv = *((const int4*) (u + i));
+        const half* gh = (const half*) &gv;
+        const half* uh = (const half*) &uv;
+        half r[8];
+        #pragma unroll
+        for (int k = 0; k < 8; k++)
+        {
+            float x = __half2float(gh[k]);
+            float a;
+            if constexpr (act_gelu)
+            {
+                float t = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+                a = 0.5f * x * (1.0f + tanhf(t));
+            }
+            else
+            {
+                a = x / (1.0f + expf(-x));
+            }
+            float y = a * __half2float(uh[k]);
+            y = fminf(fmaxf(y, -65504.0f), 65504.0f);
+            r[k] = __float2half_rn(y);
+        }
+        *((int4*) (out + i)) = *((int4*) r);
+    }
+    else
+    {
+        for (int k = i; k < n; k++)
+        {
+            float x = __half2float(g[k]);
+            float a;
+            if constexpr (act_gelu)
+            {
+                float t = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+                a = 0.5f * x * (1.0f + tanhf(t));
+            }
+            else
+            {
+                a = x / (1.0f + expf(-x));
+            }
+            float y = a * __half2float(u[k]);
+            y = fminf(fmaxf(y, -65504.0f), 65504.0f);
+            out[k] = __float2half_rn(y);
+        }
+    }
+}
+
+void mlp_act_mul_f32_cuda
+(
+    const half* g,
+    const half* u,
+    half* out,
+    int n,
+    bool act_gelu,
+    cudaStream_t stream
+)
+{
+    if (n <= 0) return;
+    int threads = 256;
+    int blocks = DIVIDE(DIVIDE(n, 8), threads);
+    if (blocks < 1) blocks = 1;
+    if (act_gelu)
+        mlp_act_mul_f32_kernel<true><<<blocks, threads, 0, stream>>>(g, u, out, n);
+    else
+        mlp_act_mul_f32_kernel<false><<<blocks, threads, 0, stream>>>(g, u, out, n);
+}

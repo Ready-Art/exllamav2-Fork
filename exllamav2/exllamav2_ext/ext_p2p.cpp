@@ -238,3 +238,35 @@ void p2p_allreduce
         stream
     );
 }
+
+void p2p_memcpy(int64_t dst_ptr, int64_t src_ptr, int64_t bytes)
+{
+    if (bytes <= 0) return;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaError_t e = cudaMemcpyAsync((void*)dst_ptr, (const void*)src_ptr,
+                                    (size_t)bytes, cudaMemcpyDeviceToDevice, stream);
+    TORCH_CHECK(e == cudaSuccess, "p2p_memcpy failed: ", cudaGetErrorString(e));
+}
+
+void p2p_memcpy2d(int64_t dst_ptr, int64_t dpitch, int64_t src_ptr, int64_t spitch,
+                  int64_t width, int64_t height)
+{
+    if (width <= 0 || height <= 0) return;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaError_t e = cudaMemcpy2DAsync((void*)dst_ptr, (size_t)dpitch,
+                                      (const void*)src_ptr, (size_t)spitch,
+                                      (size_t)width, (size_t)height,
+                                      cudaMemcpyDeviceToDevice, stream);
+    TORCH_CHECK(e == cudaSuccess, "p2p_memcpy2d failed: ", cudaGetErrorString(e));
+}
+
+void p2p_ipc_close(int64_t ptr)
+{
+#ifdef _WIN32
+    TORCH_CHECK(false, "p2p_ipc_close: CUDA IPC P2P is Linux-only");
+#else
+    if (!ptr) return;
+    cudaError_t e = cudaIpcCloseMemHandle((void*)ptr);
+    TORCH_CHECK(e == cudaSuccess, "p2p_ipc_close failed: ", cudaGetErrorString(e));
+#endif
+}

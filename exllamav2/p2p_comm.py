@@ -485,3 +485,192 @@ class P2PComm:
             self.world, self.rank, f_off, a_off, c_off, dtype,
             1 if self._epoch == 0 else 0)
         return True
+
+    # ------------------------------------------------------------------ bulk
+    # Large eager-prefill collectives (theplan §6.2): copy-engine P2P DMA over
+    # IPC-shared grow-only arenas + ONE small flag rendezvous per op. Replaces
+    # NCCL ring / batched-isend protocol overhead (~2-3 GB/s effective) with
+    # near-raw PCIe one-sided writes. Eager-only (stream-ordered sequential
+    # callers); double-buffered arenas so a peer's next-op writes can never
+    # clobber this op's still-in-flight copy-out. EXL2_TP_P2P_LARGE=0 disables.
+
+    LARGE_CAP = 256 * (1 << 20)   # per-buffer cap; bigger shapes fall back to NCCL
+
+    def _large_init(self):
+        if getattr(self, "_large", None) is None:
+            self._large = [None, None]
+            self._large_bytes = [0, 0]
+            self._peer_large = [None, None]      # host ptr lists
+            self._peer_large_dev = [None, None]
+            self._large_alt = 0
+            self._large_gen = 0
+            self._large_flag = torch.zeros(1, dtype=torch.half, device=self.rank)
+
+    def _ensure_large(self, buf, need):
+        """Grow-only double-buffered IPC arena. Collective: every rank computes
+        the same `need` from the same shapes, so the grow decision is symmetric.
+        Returns True on success; False -> caller falls back to NCCL."""
+        import torch.distributed as dist
+        from exllamav2.ext import exllamav2_ext as ext_c
+        self._large_init()
+        if self._large_bytes[buf] >= need:
+            return True
+        if need > self.LARGE_CAP:
+            return False
+        new_size = max(need, 2 * self._large_bytes[buf], 48 * (1 << 20))
+        new_size = (new_size + (1 << 21) - 1) & ~((1 << 21) - 1)
+        ok = True
+        try:
+            t = torch.empty(new_size, dtype=torch.uint8, device=self.rank)
+        except Exception:
+            ok = False
+            t = None
+        a = torch.tensor([1 if ok else 0], dtype=torch.int32, device=self.rank)
+        dist.all_reduce(a, op=dist.ReduceOp.MIN)
+        if a.item() != 1:
+            return False
+        gen = self._large_gen
+        self._large_gen += 1
+        try:
+            handle = ext_c.p2p_ipc_handle(t)
+            store = dist.distributed_c10d._get_default_store()
+            store.set(f"exl2_p2p_L_{gen}_{self.rank}", handle.hex())
+            dist.barrier()
+            peers = []
+            for p in range(self.world):
+                if p == self.rank:
+                    peers.append(t.data_ptr())
+                else:
+                    v = store.get(f"exl2_p2p_L_{gen}_{p}")
+                    if isinstance(v, bytes):
+                        v = v.decode("ascii")
+                    peers.append(ext_c.p2p_ipc_open(bytes.fromhex(v)))
+        except Exception as e:
+            print(f"[p2p] rank {self.rank}: large arena IPC failed ({e})", flush=True)
+            dist.barrier()
+            return False
+        old = self._large[buf]
+        old_peers = self._peer_large[buf]
+        self._large[buf] = t
+        self._large_bytes[buf] = new_size
+        self._peer_large[buf] = peers
+        self._peer_large_dev[buf] = torch.tensor(peers, dtype=torch.int64, device=self.rank)
+        if old is not None:
+            for p in range(self.world):
+                if p != self.rank and old_peers:
+                    try:
+                        ext_c.p2p_ipc_close(old_peers[p])
+                    except Exception:
+                        pass
+        dist.barrier()
+        return True
+
+    def _large_fence(self):
+        """One small eager P2P allgather: every rank's flag write is stream-ordered
+        AFTER its bulk memcpys, so waiting all peers' flags proves every peer's
+        writes landed. Full eager acks (epoch 0)."""
+        self._ag_raw(self._large_flag, ("__large_fence__",), (self.world,))
+
+    def ag_large(self, local, rows, widths):
+        """Bulk allgather of (rows, widths[rank]) fp16 shard -> fresh (rows,
+        sum(widths)) tensor. Returns None when disabled / too large / setup
+        failed (caller falls back). Eager-only."""
+        if not self.enabled or os.environ.get("EXL2_TP_P2P_LARGE", "1") == "0":
+            return None
+        from exllamav2.ext import exllamav2_ext as ext_c
+        _dbg = os.environ.get("EXL2_P2P_LARGE_DEBUG", "0") != "0"
+
+        def _rej(why):
+            if _dbg:
+                print(f"[p2p-large] rank {self.rank} AG REJECT {why} "
+                      f"shape={tuple(local.shape)} epoch={self._epoch}", flush=True)
+            return None
+        if local.dtype != torch.half or self._epoch != 0:
+            return _rej(f"dtype/epoch {local.dtype} e{self._epoch}")
+        self._large_init()
+        es = local.element_size()
+        wb = [w * es for w in widths]
+        if any(w <= 0 for w in wb):
+            return _rej("zero width")
+        full_bytes = rows * sum(wb)
+        my_bytes = rows * wb[self.rank]
+        if local.numel() * es != my_bytes:
+            return _rej(f"numel {local.numel() * es} != {my_bytes}")
+        buf = self._large_alt
+        if not self._ensure_large(buf, full_bytes + my_bytes):
+            return _rej(f"ensure_large need={full_bytes + my_bytes}")
+        if not local.is_contiguous():
+            local = local.contiguous()
+        base = self._large[buf].data_ptr()
+        peers = self._peer_large[buf]
+        staging = base + self._large_bytes[buf] - my_bytes
+        ext_c.p2p_memcpy(staging, local.data_ptr(), my_bytes)
+        prefix = [0]
+        for w in wb:
+            prefix.append(prefix[-1] + w)
+        my_off = prefix[self.rank]
+        # Row-interleaved (NCCL dim=1) layout: row i of the output holds every
+        # rank's row i. One strided 2-D copy-engine call per peer; a contiguous
+        # rank-major block write is only correct for rows == 1.
+        my_row = wb[self.rank]
+        full_row = sum(wb)
+        for p in range(self.world):
+            ext_c.p2p_memcpy2d(peers[p] + my_off, full_row, staging, my_row,
+                               my_row, rows)
+        self._large_fence()
+        out = torch.empty(rows, sum(widths), dtype=torch.half, device=local.device)
+        out.copy_(self._large[buf][:full_bytes].view(torch.half).reshape(rows, sum(widths)))
+        self._large_alt ^= 1
+        return out
+
+    def rs_large(self, partial, rows, widths):
+        """True uneven reduce-scatter of a (rows, sum(widths)) fp16 row-parallel
+        partial -> this rank's (rows, widths[rank]) summed shard. Slice-exchange
+        via P2P DMA + local sum; replaces the full-allreduce+slice fallback
+        (2x the wire bytes). Eager-only; None -> caller falls back."""
+        if not self.enabled or os.environ.get("EXL2_TP_P2P_LARGE", "1") == "0":
+            return None
+        from exllamav2.ext import exllamav2_ext as ext_c
+        if partial.dtype != torch.half or self._epoch != 0:
+            return None
+        self._large_init()
+        es = partial.element_size()
+        wb = [w * es for w in widths]
+        if any(w <= 0 for w in wb):
+            return None
+        hidden = sum(widths)
+        if partial.shape != (rows, hidden):
+            return None
+        full_bytes = rows * sum(wb)
+        my_bytes = rows * wb[self.rank]
+        buf = self._large_alt
+        # Receive layout: world contiguous blocks of MY slice width, block q =
+        # rank q's partial sliced to my range. (Sender-width prefix spacing would
+        # overlap when widths differ.)
+        if not self._ensure_large(buf, self.world * my_bytes):
+            return None
+        if not partial.is_contiguous():
+            partial = partial.contiguous()
+        base = self._large[buf].data_ptr()
+        peers = self._peer_large[buf]
+        a = [0]
+        for w in widths:
+            a.append(a[-1] + w)
+        # Send slice p of my partial to peer p at MY block offset in p's arena
+        # (p's slice width), row-strided straight from the partial.
+        for p in range(self.world):
+            if p == self.rank:
+                continue
+            ext_c.p2p_memcpy2d(peers[p] + self.rank * rows * wb[p], wb[p],
+                               partial.data_ptr() + a[p] * es, hidden * es,
+                               wb[p], rows)
+        self._large_fence()
+        out = partial[:, a[self.rank]:a[self.rank + 1]].clone()
+        arena = self._large[buf]
+        for q in range(self.world):
+            if q == self.rank:
+                continue
+            out += arena[q * my_bytes:(q + 1) * my_bytes].view(torch.half).reshape(
+                rows, widths[self.rank])
+        self._large_alt ^= 1
+        return out

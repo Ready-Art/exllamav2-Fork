@@ -576,12 +576,22 @@ class ExLlamaV2MLP(ExLlamaV2Module):
             # recurrence seeds OOD and collapses to a whitespace attractor. Compute in
             # fp32 (the torch-reference math the probe validated), clamp to the fp16
             # range, then narrow for the down GEMM. Mirrors forward_torch's clamp.
-            g32 = gate[idx].float()
-            if self.archparams.mlp_act_func == "silu":
-                output = F.silu(g32)
-            elif self.archparams.mlp_act_func == "gelu":
-                output = F.gelu(g32, approximate = "tanh")
-            output = (output * up[idx].float()).clamp_(-65504.0, 65504.0).to(gate[idx].dtype)
+            # Fused single kernel (EXL2_MLP_ACT_FUSE, default ON): same fp32-intermediate
+            # math in one launch instead of the 6-kernel torch chain (cast/act/cast/mul/
+            # clamp/cast) -- ~360 fewer launches/step at 60 layers.
+            if os.environ.get("EXL2_MLP_ACT_FUSE", "1") != "0" \
+                    and self.archparams.mlp_act_func in ("silu", "gelu") \
+                    and gate[idx].dtype == torch.half:
+                output = torch.empty_like(gate[idx])
+                ext_c.mlp_act_mul_f32(gate[idx].contiguous(), up[idx].contiguous(),
+                                      output, self.archparams.mlp_act_func == "gelu")
+            else:
+                g32 = gate[idx].float()
+                if self.archparams.mlp_act_func == "silu":
+                    output = F.silu(g32)
+                elif self.archparams.mlp_act_func == "gelu":
+                    output = F.gelu(g32, approximate = "tanh")
+                output = (output * up[idx].float()).clamp_(-65504.0, 65504.0).to(gate[idx].dtype)
             outputs.append(output)
 
         if ctx.seqpar and ctx.decode_repl and q_len <= 32 \

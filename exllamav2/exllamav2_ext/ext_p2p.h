@@ -80,4 +80,19 @@ void p2p_allreduce
     int64_t wait_ack
 );
 
+// Bulk one-sided P2P copy (copy-engine DMA over IPC-mapped peer memory), on the
+// current stream. Stream-ordered on the SENDER; cross-rank completion is proven
+// by the caller's flag rendezvous afterwards. dst/src may live on different
+// devices (peer access enabled).
+void p2p_memcpy(int64_t dst_ptr, int64_t src_ptr, int64_t bytes);
+
+// Strided bulk P2P copy (row-interleaved allgather / reduce-scatter layouts):
+// height rows of width bytes, dst pitch dpitch, src pitch spitch. One copy-engine
+// call per peer; the 1-D contiguous rank-major layout is WRONG for rows > 1.
+void p2p_memcpy2d(int64_t dst_ptr, int64_t dpitch, int64_t src_ptr, int64_t spitch,
+                  int64_t width, int64_t height);
+
+// Release an IPC-opened peer mapping (large-arena growth frees old regions).
+void p2p_ipc_close(int64_t ptr);
+
 #endif

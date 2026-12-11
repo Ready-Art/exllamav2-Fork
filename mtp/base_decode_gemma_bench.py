@@ -31,7 +31,23 @@ def main():
     n = int(os.environ.get("BENCH_N", "300"))
     base = ("The old lighthouse stood at the edge of the town, and every evening "
             "the keeper climbed the stairs to light the lamp. ")
+    if os.environ.get("BENCH_VARIED"):
+        base = ("The old lighthouse stood at the edge of the town, and every evening "
+                "the keeper climbed the stairs to light the lamp. Ships passed in the "
+                "night, their bells ringing softly across the water. In the morning "
+                "the market square filled with fishermen mending nets and arguing "
+                "about the weather. A stranger arrived on the Tuesday coach, carrying "
+                "a leather case and a letter nobody wanted to deliver. The keeper's "
+                "daughter watched him from the window of the chandlery, counting the "
+                "buttons on his coat. By Friday the whole town knew his name, and by "
+                "Sunday they wished they did not. Storms came early that year, and the "
+                "lamp burned longer than it ever had. Nobody spoke of what the light "
+                "had shown them on the third night of the gale. ")
     ids = tok(base * 4000, return_tensors="pt").input_ids[:, :ctx]
+    if os.environ.get("BENCH_TEXT_FILE"):
+        with open(os.environ["BENCH_TEXT_FILE"]) as f:
+            text = f.read()
+        ids = tok(text, return_tensors="pt").input_ids[:, :ctx]
     assert ids.shape[-1] == ctx, f"prompt too short: {ids.shape[-1]}"
 
     maxseq = ctx + n + 64

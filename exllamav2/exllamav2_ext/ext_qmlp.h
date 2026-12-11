@@ -108,3 +108,10 @@ void tp_mlp_forward_
     const std::vector<uintptr_t> &down,
     bool act_gelu
 );
+void mlp_act_mul_f32
+(
+    torch::Tensor gate,
+    torch::Tensor up,
+    torch::Tensor out,
+    bool act_gelu
+);

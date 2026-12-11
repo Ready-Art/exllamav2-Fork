@@ -472,3 +472,31 @@ void tp_mlp_forward_
     run_thread(-1, NULL);
 
 }
+
+void mlp_act_mul_f32
+(
+    torch::Tensor gate,
+    torch::Tensor up,
+    torch::Tensor out,
+    bool act_gelu
+)
+{
+    TORCH_CHECK(gate.is_cuda() && gate.dtype() == torch::kHalf
+                && up.dtype() == torch::kHalf && out.dtype() == torch::kHalf,
+                "mlp_act_mul_f32: CUDA fp16 tensors required");
+    TORCH_CHECK(gate.is_contiguous() && up.is_contiguous() && out.is_contiguous(),
+                "mlp_act_mul_f32: contiguous tensors required");
+    TORCH_CHECK(gate.numel() == up.numel() && gate.numel() == out.numel(),
+                "mlp_act_mul_f32: size mismatch");
+    const c10::cuda::CUDAGuard guard(gate.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    mlp_act_mul_f32_cuda
+    (
+        (const half*) gate.data_ptr(),
+        (const half*) up.data_ptr(),
+        (half*) out.data_ptr(),
+        (int) gate.numel(),
+        act_gelu,
+        stream
+    );
+}

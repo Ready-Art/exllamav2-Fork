@@ -200,6 +200,53 @@ def main():
             log(rank, f"[p2p-test] uneven: PASS (eager + 5 graph replays + fused ag_norm_res, "
                       f"widths={uw})")
 
+    # ---- 1d) BULK large-collective P2P (ag_large / rs_large, eager) ----
+    if not fails:
+        uw = [64 + 16 * (p % 3) for p in range(world)]
+        offs = [0]
+        for w in uw:
+            offs.append(offs[-1] + w)
+        hidden = offs[-1]
+        R = 512
+        ag_ok = True
+        rs_ok = True
+        for it in range(6):
+            sh = torch.full((R, uw[rank]), float((rank + 1) * 7 + it),
+                            dtype=torch.half, device=dev)
+            out = p2p.ag_large(sh, R, uw)
+            exp = torch.empty((R, hidden), dtype=torch.half, device=dev)
+            for p in range(world):
+                exp[:, offs[p]:offs[p + 1]].fill_(float((p + 1) * 7 + it))
+            if out is None or not torch.equal(out, exp):
+                ag_ok = False
+                loc = None
+                if out is not None:
+                    ne = (out != exp)
+                    idx = ne.nonzero()
+                    if idx.numel():
+                        r0, c0 = idx[0].tolist()
+                        loc = (r0, c0, out[r0, c0].item(), exp[r0, c0].item(),
+                               int(ne.sum()))
+                fails.append(("BULK_AG", it, loc, exp[0, :4].tolist()))
+                break
+            # RS: rank r's partial block q = (r+1)*10 + q + it; summed shard r =
+            # sum_q((q+1)*10 + r) + world*it.
+            partial = torch.empty((R, hidden), dtype=torch.half, device=dev)
+            for q in range(world):
+                partial[:, offs[q]:offs[q + 1]].fill_(float((rank + 1) * 10 + q + it))
+            rout = p2p.rs_large(partial, R, uw)
+            rexp = sum((q + 1) * 10 + rank for q in range(world)) + world * it
+            if rout is None or not torch.equal(rout, torch.full((R, uw[rank]), float(rexp),
+                                                                dtype=torch.half, device=dev)):
+                rs_ok = False
+                fails.append(("BULK_RS", it, "None" if rout is None else rout[0, :4].tolist(),
+                              float(rexp)))
+                break
+        if fails:
+            log(rank, f"[p2p-test] bulk: FAIL {fails[-1]}")
+        else:
+            log(rank, f"[p2p-test] bulk: PASS (6 interleaved AG+RS, R={R}, widths={uw})")
+
     # ---- 2) GRAPHED allgather + allreduce, many replays, changing inputs ----
     # Static input tensors (graph-safe). Capture a small "step" of several collectives
     # with distinct keys (exercises slot allocation + alternation + counter evolution).

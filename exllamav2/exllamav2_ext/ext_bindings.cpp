@@ -94,6 +94,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("p2p_barrier", &p2p_barrier, "p2p_barrier");
     m.def("p2p_ag_norm_res", &p2p_ag_norm_res, "p2p_ag_norm_res");
     m.def("p2p_allreduce", &p2p_allreduce, "p2p_allreduce");
+    m.def("p2p_memcpy", &p2p_memcpy, "p2p_memcpy");
+    m.def("p2p_memcpy2d", &p2p_memcpy2d, "p2p_memcpy2d");
+    m.def("p2p_ipc_close", &p2p_ipc_close, "p2p_ipc_close");
     m.def("reconstruct", &reconstruct, "reconstruct");
     m.def("gemm_half_q_half", &gemm_half_q_half, "gemm_half_q_half",
         py::arg("a"), py::arg("b"), py::arg("c"), py::arg("force_cuda"),
@@ -126,6 +129,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     // qmlp
 
     m.def("make_q_mlp", &make_q_mlp, "make_q_mlp");
+    m.def("mlp_act_mul_f32", &mlp_act_mul_f32, "mlp_act_mul_f32");
     m.def("free_q_mlp", &free_q_mlp, "free_q_mlp");
     m.def("make_q_moe_mlp", &make_q_moe_mlp, "make_q_moe_mlp");
     m.def("free_q_moe_mlp", &free_q_moe_mlp, "free_q_moe_mlp");

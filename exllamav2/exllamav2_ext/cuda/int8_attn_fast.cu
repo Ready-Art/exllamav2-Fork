@@ -191,7 +191,7 @@ int8_attn_gqa_kernel
 )
 {
     constexpr int DPL = HD / 32;
-    constexpr int T = 16384 / HD;                 // keys per tile (8KB K + 8KB V)
+    constexpr int T = 8192 / HD;                  // keys per tile (8KB K + 8KB V per buffer)
     __shared__ int8_t sk[2][T * HD];
     __shared__ int8_t sv[2][T * HD];
     __shared__ half ssk[2][T];
