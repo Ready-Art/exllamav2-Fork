@@ -67,6 +67,14 @@ def main():
         print(f"[bulk-dbg] rank {rank} ag_large 512: BAD n={int(ne.sum())} first={idx} "
               f"got={out[idx[0], idx[1]].item()} exp={exp[idx[0], idx[1]].item()} "
               f"row0blocks={[out[0, offs[p]].item() for p in range(world)]}", flush=True)
+    # 4) fp32 ag_large (seqpar residual stream is fp32)
+    sh32 = torch.full((R, uw[rank]), float((rank + 1) * 3), dtype=torch.float32, device=dev)
+    out32 = p2p.ag_large(sh32, R, uw)
+    exp32 = torch.empty((R, offs[-1]), dtype=torch.float32, device=dev)
+    for p in range(world):
+        exp32[:, offs[p]:offs[p + 1]].fill_(float((p + 1) * 3))
+    ok4 = out32 is not None and torch.equal(out32, exp32)
+    print(f"[bulk-dbg] rank {rank} ag_large fp32: {'OK' if ok4 else 'BAD'}", flush=True)
     dist.barrier()
     dist.destroy_process_group()
 

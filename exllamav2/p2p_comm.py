@@ -585,7 +585,7 @@ class P2PComm:
                 print(f"[p2p-large] rank {self.rank} AG REJECT {why} "
                       f"shape={tuple(local.shape)} epoch={self._epoch}", flush=True)
             return None
-        if local.dtype != torch.half or self._epoch != 0:
+        if local.dtype not in (torch.half, torch.float32) or self._epoch != 0:
             return _rej(f"dtype/epoch {local.dtype} e{self._epoch}")
         self._large_init()
         es = local.element_size()
@@ -618,8 +618,8 @@ class P2PComm:
             ext_c.p2p_memcpy2d(peers[p] + my_off, full_row, staging, my_row,
                                my_row, rows)
         self._large_fence()
-        out = torch.empty(rows, sum(widths), dtype=torch.half, device=local.device)
-        out.copy_(self._large[buf][:full_bytes].view(torch.half).reshape(rows, sum(widths)))
+        out = torch.empty(rows, sum(widths), dtype=local.dtype, device=local.device)
+        out.copy_(self._large[buf][:full_bytes].view(local.dtype).reshape(rows, sum(widths)))
         self._large_alt ^= 1
         return out
 

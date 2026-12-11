@@ -1823,10 +1823,14 @@ class TPContext:
         # one-sided DMA over IPC arenas + one flag rendezvous -- near-raw PCIe
         # bandwidth vs NCCL ring / batched-isend protocol overhead. Eager fp16 only;
         # None (disabled / too large / setup failure) falls through to the paths below.
-        if _eager_large and dtype == torch.half and self.p2p is not None:
+        if _eager_large and dtype in (torch.half, torch.float32) and self.p2p is not None:
             _out = self.p2p.ag_large(local, rows, widths)
             if _out is not None:
                 return _out
+        elif _eager_large and os.environ.get("EXL2_P2P_LARGE_DEBUG", "0") != "0":
+            print(f"[p2p-large] rank {self.rank} GATE-SKIP dtype={dtype} "
+                  f"p2p={self.p2p is not None} rows={rows} tag={tag} "
+                  f"bt={broadcast_type}", flush=True)
         # INT8 TP communication (EXL2_TP_INT8_COMM, default ON): eager prefill allgathers
         # carry the activation shard as int8 + per-channel dynamic scales instead of fp16,
         # halving the dominant collective's wire bytes (the prefill bottleneck on PCIe).
