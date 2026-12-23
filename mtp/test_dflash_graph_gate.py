@@ -29,6 +29,7 @@ def _bare():
     d.sparse = None
     d._cur_row = 0
     d.is_dflash2 = False
+    d._kv_int8 = False
     return d
 
 
