@@ -27,6 +27,8 @@ def _bare():
     d._dg_failed = set()
     d._tp_enabled = False
     d.sparse = None
+    d._cur_row = 0
+    d.is_dflash2 = False
     return d
 
 

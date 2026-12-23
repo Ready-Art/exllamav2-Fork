@@ -33,6 +33,9 @@ class MiniTokenizer:
     def get_vocab_size(self):
         return len(self.pieces)
 
+    def decode(self, ids):
+        return "".join(self.pieces[int(i)] for i in ids)
+
 
 PIECES = [
     "the", " not", " just", " only", " but", " also", " money", " fame",
