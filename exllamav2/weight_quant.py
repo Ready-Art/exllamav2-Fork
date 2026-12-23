@@ -148,6 +148,24 @@ def quantize_q6(w: torch.Tensor, group: int) -> tuple[torch.Tensor, torch.Tensor
     return q.contiguous(), s.contiguous()
 
 
+# Peak fp16 size of one dequant row-block. Dequants run on cold / large-m
+# paths next to a serving model that may already hold ~21 GiB of a 24 GiB
+# GPU, so the transient must stay in the tens of MiB, not hundreds: the old
+# fixed 32768-row / repeat_interleave blocks built a 128 MiB scale expansion
+# plus several full (block, K) temporaries for the DFlash fc (K=32256) and
+# OOMed in dequant_int4 (130 MiB alloc, 47 MiB free). Block rows are derived
+# from K, so a block never exceeds _DEQ_BUDGET_BYTES of fp16 output; the
+# group-view multiply (view (c, ng, group) * s.unsqueeze(-1)) needs no
+# expanded scale tensor at all. Bit-identical results for all three formats.
+_DEQ_BUDGET_BYTES = 8 * 1024 * 1024
+
+
+def _deq_block_rows(K: int, n: int) -> int:
+    """Rows per dequant block: at most 8192, at most _DEQ_BUDGET_BYTES of
+    fp16 output, at least 1 (a K wider than the budget still dequants)."""
+    return max(1, min(8192, _DEQ_BUDGET_BYTES // max(1, K * 2)))
+
+
 def dequant_q6(q: torch.Tensor, s: torch.Tensor, group: int) -> torch.Tensor:
     """fp16 reconstruction of packed Q6 rows (cold paths only). q (n, K*3/4) uint8,
     s (n, K/group) fp16 -> (n, K) fp16. int16 unpack + group-view scale multiply:
@@ -158,8 +176,9 @@ def dequant_q6(q: torch.Tensor, s: torch.Tensor, group: int) -> torch.Tensor:
     K = K34 * 4 // 3
     ng = K // group
     out = torch.empty((n, K), dtype=torch.half, device=q.device)
-    for i in range(0, n, 8192):
-        c = min(8192, n - i)
+    blk = _deq_block_rows(K, n)
+    for i in range(0, n, blk):
+        c = min(blk, n - i)
         qb = q[i:i + c].view(c, K // 4, 3)
         b0 = qb[:, :, 0].to(torch.int16)
         b1 = qb[:, :, 1].to(torch.int16)
@@ -169,8 +188,9 @@ def dequant_q6(q: torch.Tensor, s: torch.Tensor, group: int) -> torch.Tensor:
                          (b1 >> 4) | ((b2 & 3) << 4),
                          (b2 >> 2) & 63), dim=-1).view(c, K)
         v = torch.where(v >= 32, v - 64, v).to(torch.int8)  # sign-extend 6-bit
-        out[i:i + c].view(c, ng, group).copy_(
-            v.half().view(c, ng, group) * s[i:i + c].unsqueeze(-1))
+        tmp = v.half().view(c, ng, group)
+        tmp.mul_(s[i:i + c].unsqueeze(-1))
+        out[i:i + c].view(c, ng, group).copy_(tmp)
     return out
 
 
@@ -202,27 +222,45 @@ def quantize_int8(w: torch.Tensor, group: int) -> tuple[torch.Tensor, torch.Tens
 
 def dequant_int8(q: torch.Tensor, s: torch.Tensor, group: int) -> torch.Tensor:
     """fp16 reconstruction of per-group INT8 rows (cold / large-m paths only).
-    q (n, K) int8, s (n, K/group) fp16 -> (n, K) fp16."""
+    q (n, K) int8, s (n, K/group) fp16 -> (n, K) fp16. Group-view scale
+    multiply in bounded row-blocks -- no repeat_interleave expansion (see
+    _DEQ_BUDGET_BYTES). Bit-identical to the old expansion form."""
     n, K = q.shape
+    ng = K // group
     out = torch.empty((n, K), dtype=torch.half, device=q.device)
-    for i in range(0, n, 32768):
-        out[i:i + 32768] = q[i:i + 32768].half() * s[i:i + 32768].repeat_interleave(group, dim=1)
+    blk = _deq_block_rows(K, n)
+    for i in range(0, n, blk):
+        c = min(blk, n - i)
+        tmp = q[i:i + c].half().view(c, ng, group)
+        tmp.mul_(s[i:i + c].unsqueeze(-1))
+        out[i:i + c].view(c, ng, group).copy_(tmp)
     return out
 
 
 def dequant_int4(q: torch.Tensor, s: torch.Tensor, group: int) -> torch.Tensor:
     """fp16 reconstruction of packed INT4 rows (cold paths only: sparse-head
     rebuild row fetch, DFlash full-head assembly, W8A16 prefill blocks).
-    q (n, K/2) uint8, s (n, K/group) fp16 -> (n, K) fp16."""
+    q (n, K/2) uint8, s (n, K/group) fp16 -> (n, K) fp16. Bounded row-blocks
+    + group-view scale multiply, no repeat_interleave: the 32768-row form
+    allocated a 128 MiB expanded-scale tensor (plus full-size half/stack
+    temporaries) for the DFlash fc (K=32256) and OOMed next to a full
+    serving model. Bit-identical to the old expansion form."""
     n, K2 = q.shape
     K = K2 * 2
+    ng = K // group
     out = torch.empty((n, K), dtype=torch.half, device=q.device)
-    for i in range(0, n, 32768):
-        qb = q[i:i + 32768]
+    blk = _deq_block_rows(K, n)
+    for i in range(0, n, blk):
+        c = min(blk, n - i)
+        qb = q[i:i + c]
         lo = (qb & 0xF).to(torch.int8)
         hi = (qb >> 4).to(torch.int8)
         lo = torch.where(lo >= 8, lo - 16, lo)
         hi = torch.where(hi >= 8, hi - 16, hi)
-        v = torch.stack((lo, hi), dim=-1).view(qb.shape[0], K)
-        out[i:i + qb.shape[0]] = v.half() * s[i:i + qb.shape[0]].repeat_interleave(group, dim=1)
+        v = torch.empty((c, K), dtype=torch.int8, device=q.device)
+        v[:, 0::2] = lo
+        v[:, 1::2] = hi
+        tmp = v.half().view(c, ng, group)
+        tmp.mul_(s[i:i + c].unsqueeze(-1))
+        out[i:i + c].view(c, ng, group).copy_(tmp)
     return out

@@ -939,10 +939,9 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         if getattr(self, "_head_bits", 8) == 4:
             from exllamav2.weight_quant import dequant_int4
             return dequant_int4(w8, s, g)
-        out = torch.empty(w8.shape, dtype = torch.half, device = w8.device)
-        for i in range(0, w8.shape[0], 32768):
-            out[i:i + 32768] = w8[i:i + 32768].half() * s[i:i + 32768].repeat_interleave(g, dim = 1)
-        return out
+        # INT8: bounded group-view dequant (no repeat_interleave expansion).
+        from exllamav2.weight_quant import dequant_int8
+        return dequant_int8(w8, s, g)
 
 
     def get_weight_tensor_dq(self) -> torch.Tensor:

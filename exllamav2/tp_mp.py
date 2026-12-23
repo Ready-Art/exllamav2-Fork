@@ -926,8 +926,8 @@ def _worker_head_rows(ctx, ids):
                 from exllamav2.weight_quant import dequant_int4
                 rows = dequant_int4(w[idx], head._w8_scale[idx], g).detach().cpu()
             else:
-                rows = (w[idx].half()
-                        * head._w8_scale[idx].repeat_interleave(g, dim=1)).detach().cpu()
+                from exllamav2.weight_quant import dequant_int8
+                rows = dequant_int8(w[idx], head._w8_scale[idx], g).detach().cpu()
         else:
             rows = w[idx].detach().cpu()
     return (gids, rows)

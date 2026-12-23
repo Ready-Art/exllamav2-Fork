@@ -80,7 +80,28 @@ _DFLASH_ROPE_THETA = 1000000.0
 _DFLASH_SOFTCAP = 30.0
 
 _PAGE = 128          # FlashInfer page size (fork-wide convention)
-_CTX_CHUNK = 2048    # context-feed GEMM chunk (bounds the fc transient VRAM)
+# Context-feed GEMM chunk (bounds the fc transient VRAM). 1024, not 2048:
+# halving the chunk halves the (rows, 32256) aux slice, the fc output and
+# the fused_kv output per _dtp_feed_chunk, while the fc GEMM (m=1024,
+# K=32256) stays GEMM-bound. This alone does NOT fix the OOM -- the
+# dequant transient inside _dtp_mm/_mm was the larger term (see
+# _mm_deq_blk) -- it just leaves more headroom when the serving model
+# already holds ~21 GiB of a 24 GiB GPU.
+_CTX_CHUNK = 1024
+
+# Peak fp16 size of one dequantized weight block in _mm/_dtp_mm (output
+# rows per iteration). Derived from K, not fixed at 2048 rows: a fixed
+# 2048-row block for the fc (K=32256) is a 128 MiB dequant output plus
+# unpack/scale temporaries, on top of a 2048x32256 input -- the transient
+# that OOMed feed_context_tp. ~130 rows for the fc (still a cuBLAS-sized
+# tile) keeps the dequant transient at ~8 MiB of fp16 per block.
+_MM_DEQ_BUDGET_BYTES = 8 * 1024 * 1024
+
+
+def _mm_deq_blk(K: int) -> int:
+    """Output-row block for a block-dequant + cuBLAS GEMM: <=2048 rows,
+    <= _MM_DEQ_BUDGET_BYTES of fp16 dequantized weight, >=32 rows."""
+    return max(32, min(2048, _MM_DEQ_BUDGET_BYTES // max(1, K * 2)))
 
 _STALE_DBG = None
 
@@ -582,7 +603,7 @@ class DFlashDrafter:
                 return ext_c.mtp_int4_gemm(xf, q, s, g).view(*shp[:-1], n)
             deq = dequant_q6 if bits == 6 else (dequant_int8 if bits == 8 else dequant_int4)
             out = torch.empty((m, n), dtype=torch.half, device=x.device)
-            blk = 2048
+            blk = _mm_deq_blk(shp[-1])
             for i in range(0, n, blk):
                 j = min(i + blk, n)
                 wb = deq(q[i:j], s[i:j], g)
@@ -2074,7 +2095,7 @@ def _dtp_mm(st, x, w, f32=False):
         return ext_c.mtp_int4_gemm(xf, q, s, g).view(*shp[:-1], n)
     deq = dequant_q6 if bits == 6 else (dequant_int8 if bits == 8 else dequant_int4)
     out = torch.empty((m, n), dtype=torch.half, device=x.device)
-    blk = 2048
+    blk = _mm_deq_blk(shp[-1])
     for i in range(0, n, blk):
         j = min(i + blk, n)
         wb = deq(q[i:j], s[i:j], g)

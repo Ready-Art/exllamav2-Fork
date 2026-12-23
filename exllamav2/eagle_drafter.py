@@ -845,11 +845,14 @@ class EagleMistralDrafter:
         m, k = x.shape
         n = w8.shape[0]
         out = torch.empty((m, n), dtype=torch.half, device=x.device)
-        blk = 2048
+        # K-bounded block (<=8 MiB of fp16 dequantized weight), not a fixed
+        # 2048 rows: a wide-K weight (e.g. the DFlash fc) otherwise built a
+        # >100 MiB dequant transient on top of the resident model. All three
+        # formats go through weight_quant's bounded, group-view dequants --
+        # the INT8 branch previously repeat_interleave-expanded the scales.
+        blk = max(32, min(2048, (8 * 1024 * 1024) // max(1, k * 2)))
         for i in range(0, n, blk):
             j = min(i + blk, n)
-            # ws is per-group (n, K/group); expand to per-element for the fp16 GEMM.
-            # INT4 weights are packed nibbles (n, K/2) -> unpack first.
             if bits == 4:
                 from exllamav2.weight_quant import dequant_int4
                 wb = dequant_int4(w8[i:j], ws[i:j], group)
@@ -857,7 +860,8 @@ class EagleMistralDrafter:
                 from exllamav2.weight_quant import dequant_q6
                 wb = dequant_q6(w8[i:j], ws[i:j], group)
             else:
-                wb = w8[i:j].half() * ws[i:j].repeat_interleave(group, dim=1)
+                from exllamav2.weight_quant import dequant_int8
+                wb = dequant_int8(w8[i:j], ws[i:j], group)
             out[:, i:j] = x @ wb.t()
             del wb
         return out
