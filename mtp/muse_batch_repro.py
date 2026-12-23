@@ -27,6 +27,9 @@ MAXSEQ = int(os.environ.get("DFLASH_MAXSEQ", "4096"))
 W = int(os.environ.get("DFLASH_NUM_TOKENS", "7"))
 ROUNDS = int(os.environ.get("DFLASH_ROUNDS", "80"))
 PROMPT = os.environ.get("DFLASH_PROMPT", "Hello, how are you today?")
+if os.environ.get("DFLASH_PROMPT_FILE"):
+    with open(os.environ["DFLASH_PROMPT_FILE"], encoding="utf-8") as _pf:
+        PROMPT = _pf.read()
 SPLIT = [float(x) for x in os.environ.get("DFLASH_SPLIT", "20,22,22,22").split(",")]
 BUDGET = len(sys.argv) > 1 and sys.argv[1] == "budget"
 
@@ -58,8 +61,9 @@ def main():
 
     settings = ExLlamaV2Sampler.Settings()
     settings.temperature = float(os.environ.get("DFLASH_TEMP", "0.7"))
-    settings.top_p = 0.9
-    settings.top_k = 64
+    settings.top_p = float(os.environ.get("DFLASH_TOP_P", "0.9"))
+    settings.top_k = int(os.environ.get("DFLASH_TOP_K", "64"))
+    settings.min_p = float(os.environ.get("DFLASH_MIN_P", "0.0"))
     if BUDGET:
         settings.reasoning_budget_tokens = 48
         settings.reasoning_budget_message = "\n\nFinal answer:"
@@ -81,6 +85,8 @@ def main():
           % ((tot0 - free0) // 2**20, free0 // 2**20, drafter._w_mode), flush=True)
 
     out = []
+    import time as _time
+    _t0 = _time.perf_counter()
     for _ in range(ROUNDS):
         bursts = drv.step_batch([0], {0: settings}, tok, {0: seq_ids})
         ts = bursts.get(0, [])
@@ -88,6 +94,11 @@ def main():
             break
         out.extend(ts)
         seq_ids = torch.cat([seq_ids, torch.tensor([ts], dtype=torch.long)], dim=-1)
+    _elapsed = _time.perf_counter() - _t0
+    _r = getattr(drv, "mtp_rounds", 0) or 0
+    print("[batch-repro] TIMING rounds=%d elapsed=%.2fs ms/round=%.2f gen_t/s=%.2f"
+          % (_r, _elapsed, _elapsed / _r * 1000 if _r else 0,
+             len(out) / _elapsed if _elapsed > 0 else 0), flush=True)
     st = drv.stats() if hasattr(drv, "stats") else {}
     _r = getattr(drv, "mtp_rounds", 0) or 0
     _agree = (drv.draft_agree_sum / drv.draft_agree_n
