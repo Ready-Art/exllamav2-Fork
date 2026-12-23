@@ -840,6 +840,12 @@ class RegexBanFilter(ExLlamaV2Filter):
         self._probed = [set() for _ in range(n)]
         self._dead = [set() for _ in range(n)]
         self._start_cache = [{} for _ in range(n)]
+        # Per-start result cache for the missing-literal branch of
+        # _candidates_for_start: its output depends only on the missing set
+        # + the tail suffix (split completions), so a benign feed that
+        # changes neither reuses the previous result instead of re-running
+        # the candidate-set algebra per verify row.
+        self._start_result_cache = [{} for _ in range(n)]
         self._ban_cache = None
         self._version = 0
         self._violations = 0
@@ -859,6 +865,7 @@ class RegexBanFilter(ExLlamaV2Filter):
         self._probed = [set() for _ in self._probed]
         self._dead = [set() for _ in self._dead]
         self._start_cache = [{} for _ in self._start_cache]
+        self._start_result_cache = [{} for _ in self._start_result_cache]
         self._version += 1
         self._ban_cache = None
 
@@ -877,6 +884,7 @@ class RegexBanFilter(ExLlamaV2Filter):
         c._probed = [set(s) for s in self._probed]
         c._dead = [set(s) for s in self._dead]
         c._start_cache = [dict(d) for d in self._start_cache]
+        c._start_result_cache = [dict(d) for d in self._start_result_cache]
         c._ban_cache = self._ban_cache
         c._version = self._version
         c._violations = self._violations
@@ -980,6 +988,8 @@ class RegexBanFilter(ExLlamaV2Filter):
             self._dead = [{s for s in st if s > self.base} for st in self._dead]
             self._start_cache = [{s: v for s, v in d.items() if s > self.base}
                                  for d in self._start_cache]
+            self._start_result_cache = [{s: v for s, v in d.items() if s > self.base}
+                                        for d in self._start_result_cache]
         self._version += 1
         self._ban_cache = None
 
@@ -1224,8 +1234,27 @@ class RegexBanFilter(ExLlamaV2Filter):
                 if (missing and sc is not None and sc[0] == mkey and not sc[1]
                         and not any(qfold.endswith(p) for p in sprefixes)):
                     continue
-                banned_c, exact_full, exact_tail, r = \
-                    self._candidates_for_start(pi, s, cache)
+                if missing:
+                    # Missing-branch results depend only on the missing set
+                    # + the tail suffix (split completions probe qfold
+                    # suffixes only). Reuse the last result for this start
+                    # when both are unchanged.
+                    _sfx_len = max((len(p) for p in sprefixes), default=0) + 1
+                    _rk = (mkey, qfold[-_sfx_len:])
+                    _rc = self._start_result_cache[pi].get(s)
+                    if _rc is not None and _rc[0] == _rk:
+                        banned_c, exact_full, exact_tail, r = _rc[1]
+                        scache[s] = (mkey, bool(exact_full or exact_tail or banned_c))
+                        _hit = True
+                    else:
+                        _hit = False
+                else:
+                    _hit = False
+                if not _hit:
+                    banned_c, exact_full, exact_tail, r = \
+                        self._candidates_for_start(pi, s, cache)
+                    if missing:
+                        self._start_result_cache[pi][s] = (_rk, (banned_c, exact_full, exact_tail, r))
                 scache[s] = (mkey, bool(exact_full or exact_tail or banned_c))
                 # Prefix PARTIAL probe (original pattern prefix, lookaheads
                 # kept): no partial match now -> never (viability monotone) ->
