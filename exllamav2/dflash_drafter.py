@@ -283,6 +283,18 @@ class DFlashDrafter:
         self._wrap_swa = None
         self._wrap_full = None
 
+        # Whole-block draft CUDA graph (EXL2_DFLASH_DRAFT_GRAPH=1, default OFF;
+        # see _ensure_draft_graph). Mirrors the MTP drafter's graph contract:
+        # one captured block forward per (row, window), FI wrappers re-planned
+        # host-side per round, anchor/pos copied into fixed buffers, outputs
+        # read back once. DFlash2 (ring) graphs only in the steady state
+        # (pos >= sliding_window-1, constant dequant length); TP mode and
+        # non-ring INT8 draft KV stay eager.
+        self._dg_graphs = {}          # (row, window) -> entry dict
+        self._dg_failed = set()       # (row, window) whose capture failed
+        self._dg_gpu_embed = None     # (vocab, hidden) fp16 device table
+        self._dg_mask_emb = None      # (hidden,) fp16 mask-token embedding
+
     # ------------------------------------------------------------------ row views
     # The scalar methods read self.k_cache[li] / self.ctx_len / self._last_aux.
     # These properties view the current row so the same code serves every batch
@@ -841,6 +853,14 @@ class DFlashDrafter:
                     self._sin, self._cos, pos, num_heads, self.head_dim,
                     none_tensor, True)
 
+    def _rope_dev(self, x: torch.Tensor, pos_t: torch.Tensor, num_heads: int):
+        """Graph variant of _rope: the anchor position comes from a device
+        int32 tensor (past_len=-1), so the captured graph replays at any pos."""
+        rows = x.shape[1]
+        ext_c.rope_(x.view(1, rows * num_heads, self.head_dim),
+                    self._sin, self._cos, -1, num_heads, self.head_dim,
+                    pos_t, True)
+
     # ------------------------------------------------------------------ context feed
 
     def reset(self):
@@ -1202,6 +1222,334 @@ class DFlashDrafter:
 
     # ------------------------------------------------------------------ draft block
 
+    # ------------------------------------------------- whole-block draft graph
+    # EXL2_DFLASH_DRAFT_GRAPH=1 (default OFF). Captures ONE parallel block
+    # forward (all layers + head) into a CUDA graph, mirroring the MTP
+    # drafter's contract: fixed input/output buffers, FI prefill wrappers
+    # (use_cuda_graph=True) re-planned host-side per round, RoPE from a
+    # device pos tensor, block K/V written with device-indexed kernels.
+    # The selector walk (DFlash2) runs eager on the captured hidden/logits;
+    # the greedy v1 argmax runs inside the graph. Capture failure or a
+    # replay error falls back to the eager path for that round (block K/V
+    # writes are idempotent overwrites at the same positions).
+
+    def _dg_enabled(self):
+        return (os.environ.get("EXL2_DFLASH_DRAFT_GRAPH", "0") == "1"
+                and not getattr(self, "_tp_enabled", False))
+
+    def _dg_ensure_gpu_embed(self):
+        if self._dg_gpu_embed is None:
+            self._dg_gpu_embed = self._t_embed_full.to(self.dev)
+            self._dg_mask_emb = self._dg_gpu_embed[self.mask_token_id].contiguous()
+
+    def _dg_make_wrappers(self, npages):
+        from exllamav2 import attn_backend
+        import flashinfer
+        ws = attn_backend.FlashInferPaged._get_workspace(self.dev)
+        def mk():
+            qo = torch.zeros(2, dtype=torch.int32, device=self.dev)
+            indptr = torch.zeros(2, dtype=torch.int32, device=self.dev)
+            lpl = torch.zeros(1, dtype=torch.int32, device=self.dev)
+            return {
+                "wrapper": flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+                    ws, "NHD", use_cuda_graph=True, backend="fa2",
+                    qo_indptr_buf=qo, paged_kv_indptr_buf=indptr,
+                    paged_kv_indices_buf=torch.empty(npages, dtype=torch.int32, device=self.dev),
+                    paged_kv_last_page_len_buf=lpl),
+                "qo": qo, "indptr": indptr, "lpl": lpl,
+            }
+        return mk(), mk()
+
+    def _dg_plan(self, ent, q_len, kv_len, ring_indices=None):
+        """Host-side FI plan into the entry's fixed buffers (called before
+        every replay, never inside capture). ring_indices (DFlash2 ring):
+        page_size-1 plan over the logical window; else 128-page plan."""
+        if ring_indices is not None:
+            length = int(ring_indices.shape[0])
+            ent["stage"][:length].copy_(ring_indices)
+            ent["indptr"].copy_(torch.tensor([0, length], dtype=torch.int32, device=self.dev))
+            ent["lpl"].fill_(1)
+            page_size = 1
+        else:
+            pages = (kv_len + _PAGE - 1) // _PAGE
+            ent["stage"][:pages].copy_(torch.arange(pages, dtype=torch.int32, device=self.dev))
+            ent["indptr"].copy_(torch.tensor([0, pages], dtype=torch.int32, device=self.dev))
+            ent["lpl"].copy_(torch.tensor([kv_len - (pages - 1) * _PAGE], dtype=torch.int32, device=self.dev))
+            page_size = _PAGE
+        ent["qo"].copy_(torch.tensor([0, q_len], dtype=torch.int32, device=self.dev))
+        total = length if ring_indices is not None else pages
+        if self.is_dflash2:
+            geom = ((ent["swa"], False, self.sliding_window - 1),
+                    (ent["full"], False, self.sliding_window - 1))
+        else:
+            geom = ((ent["swa"], True, self.sliding_window - 1),
+                    (ent["full"], False, -1))
+        for e, causal, window in geom:
+            # Each wrapper has its own fixed buffers; refresh them from the
+            # shared stage values before planning (plan copies into the
+            # wrapper's frozen buffers).
+            e["qo"].copy_(ent["qo"])
+            e["indptr"].copy_(ent["indptr"])
+            e["lpl"].copy_(ent["lpl"])
+            e["wrapper"].plan(
+                qo_indptr=e["qo"], paged_kv_indptr=e["indptr"],
+                paged_kv_indices=ent["stage"][:total],
+                paged_kv_last_page_len=e["lpl"],
+                num_qo_heads=self.num_q_heads, num_kv_heads=self.num_kv_heads,
+                head_dim_qk=self.head_dim, page_size=page_size,
+                causal=causal, pos_encoding_mode="NONE", window_left=window,
+                logits_soft_cap=None, sm_scale=self.sm_scale,
+                q_data_type=torch.half, kv_data_type=torch.half)
+
+    def _dg_kv_write_dev(self, li, k, v, pos_t, q_len, ent):
+        """Write block K/V at device position pos_t; return (k_pages, v_pages)
+        for the graph wrappers. fp16: kv_write into the 4-D store (row from
+        ent). INT8 (ring only): quantize + device-indexed store, dequant the
+        steady-state window into the shared transient buffers."""
+        nq, nkv, hd = self.num_q_heads, self.num_kv_heads, self.head_dim
+        r = ent["row"]
+        if self._kv_int8:
+            # Ring steady state only (length constant = sw-1+q_len).
+            length = (self.sliding_window - 1) + q_len
+            ks = k.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+            vs = v.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+            kq = torch.round(k / ks).clamp_(-127, 127).to(torch.int8)
+            vq = torch.round(v / vs).clamp_(-127, 127).to(torch.int8)
+            idx = ((pos_t.view(1) + torch.arange(q_len, device=self.dev)) % self._ring).to(torch.int64)
+            self._k_store[li][r, idx] = kq
+            self._v_store[li][r, idx] = vq
+            self._k_scale[li][r, idx] = ks
+            self._v_scale[li][r, idx] = vs
+            didx = ((pos_t.view(1) - (self.sliding_window - 1) + torch.arange(length, device=self.dev)) % self._ring).to(torch.int64)
+            self._kv_deq_k[:length].copy_(self._k_store[li][r, didx].half() * self._k_scale[li][r, didx])
+            self._kv_deq_v[:length].copy_(self._v_store[li][r, didx].half() * self._v_scale[li][r, didx])
+            return (self._kv_deq_k.view(-1, 1, nkv, hd),
+                    self._kv_deq_v.view(-1, 1, nkv, hd))
+        if self._ring:
+            idx = ((pos_t.view(1) + torch.arange(q_len, device=self.dev)) % self._ring).to(torch.int64)
+            self._k_store[li][r, idx] = k.view(q_len, nkv, hd)
+            self._v_store[li][r, idx] = v.view(q_len, nkv, hd)
+            return (self._k_store[li][r].view(-1, 1, nkv, hd),
+                    self._v_store[li][r].view(-1, 1, nkv, hd))
+        ext_c.kv_write(k.view(1, q_len, nkv, hd), v.view(1, q_len, nkv, hd),
+                       self._k_store[li], self._v_store[li], pos_t, 1, q_len,
+                       nkv, hd, ent["row_map"])
+        return (self._k_store[li][r].view(-1, _PAGE, nkv, hd),
+                self._v_store[li][r].view(-1, _PAGE, nkv, hd))
+
+    def _dg_block_v1(self, li, x, ent, pos_t, q_len):
+        layer = self.layers[li]
+        nq, nkv, hd = self.num_q_heads, self.num_kv_heads, self.head_dim
+        y = _rmsnorm(x, layer.input_ln, self.rms_norm_eps)
+        q = self._mm(y, layer.q_proj).view(1, q_len, nq, hd)
+        _head_rmsnorm(q, layer.q_norm, self.rms_norm_eps)
+        self._rope_dev(q, pos_t, nq)
+        k = self._mm(y, layer.k_proj).view(1, q_len, nkv, hd)
+        _head_rmsnorm(k, layer.k_norm, self.rms_norm_eps)
+        self._rope_dev(k, pos_t, nkv)
+        v = self._mm(y, layer.v_proj).view(1, q_len, nkv, hd)
+        k_pages, v_pages = self._dg_kv_write_dev(li, k, v, pos_t, q_len, ent)
+        wrap = ent["full"] if layer.is_full else ent["swa"]
+        out = wrap["wrapper"].run(q.view(q_len, nq, hd), (k_pages, v_pages))
+        a = self._mm(out.view(1, q_len, nq * hd), layer.o_proj)
+        x = x + a
+        y = _rmsnorm(x, layer.post_attn_ln, self.rms_norm_eps)
+        x = x + self._mm(F.silu(self._mm(y, layer.gate)) * self._mm(y, layer.up), layer.down)
+        return x
+
+    def _dg_draft2_layers(self, x, ent, pos_t, q_len):
+        nq, nkv, hd = self.num_q_heads, self.num_kv_heads, self.head_dim
+        for li, layer in enumerate(self.layers):
+            residual = x
+            y = _rmsnorm(x, layer.input_ln, self.rms_norm_eps)
+            y, attn_dyn = self._conv_prepare(y, self.attn_conv_base[li],
+                                             self.attn_conv_proj[li], q_len)
+            q = self._mm(y, layer.q_proj).view(1, q_len, nq, hd)
+            _head_rmsnorm(q, layer.q_norm, self.rms_norm_eps)
+            self._rope_dev(q, pos_t, nq)
+            k = self._mm(y, layer.k_proj).view(1, q_len, nkv, hd)
+            _head_rmsnorm(k, layer.k_norm, self.rms_norm_eps)
+            self._rope_dev(k, pos_t, nkv)
+            v = self._mm(y, layer.v_proj).view(1, q_len, nkv, hd)
+            k_pages, v_pages = self._dg_kv_write_dev(li, k, v, pos_t, q_len, ent)
+            out = ent["swa"]["wrapper"].run(q.view(q_len, nq, hd), (k_pages, v_pages))
+            a = self._mm(out.view(1, q_len, nq * hd), layer.o_proj)
+            a = self._conv_finish(a, attn_dyn, self.attn_conv_base[li], q_len)
+            x = residual + a
+            residual = x
+            y = _rmsnorm(x, layer.post_attn_ln, self.rms_norm_eps)
+            y, mlp_dyn = self._conv_prepare(y, self.mlp_conv_base[li],
+                                            self.mlp_conv_proj[li], q_len)
+            m = self._mm(F.silu(self._mm(y, layer.gate)) * self._mm(y, layer.up), layer.down)
+            m = self._conv_finish(m, mlp_dyn, self.mlp_conv_base[li], q_len)
+            x = residual + m
+        return x
+
+    def _dg_fn(self, ent, q_len):
+        """Captured block forward: fixed buffers in, hidden/logits (and v1
+        argmax ids) out. Reads ent['id_in'] / ent['pos'] on every replay."""
+        window = q_len - 1
+        anchor_emb = self._dg_gpu_embed[ent["id_in"]]            # (1, H)
+        x = torch.cat([anchor_emb.view(1, 1, self.hidden_size),
+                       self._dg_mask_emb.repeat(window, 1).view(1, window, self.hidden_size)], dim=1)
+        pos_t = ent["pos"]
+        if self.is_dflash2:
+            x = self._dg_draft2_layers(x, ent, pos_t, q_len)
+        else:
+            for li in range(self.num_hidden_layers):
+                x = self._dg_block_v1(li, x, ent, pos_t, q_len)
+        x = _rmsnorm(x, self.final_norm, self.rms_norm_eps)
+        ent["hidden"].copy_(x)
+        use_sparse = (self.sparse is not None and self.sparse.active
+                      and ent.get("slogits") is not None)
+        if use_sparse:
+            # Subset logits (v1 only; DFlash2+sparse stays eager).
+            ent["slogits"].copy_(self.sparse.logits(x))
+            logits = ent["slogits"]
+        else:
+            logits = self._head_logits(x)
+            if self.output_multiplier != 1.0:
+                logits = logits * self.output_multiplier
+            if self.softcap:
+                ext_c.softcap_(logits, float(self.softcap))
+            if self.head_padding > 0:
+                logits[:, :, -self.head_padding:] = -65504.
+            ent["logits"].copy_(logits)
+        if not self.is_dflash2:
+            d = logits[0, 1:, :].argmax(dim=-1)
+            if use_sparse:
+                d = self.sparse.map_ids(d)
+            ent["ids"].copy_(d.view(1, window))
+
+    def _ensure_draft_graph(self, row, window):
+        key = (row, window)
+        ent = self._dg_graphs.get(key)
+        if ent is not None:
+            return ent
+        if key in self._dg_failed:
+            return None
+        try:
+            from exllamav2.capture_gate import capture_gate
+            self._dg_ensure_gpu_embed()
+            q_len = window + 1
+            npages = max((self.depth + _PAGE - 1) // _PAGE, self._ring or 0, q_len)
+            swa, full = self._dg_make_wrappers(npages)
+            with torch.inference_mode(False):
+                ent = {
+                    "graph": None, "row": row, "window": window, "q_len": q_len,
+                    "swa": swa, "full": full,
+                    "stage": torch.empty(npages, dtype=torch.int32, device=self.dev),
+                    "qo": swa["qo"], "indptr": swa["indptr"], "lpl": swa["lpl"],
+                    "id_in": torch.zeros(1, dtype=torch.long, device=self.dev),
+                    "pos": torch.ones(1, dtype=torch.int32, device=self.dev),
+                    "row_map": torch.tensor([row], dtype=torch.int32, device=self.dev),
+                    "ids": torch.empty((1, window), dtype=torch.long, device=self.dev),
+                    "hidden": torch.empty((1, q_len, self.hidden_size), dtype=torch.half, device=self.dev),
+                    "logits": torch.empty((1, q_len, self.vocab_size), dtype=torch.half, device=self.dev),
+                    "slogits": (torch.empty((1, q_len, self.sparse.subset.shape[0]), dtype=torch.half, device=self.dev)
+                                if self.sparse is not None and self.sparse.active and not self.is_dflash2 else None),
+                }
+                # Dummy plan for warmup (pos=1): full-depth kv_len=q_len+1;
+                # ring length is the steady-state constant.
+                if self._ring:
+                    self._dg_plan(ent, q_len, q_len + 1,
+                                  ring_indices=torch.arange((self.sliding_window - 1) + q_len, dtype=torch.int32, device=self.dev))
+                else:
+                    self._dg_plan(ent, q_len, q_len + 1)
+                # Snapshot the KV region warmup writes (pos=1 block) and
+                # restore it after capture, like the EAGLE graph.
+                save = []
+                for li in range(self.num_hidden_layers):
+                    if self._ring:
+                        save.append((self._k_store[li][row].clone(),
+                                     self._v_store[li][row].clone(),
+                                     self._k_scale[li][row].clone() if self._kv_int8 else None,
+                                     self._v_scale[li][row].clone() if self._kv_int8 else None))
+                    else:
+                        save.append((self._k_store[li][row, :q_len + 2].clone(),
+                                     self._v_store[li][row, :q_len + 2].clone(), None, None))
+                with torch.cuda.device(self.dev):
+                    s = torch.cuda.Stream(self.dev)
+                    s.wait_stream(torch.cuda.current_stream(self.dev))
+                    with torch.cuda.stream(s):
+                        for _ in range(3):
+                            self._dg_fn(ent, q_len)
+                    torch.cuda.current_stream(self.dev).wait_stream(s)
+                    g = torch.cuda.CUDAGraph()
+                    with capture_gate(), torch.cuda.graph(g, pool=torch.cuda.graph_pool_handle()):
+                        self._dg_fn(ent, q_len)
+                ent["graph"] = g
+                for li, (sk, sv, sks, svs) in enumerate(save):
+                    if self._ring:
+                        self._k_store[li][row].copy_(sk)
+                        self._v_store[li][row].copy_(sv)
+                        if self._kv_int8:
+                            self._k_scale[li][row].copy_(sks)
+                            self._v_scale[li][row].copy_(svs)
+                    else:
+                        self._k_store[li][row, :q_len + 2].copy_(sk)
+                        self._v_store[li][row, :q_len + 2].copy_(sv)
+            self._dg_graphs[key] = ent
+            print(f"[dflash] captured draft graph row={row} window={window} "
+                  f"dflash2={int(self.is_dflash2)} kv_int8={int(bool(self._kv_int8))}", flush=True)
+            return ent
+        except Exception as e:
+            self._dg_failed.add(key)
+            print(f"[dflash] draft graph capture failed row={row} window={window} "
+                  f"({type(e).__name__}: {e}); eager fallback", flush=True)
+            return None
+
+    def _draft_window_graph(self, last_token, pos, window):
+        """Replay the captured block graph. Returns (draft_cpu, qinfo) like
+        draft_window, or None when ineligible / on any error (caller falls
+        back to the eager path, whose K/V writes are idempotent)."""
+        row = self._cur_row
+        if (row, window) in self._dg_failed:
+            return None
+        if self.sparse is not None and self.sparse.should_probe():
+            return None
+        if self.is_dflash2 and self.sparse is not None and self.sparse.active:
+            return None    # selector walk over subset logits is eager-only
+        if self.is_dflash2:
+            # Steady state only: constant dequant length + no stale clamp.
+            if pos < self.sliding_window - 1:
+                return None
+            start = max(0, pos - (self.sliding_window - 1))
+            if _dflash_stale_start(self._ring, self.ctx_len, self._ring_hi[row], start, pos, window + 1) != start:
+                return None
+        elif self._kv_int8:
+            return None    # non-ring INT8 dequant length varies with pos
+        ent = self._ensure_draft_graph(row, window)
+        if ent is None:
+            return None
+        q_len = window + 1
+        kv_len = pos + q_len
+        with torch.inference_mode(False):
+            if self._ring:
+                start = pos - (self.sliding_window - 1)
+                length = pos + q_len - start
+                self._ring_start = start
+                self._ring_len = length
+                self._ring_phys = (torch.arange(start, start + length, device=self.dev, dtype=torch.int64) % self._ring).to(torch.int32)
+                _ridx = (torch.arange(length, dtype=torch.int32, device=self.dev)
+                         if self._kv_int8 else self._ring_phys)
+                self._dg_plan(ent, q_len, length, ring_indices=_ridx)
+            else:
+                self._dg_plan(ent, q_len, kv_len)
+            ent["pos"].copy_(torch.tensor([pos], dtype=torch.int32, device=self.dev))
+            ent["id_in"].copy_(torch.tensor([int(last_token.item())], dtype=torch.long, device=self.dev))
+            try:
+                ent["graph"].replay()
+            except Exception:
+                self._dg_graphs.pop((row, window), None)
+                self._dg_failed.add((row, window))
+                return None
+        if self.is_dflash2:
+            draft, qinfo = self._selector_walk(ent["hidden"], ent["logits"],
+                                               int(last_token.item()), window)
+            return (draft.cpu(), qinfo)
+        return (ent["ids"].cpu().clone(), None)
+
     def gather_target(self, cache):
         """Interface compatibility with the MTP driver: DFlash context arrives
         via feed_context/feed_verify, not a K/V gather. No-op."""
@@ -1375,6 +1723,19 @@ class DFlashDrafter:
         q_len = window + 1
         kv_len = pos + q_len
         assert self._ring or kv_len <= self.depth, "DFlash block exceeds draft KV depth"
+        # Whole-block CUDA graph (EXL2_DFLASH_DRAFT_GRAPH=1). The graph's
+        # selector walk is greedy only, so temperature-matched DFlash2
+        # sampling rounds stay eager. Returns None when ineligible (probe
+        # due, pre-steady-state, non-ring INT8, capture/replay failure).
+        if self._dg_enabled() and not (self.is_dflash2 and draft_temp > 0.0 and rng is not None):
+            try:
+                _gr = self._draft_window_graph(last_token, pos, window)
+            except Exception:
+                _gr = None
+            if _gr is not None:
+                if return_qinfo:
+                    return _gr
+                return (_gr[0], None)
 
         # NORMAL tensors: the first call runs inside the loader's InferenceMode
         # (load-time warmup), but these wrappers/buffers persist and are mutated
@@ -1487,8 +1848,12 @@ class DFlashDrafter:
             self.sparse.observe(ids)
 
     def refresh_sparse_head(self):
-        """Job-boundary subset rebuild (DFlash drafts eagerly -- no graph to drop)."""
+        """Job-boundary subset rebuild. A changed subset bakes a different
+        head into the draft graph, so drop every captured graph (recaptured
+        lazily on the next round)."""
         if self.sparse is not None and self.sparse.rebuild():
+            self._dg_graphs.clear()
+            self._dg_failed.clear()
             print(f"[dflash] sparse draft head rebuilt: "
                   f"{self.sparse.subset.shape[0]} columns", flush = True)
 

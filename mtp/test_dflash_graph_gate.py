@@ -1,0 +1,80 @@
+"""CPU-only gate tests for the DFlash whole-block draft graph
+(EXL2_DFLASH_DRAFT_GRAPH). No GPU / no model load: the graph itself is
+GPU-validated by the bench chain (bench_dflash_graph_ab.sh), this file
+pins the host-side contract:
+
+1. _dg_enabled() is OFF by default and ON only with EXL2_DFLASH_DRAFT_GRAPH=1.
+2. TP mode never graphs (fanout workers cannot capture a master graph).
+3. A failed capture is remembered per (row, window) and refresh_sparse_head
+   drops every captured graph + failed mark (subset change).
+4. _draft_window_graph returns None (eager fallback) when the key is in
+   the failed set -- it must never raise for a failed key.
+
+Run: venv/bin/python exllamav2-Fork/mtp/test_dflash_graph_gate.py
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from exllamav2.dflash_drafter import DFlashDrafter
+
+
+def _bare():
+    d = DFlashDrafter.__new__(DFlashDrafter)
+    d._dg_graphs = {}
+    d._dg_failed = set()
+    d._tp_enabled = False
+    d.sparse = None
+    return d
+
+
+def test_env_gate():
+    d = _bare()
+    os.environ.pop("EXL2_DFLASH_DRAFT_GRAPH", None)
+    assert not d._dg_enabled(), "graph must be OFF by default"
+    os.environ["EXL2_DFLASH_DRAFT_GRAPH"] = "0"
+    assert not d._dg_enabled()
+    os.environ["EXL2_DFLASH_DRAFT_GRAPH"] = "1"
+    assert d._dg_enabled()
+    d._tp_enabled = True
+    assert not d._dg_enabled(), "TP mode must never graph"
+    d._tp_enabled = False
+    os.environ.pop("EXL2_DFLASH_DRAFT_GRAPH", None)
+
+
+def test_failed_key_falls_back():
+    d = _bare()
+    d._dg_failed.add((2, 3))
+    assert d._draft_window_graph.__self__ is d  # method bound, not called
+    # Calling with a failed key must return None without touching CUDA.
+    assert d._draft_window_graph(None, 0, 3) is None
+
+
+def test_sparse_refresh_drops_graphs():
+    d = _bare()
+    d._dg_graphs[(0, 3)] = {"graph": object()}
+    d._dg_failed.add((1, 3))
+
+    class _FakeSparse:
+        def rebuild(self):
+            return True
+
+        @property
+        def subset(self):
+            class _S:
+                shape = (7,)
+            return _S()
+
+    d.sparse = _FakeSparse()
+    d.refresh_sparse_head()
+    assert d._dg_graphs == {}, "subset rebuild must drop captured graphs"
+    assert d._dg_failed == set(), "subset rebuild must clear failed marks"
+
+
+if __name__ == "__main__":
+    test_env_gate()
+    test_failed_key_falls_back()
+    test_sparse_refresh_drops_graphs()
+    print("test_dflash_graph_gate: ALL PASS")
