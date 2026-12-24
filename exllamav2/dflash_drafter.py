@@ -776,7 +776,7 @@ class DFlashDrafter:
         KV depth by the cache share (``cache_tokens // max_batch``) must
         still pass the full target ``max_seq_len`` here: feed positions are
         absolute, and a table sized to the depth bound reads OOB once a
-        prompt crosses it (12k-token TP feed crash, 2026-12-23)."""
+        prompt crosses it (12k-token TP feed crash, 2026-12-23).
 
         Like vLLM's DFlash KV spec, the sliding layers keep FULL-depth context
         (the window is applied at attention time, not by eviction): a context
