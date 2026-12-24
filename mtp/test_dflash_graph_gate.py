@@ -76,8 +76,32 @@ def test_sparse_refresh_drops_graphs():
     assert d._dg_failed == set(), "subset rebuild must clear failed marks"
 
 
+def test_eligibility_gates():
+    """_draft_window_graph must return None (eager fallback) without
+    touching CUDA for: pre-steady-state ring positions, non-ring INT8
+    draft KV, and a failed key."""
+    d = _bare()
+    d.is_dflash2 = True
+    d.sliding_window = 2048
+    d._ring = 2176
+    d._ctx_len = [100]
+    d._ring_hi = [100]
+    d._kv_int8 = False
+    # Pre-steady-state: pos < sliding_window - 1 -> eager.
+    assert d._draft_window_graph(None, 100, 3) is None
+    # Non-ring INT8: always eager.
+    d.is_dflash2 = False
+    d._kv_int8 = True
+    assert d._draft_window_graph(None, 100, 3) is None
+    # Failed key: eager.
+    d._kv_int8 = False
+    d._dg_failed.add((0, 3))
+    assert d._draft_window_graph(None, 100, 3) is None
+
+
 if __name__ == "__main__":
     test_env_gate()
     test_failed_key_falls_back()
     test_sparse_refresh_drops_graphs()
+    test_eligibility_gates()
     print("test_dflash_graph_gate: ALL PASS")
