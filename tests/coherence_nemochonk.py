@@ -33,19 +33,19 @@ tok = Tekkenizer.from_file(os.path.join(model_dir, "tekken.json"))
 enc = tok.encode(prompt, bos=True, eos=False)
 ids = torch.tensor([enc], dtype=torch.long).to("cpu")
 
-# Prefill
+# Prefill (model.forward advances cache.current_seq_len itself)
 logits, _ = model.forward(ids, cache=cache, return_last_state=True)
 next_tok = logits[0, -1].argmax().item()
 out = [next_tok]
-cache.current_seq_len = ids.shape[1]
 
-# Decode
+# Decode -- do NOT touch current_seq_len here: model.forward already advanced
+# it; a manual += 1 double-advances and leaves zero holes in the KV/indexer
+# caches (the old test's garbage attractor was this bug, not the model).
 for _ in range(40):
     inp = torch.tensor([[next_tok]], dtype=torch.long)
     logits, _ = model.forward(inp, cache=cache, return_last_state=True)
     next_tok = logits[0, -1].argmax().item()
     out.append(next_tok)
-    cache.current_seq_len += 1
     if next_tok == cfg.eos_token_id:
         break
 

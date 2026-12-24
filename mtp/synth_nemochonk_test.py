@@ -190,10 +190,10 @@ def ref_gdp(x, p, w):
             state = state + kj * delta.unsqueeze(-2)
         qj = qh[:, t].unsqueeze(-1)                      # B,NK,DK,1
         out[:, t] = (state * qj).sum(-2) * scale
-    on = out.float()
+    # Reference RMSNormGated(norm_before_gate=False): gate FIRST, then grouped norm.
+    on = out.float() * F.silu(gate.float().view(B, T, NV, DV))
     on = on * torch.rsqrt(on.pow(2).mean(-1, keepdim=True) + EPS)
     on = on * w[p + "attention.o_norm.weight"].float().view(1, 1, NV, DV)
-    on = on * F.silu(gate.float().view(B, T, NV, DV))
     on = on.to(x.dtype).view(B, T, vd)
     return F.linear(on, w[p + "attention.wo.weight"])
 

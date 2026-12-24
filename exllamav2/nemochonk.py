@@ -195,8 +195,12 @@ class ExLlamaV2GDPAttention(ExLlamaV2Module):
 
     def _gated_norm(self, o, gate):
         # o, gate (B,T,nv,dv); per-channel o_norm weight (nv,dv).
-        on = _rms_norm(o.float(), self.o_norm_w.view(self.nv, self.dv), self.eps)
-        on = on * F.silu(gate.float())
+        # Reference RMSNormGated(norm_before_gate=False): gate FIRST, then grouped
+        # RMSNorm -- out = rms_norm(o * silu(gate)). Norm-then-gate (the old order)
+        # preserves the gate's magnitude instead of letting the norm remove it,
+        # which corrupts every GDP mixer output (the degenerate-attractor bug).
+        gated = o.float() * F.silu(gate.float())
+        on = _rms_norm(gated, self.o_norm_w.view(self.nv, self.dv), self.eps)
         return on.to(o.dtype)
 
     def _scan(self, qh, kh, vh, g, beta, state, chunked, row_map=None):
@@ -482,8 +486,9 @@ class ExLlamaV2GDPAttention(ExLlamaV2Module):
             _stage_put(stage, "beta", beta.detach(), cache.batch_size)
             _stage_put(stage, "g", g.detach(), cache.batch_size)
         o = self._scan_local(qh, kh, vh, g, beta, ssm, nk_l, nv_l, cache is None or T > 1)
-        on = _rms_norm(o.float(), self.o_norm_w.view(nv_l, self.dv), self.eps)
-        on = (on * F.silu(gate.view(B, T, nv_l, self.dv).float())).to(x.dtype).view(B, T, vd_l)
+        # gate FIRST then grouped norm (reference norm_before_gate=False); see _gated_norm.
+        gated = o.float() * F.silu(gate.view(B, T, nv_l, self.dv).float())
+        on = _rms_norm(gated, self.o_norm_w.view(nv_l, self.dv), self.eps).to(x.dtype).view(B, T, vd_l)
         partial = self.wo.forward(on, loras=loras)
         out = ctx.all_reduce_hidden(partial, "gdp")
         if intermediates:
