@@ -89,6 +89,24 @@ class NemoChonkMTPDrafter:
         self._target_norm_w = None
         self._load_readout()
 
+        # Weight-only INT8/INT4/Q6 GEMVs (EXL2_MTP_WEIGHTS / legacy EXL2_MTP_INT8_W),
+        # mirroring Qwen35MTPDrafter. The 512-expert MoE is the VRAM hog (~6 GB fp16);
+        # quantize the experts and DROP the fp16 fused copies (m>8 prefill/commit
+        # dequantizes per expert on the fly), so the drafter fits a 24 GB rank.
+        from exllamav2.weight_quant import resolve_weight_mode
+        self._w_mode = resolve_weight_mode("EXL2_MTP_WEIGHTS", "EXL2_MTP_INT8_W")
+        self._int8_w = self._w_mode == "int8"
+        self._int4_w = self._w_mode == "int4"
+        self._q6_w = self._w_mode == "q6"
+        self._w8 = {}
+        self._w4 = {}
+        self._w6 = {}
+        self._exp_q = {}      # id(fused) -> list of per-expert (q, s, group)
+        self._exp_kind = {}   # id(fused) -> "int4"/"int8"/"q6"
+        if self._int8_w or self._int4_w or self._q6_w:
+            self._quantize_weights()
+        self._weights_to_device()
+
         # Per-row own KV + indexer cache (fp16).
         self.k_cache = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd),
                                    dtype=torch.half, device=self.device)
@@ -104,7 +122,10 @@ class NemoChonkMTPDrafter:
         if fn is None:
             return None
         st = STFile.open(fn, keymap=self.cfg.arch.keymap)
-        return st.get_tensor(key, device=self.device)
+        # Load to CPU: quantize the experts on CPU and transfer ONLY the packed
+        # weight-only result to the GPU (quantize_cpu_first). Loading the ~6 GB
+        # fp16 fused experts straight to the master GPU OOMs a 24 GB rank.
+        return st.get_tensor(key, device="cpu")
 
     def _load_weights(self):
         w = self.weights
@@ -127,11 +148,114 @@ class NemoChonkMTPDrafter:
     def _load_readout(self):
         rl = self._st("wide_residual_readout.read_logit")
         if rl is not None:
-            self._readout_logit = rl.float()
+            self._readout_logit = rl.float().to(self.device)
         nk = getattr(self.cfg.arch.lm, "norm_key", "norm")
         tn = self._st(self.cfg.arch.lm_prefix + nk + ".weight")
         if tn is not None:
-            self._target_norm_w = tn.half()
+            self._target_norm_w = tn.half().to(self.device)
+
+    def _weights_to_device(self):
+        # After CPU quantization (experts dropped), move the surviving fp16
+        # weights (norms, projections, gate, latent/shared, router biases) to GPU.
+        for k, v in self.weights.items():
+            if v is not None and v.device != self.device:
+                self.weights[k] = v.to(self.device)
+
+    # ---------------------------------------------------- weight-only quant GEMVs
+
+    def _quantize_weights(self):
+        from exllamav2.weight_quant import (
+            quantize_int4, int4_group_for, quantize_int8, int8_group_for,
+            quantize_q6, q6_group_for, quantize_cpu_first)
+        p = "mtp_layers.0."
+        if self._q6_w:
+            quant, grp_for, kind, store = quantize_q6, q6_group_for, "q6", self._w6
+        elif self._int4_w:
+            quant, grp_for, kind, store = quantize_int4, int4_group_for, "int4", self._w4
+        else:
+            quant, grp_for, kind, store = quantize_int8, int8_group_for, "int8", self._w8
+        keys_2d = ["mtp_linear.weight",
+                   p + "attention.wq.weight", p + "attention.wk.weight",
+                   p + "attention.wv.weight", p + "attention.wo.weight",
+                   p + "attention.indexer.wq_b.weight", p + "attention.indexer.wk.weight",
+                   p + "attention.indexer.weights_proj.weight",
+                   p + "gate.weight", p + "routed_expert_down_proj.weight",
+                   p + "routed_expert_up_proj.weight",
+                   p + "shared_experts.w1.weight", p + "shared_experts.w2.weight"]
+        n2d = 0
+        with torch.inference_mode(False):
+            for k in keys_2d:
+                w = self.weights.get(k)
+                if w is None:
+                    continue
+                grp = grp_for(w.shape[1])
+                if grp == 0:
+                    continue
+                q, s = quantize_cpu_first(w, quant, grp, self.device)
+                store[id(w)] = (q, s, grp)
+                n2d += 1
+            # Experts: quantize per expert and DROP the fp16 fused copies (~6 GB).
+            for fk in (p + "experts.w1", p + "experts.w2"):
+                fused = self.weights.get(fk)
+                if fused is None:
+                    continue
+                per, ok = [], True
+                for e in range(fused.shape[0]):
+                    grp = grp_for(fused.shape[2])
+                    if grp == 0:
+                        ok = False
+                        break
+                    q, s = quantize_cpu_first(fused[e], quant, grp, self.device)
+                    per.append((q, s, grp))
+                if ok:
+                    self._exp_q[fk] = per
+                    self._exp_kind[fk] = kind
+                    self.weights[fk] = None
+        print(f"[mtp-nemo] {kind} weight-only GEMVs ({n2d} matrices, "
+              f"{len(self._exp_q)} expert tensors; fp16 experts dropped)", flush=True)
+
+    def _lin(self, x, w):
+        """x @ w.t() with the weight-only kernel when quantized (m <= 8)."""
+        shp = x.shape
+        if w is not None and x.numel() // shp[-1] <= 8:
+            if self._q6_w:
+                e = self._w6.get(id(w))
+                if e is not None:
+                    return ext_c.mtp_q6_gemm(x.reshape(-1, shp[-1]).contiguous(),
+                                             e[0], e[1], e[2]).view(*shp[:-1], w.shape[0])
+            elif self._int4_w:
+                e = self._w4.get(id(w))
+                if e is not None:
+                    return ext_c.mtp_int4_gemm(x.reshape(-1, shp[-1]).contiguous(),
+                                               e[0], e[1], e[2]).view(*shp[:-1], w.shape[0])
+            elif self._int8_w:
+                e = self._w8.get(id(w))
+                if e is not None:
+                    return ext_c.mtp_int8_gemm(x.reshape(-1, shp[-1]).contiguous(),
+                                               e[0], e[1], e[2]).view(*shp[:-1], w.shape[0])
+        return F.linear(x, w)
+
+    def _expert_lin(self, x, fk, e):
+        """Expert e of fused tensor fk: weight-only GEMV (m<=8) else dequant-on-fly."""
+        per = self._exp_q.get(fk)
+        if per is None:
+            return F.linear(x, self.weights[fk][e])
+        q, s, grp = per[e]
+        kind = self._exp_kind[fk]
+        if x.shape[0] <= 8:
+            if kind == "int4":
+                return ext_c.mtp_int4_gemm(x.contiguous(), q, s, grp)
+            if kind == "q6":
+                return ext_c.mtp_q6_gemm(x.contiguous(), q, s, grp)
+            return ext_c.mtp_int8_gemm(x.contiguous(), q, s, grp)
+        from exllamav2.weight_quant import dequant_int4, dequant_int8, dequant_q6
+        if kind == "int4":
+            we = dequant_int4(q, s, grp)
+        elif kind == "q6":
+            we = dequant_q6(q, s, grp)
+        else:
+            we = dequant_int8(q, s, grp)
+        return F.linear(x, we)
 
     def _apply_readout(self, streams):
         # streams (B,T,nr*H) -> mix + final norm -> (B,T,H). The driver pipes the
@@ -154,9 +278,9 @@ class NemoChonkMTPDrafter:
         w = self.weights
         p = "mtp_layers.0."
         B, T, _ = x.shape
-        q = F.linear(x, w[p + "attention.wq.weight"]).view(B, T, self.nq, self.hd)
-        k = F.linear(x, w[p + "attention.wk.weight"]).view(B, T, self.nkv, self.hd)
-        v = F.linear(x, w[p + "attention.wv.weight"]).view(B, T, self.nkv, self.hd)
+        q = self._lin(x, w[p + "attention.wq.weight"]).view(B, T, self.nq, self.hd)
+        k = self._lin(x, w[p + "attention.wk.weight"]).view(B, T, self.nkv, self.hd)
+        v = self._lin(x, w[p + "attention.wv.weight"]).view(B, T, self.nkv, self.hd)
         # write own KV (fp16; mtp fp8_kv_cache=false)
         kc = self.k_cache[row:row + 1]
         vc = self.v_cache[row:row + 1]
@@ -165,7 +289,7 @@ class NemoChonkMTPDrafter:
         kv_len = past_len + T
         # indexer keys
         ip = p + "attention.indexer."
-        ik = _layer_norm(F.linear(x, w[ip + "wk.weight"]),
+        ik = _layer_norm(self._lin(x, w[ip + "wk.weight"]),
                          w[ip + "k_norm.weight"], w[ip + "k_norm.bias"], self.index_eps)
         if self.fp8_indexer:
             ik = _fp8_fake_quant(ik, self.ihd)
@@ -176,15 +300,15 @@ class NemoChonkMTPDrafter:
         else:
             sel = self._index_select(x, ik, row, past_len, kv_len)
             ao = self._attn_sparse(q, kc, vc, sel, past_len)
-        return F.linear(ao.reshape(B, T, self.nq * self.hd), w[p + "attention.wo.weight"])
+        return self._lin(ao.reshape(B, T, self.nq * self.hd), w[p + "attention.wo.weight"])
 
     def _index_select(self, x, ik, row, past_len, kv_len):
         w = self.weights
         p = "mtp_layers.0.attention.indexer."
         B, T, _ = x.shape
         qn = _layer_norm(x, w[p + "q_input_norm.weight"], w[p + "q_input_norm.bias"], self.index_eps)
-        iq = F.linear(qn, w[p + "wq_b.weight"]).view(B, T, self.inh, self.ihd)
-        iw = F.linear(x, w[p + "weights_proj.weight"])
+        iq = self._lin(qn, w[p + "wq_b.weight"]).view(B, T, self.inh, self.ihd)
+        iw = self._lin(x, w[p + "weights_proj.weight"])
         if self.fp8_indexer:
             iq = _fp8_fake_quant(iq, self.ihd)
         allk = self.idx_cache[row:row + 1, :kv_len]
@@ -234,7 +358,8 @@ class NemoChonkMTPDrafter:
         B, T, H = ffn_in.shape
         x = ffn_in.view(-1, H)
         sc = shortcut.view(-1, H)
-        latent = F.linear(sc, w[p + "routed_expert_down_proj.weight"])
+        latent = self._lin(sc, w[p + "routed_expert_down_proj.weight"])
+        # Router stays fp32 (routing precision); gate is small.
         logits = F.linear(x.float(), w[p + "gate.weight"].float())
         scores = torch.sigmoid(logits)
         keys = scores + w[p + "router_biases"]
@@ -243,20 +368,18 @@ class NemoChonkMTPDrafter:
         rw = (rw / rw.sum(-1, keepdim=True) * self.routed_scale).to(x.dtype)
         out = torch.zeros(x.shape[0], self.latent, dtype=x.dtype, device=x.device)
         mask = F.one_hot(sel, num_classes=self.num_experts).permute(2, 1, 0)
-        w1 = w[p + "experts.w1"]
-        w2 = w[p + "experts.w2"]
         for e in range(self.num_experts):
             idx, tx = torch.where(mask[e])
             if tx.shape[0] == 0:
                 continue
             cur = latent[tx]
-            h = _clamped_relu2(F.linear(cur, w1[e]), self.clamp)
-            d = F.linear(h, w2[e])
+            h = _clamped_relu2(self._expert_lin(cur, p + "experts.w1", e), self.clamp)
+            d = self._expert_lin(h, p + "experts.w2", e)
             out.index_add_(0, tx, (d * rw[tx, idx, None]).to(out.dtype))
-        routed = F.linear(_rms_norm(out, w[p + "routed_expert_norm.weight"], self.eps),
-                          w[p + "routed_expert_up_proj.weight"])
-        sh = _clamped_relu2(F.linear(x, w[p + "shared_experts.w1.weight"]), self.clamp)
-        shared = F.linear(sh, w[p + "shared_experts.w2.weight"])
+        routed = self._lin(_rms_norm(out, w[p + "routed_expert_norm.weight"], self.eps),
+                           w[p + "routed_expert_up_proj.weight"])
+        sh = _clamped_relu2(self._lin(x, w[p + "shared_experts.w1.weight"]), self.clamp)
+        shared = self._lin(sh, w[p + "shared_experts.w2.weight"])
         return (routed + shared).view(B, T, H)
 
     def _layer(self, x, row, past_len):
@@ -280,7 +403,7 @@ class NemoChonkMTPDrafter:
         emb = F.embedding(tok, self._full_embed)
         ne = _rms_norm(emb, w["mtp_norm_e.weight"], self.eps)
         nh = _rms_norm(h, w["mtp_norm_h.weight"], self.eps)
-        x = F.linear(torch.cat([ne, nh], dim=-1), w["mtp_linear.weight"]).unsqueeze(1)
+        x = self._lin(torch.cat([ne, nh], dim=-1), w["mtp_linear.weight"]).unsqueeze(1)
         h_out, new_len = self._layer(x, row, past_len)
         h_out = h_out[:, 0]
         logits = F.linear(h_out.float(), self._full_head.float())
@@ -305,12 +428,19 @@ class NemoChonkMTPDrafter:
     def gather_target(self, cache):
         return None
 
-    def prefill(self, ids, target_states):
-        """Build own KV over the prompt. ids (1,L), target_states (1,L,H) readout output."""
-        self.reset()
-        self.prefill_row(ids, target_states, 0)
+    def prefill(self, ids, target_states, start_pos=0):
+        """Build own KV over the prompt. ids (1,L), target_states (1,L,H) pre-readout.
+        start_pos>0 appends a suffix (prompt-cache restore) at that absolute position."""
+        if start_pos == 0:
+            self.reset_row(self._row)
+        self._prefill_impl(ids, target_states, self._row, start_pos)
 
-    def prefill_row(self, ids, target_states, row):
+    def prefill_row(self, row, ids, target_states, start_pos=0):
+        # Adapter protocol (BuiltinMTPMPAdapter.prefill_target_row): row first.
+        self._row = row
+        self.prefill(ids, target_states, start_pos)
+
+    def _prefill_impl(self, ids, target_states, row, start_pos):
         w = self.weights
         L = ids.shape[1]
         if L == 0:
@@ -319,10 +449,10 @@ class NemoChonkMTPDrafter:
         emb = F.embedding(ids.to(self.device), self._full_embed)
         ne = _rms_norm(emb, w["mtp_norm_e.weight"], self.eps)
         nh = _rms_norm(h, w["mtp_norm_h.weight"], self.eps)
-        x = F.linear(torch.cat([ne, nh], dim=-1), w["mtp_linear.weight"])
+        x = self._lin(torch.cat([ne, nh], dim=-1), w["mtp_linear.weight"])
         # Process the prompt through the MTP layer to populate KV (no head needed).
-        self._layer(x, row, self.kv_lens[row])
-        self.kv_lens[row] += L
+        self._layer(x, row, start_pos)
+        self.kv_lens[row] = start_pos + L
 
     def draft_window(self, base_tok, base_state, pos, num_tokens):
         """Greedy draft num_tokens from base_tok/base_state at frontier pos. Own KV
@@ -342,39 +472,44 @@ class NemoChonkMTPDrafter:
         return torch.tensor(drafts, device=self.device, dtype=torch.long), None
 
     def commit(self, ids, target_states, pos):
-        """Advance own KV over committed ids (1,n) with target states (1,n,H)."""
-        self.commit_batch(ids, target_states, [0])
-
-    def commit_batch(self, ids, target_states, rows):
+        """Advance own KV over committed ids (1,n) with target states (1,n,H) at pos."""
         w = self.weights
         n = ids.shape[1]
         if n == 0:
             return
+        r = self._row
         h = self._target_hidden(target_states)
         emb = F.embedding(ids.to(self.device), self._full_embed)
         ne = _rms_norm(emb, w["mtp_norm_e.weight"], self.eps)
         nh = _rms_norm(h, w["mtp_norm_h.weight"], self.eps)
-        x = F.linear(torch.cat([ne, nh], dim=-1), w["mtp_linear.weight"])
-        for r in rows:
-            past = self.kv_lens[r]
-            self._layer(x, r, past)
-            self.kv_lens[r] = past + n
+        x = self._lin(torch.cat([ne, nh], dim=-1), w["mtp_linear.weight"])
+        self._layer(x, r, pos)
+        self.kv_lens[r] = pos + n
+
+    def commit_batch(self, rows, ids_list, states_list, pos_list):
+        # Adapter protocol: per-row lists; the drafter's own cache is indexed by the
+        # compacted batch index bi (matches Qwen35MTPDrafter.commit_batch).
+        for bi, r in enumerate(rows):
+            self._row = bi
+            self.commit(ids_list[bi], states_list[bi], pos_list[bi])
 
     def rewind(self, pos):
         self.kv_lens[0] = pos
 
     def rewind_row(self, row, pos):
-        self.kv_lens[row] = pos
+        self.kv_lens[row] = min(self.kv_lens[row], pos)
 
-    def draft_window_batch(self, base_toks, base_states, pos_list, num_tokens, rows):
-        """Per-row greedy draft. base_toks (B,), base_states (B,1,3H) pre-readout.
-        Own KV advanced provisionally then rewound per row. Returns (B,num_tokens)."""
-        B = len(rows)
+    def draft_window_batch(self, base_tok, base_state, pos, num_tokens):
+        """Per-row greedy draft. base_tok (B,), base_state (B,1,3H) pre-readout, pos
+        list of frontiers. Own KV advanced provisionally then rewound per row.
+        Returns (B,num_tokens) on CPU (adapter/driver contract)."""
+        B = base_tok.shape[0]
+        rows = list(range(B))
         drafts = torch.zeros((B, num_tokens), dtype=torch.long, device=self.device)
         kv_save = [self.kv_lens[r] for r in rows]
-        toks = base_toks.clone().to(self.device)
-        hs = self._target_hidden(base_states.view(B, 1, -1)).view(B, self.hidden_size)
-        pasts = list(pos_list)
+        toks = base_tok.clone().to(self.device)
+        hs = self._target_hidden(base_state.view(B, 1, -1)).view(B, self.hidden_size)
+        pasts = list(pos)
         for _ in range(num_tokens):
             for bi, r in enumerate(rows):
                 logits, hs[bi], pasts[bi] = self._step(toks[bi:bi + 1], hs[bi:bi + 1], r, pasts[bi])
@@ -382,17 +517,25 @@ class NemoChonkMTPDrafter:
                 drafts[bi, _] = toks[bi]
         for bi, r in enumerate(rows):
             self.kv_lens[r] = kv_save[bi]
-        return drafts
+        return drafts.cpu()
 
-    def export_row(self, row):
-        return {"kv_len": self.kv_lens[row],
-                "k": self.k_cache[row, :self.kv_lens[row]].clone(),
-                "v": self.v_cache[row, :self.kv_lens[row]].clone(),
-                "idx": self.idx_cache[row, :self.kv_lens[row]].clone()}
+    def export_row(self, row, boundary=None):
+        # boundary accepted for protocol uniformity; the built-in drafter has no
+        # hidden-history recurrence beyond its own KV + indexer (carried here).
+        n = self.kv_lens[row]
+        return {"kv_len": n,
+                "k": self.k_cache[row, :n].detach().cpu(),
+                "v": self.v_cache[row, :n].detach().cpu(),
+                "idx": self.idx_cache[row, :n].detach().cpu()}
 
-    def import_row(self, row, state):
-        n = state["kv_len"]
+    def import_row(self, row, st, p):
+        if st is None:
+            self.kv_lens[row] = 0
+            return
+        n = min(st["kv_len"], p)
+        if n > 0:
+            self.k_cache[row, :n].copy_(st["k"][:n], non_blocking=True)
+            self.v_cache[row, :n].copy_(st["v"][:n], non_blocking=True)
+            self.idx_cache[row, :n].copy_(st["idx"][:n], non_blocking=True)
+        torch.cuda.current_stream().synchronize()
         self.kv_lens[row] = n
-        self.k_cache[row, :n] = state["k"]
-        self.v_cache[row, :n] = state["v"]
-        self.idx_cache[row, :n] = state["idx"]

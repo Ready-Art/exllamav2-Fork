@@ -440,40 +440,112 @@ class ExLlamaV2GDPAttention(ExLlamaV2Module):
         dl = self.w_decay.forward(x, loras=loras)
         bl = self.w_beta.forward(x, loras=loras)
         qkv = torch.cat([q, k, v], dim=-1).view(B, T, -1)
+        rank = ctx.rank
         staging = False
+        tp_split = False
+        _rmap_t = None
+        _rmap_list = None
         if cache is None:
-            conv_state = None
+            conv_state = conv_full = ssm_full = None
+            bconv = bssm = bconv_s = bssm_s = None
+            pl = 0
             ssm = torch.zeros((B, nv_l, self.dk, self.dv), dtype=torch.float32, device=x.device)
         else:
-            conv_state = cache.gdn_conv_states[self.layer_idx]
-            ssm = cache.gdn_ssm_states[self.layer_idx]
+            conv_full = cache.gdn_conv_states[self.layer_idx]
+            ssm_full = cache.gdn_ssm_states[self.layer_idx]
+            bconv = cache.gdn_conv_backup[self.layer_idx]
+            bssm = cache.gdn_ssm_backup[self.layer_idx]
+            bconv_s, bssm_s = bconv[:B], bssm[:B]
             pl = past_len if past_len is not None else cache.current_seq_len
+            # Batched MTP verify: batch row b -> cache slot row_map[b]. Gather the
+            # active conv rows into a contiguous (B, ...) working tensor so the conv
+            # ops align with the B-row qkv; the ssm scan scatters via row_map. A
+            # scalar forward on a multi-batch cache operates on the first B rows
+            # (views; updates propagate). Mirrors gdn.py forward_tp_old -- the old
+            # code cat'd the FULL-batch conv_state against a B-row qkv -> crash.
+            _rmap_list = getattr(attn_params, "batch_row_map", None)
+            if _rmap_list is not None:
+                _rmap_i32 = ctx.row_map_tp[rank]
+                if not hasattr(self, "_rmap_long") or self._rmap_long.numel() < _rmap_i32.numel():
+                    self._rmap_long = torch.empty(_rmap_i32.numel(), dtype=torch.long, device=x.device)
+                _rmap_t = self._rmap_long[:B]
+                _rmap_t.copy_(_rmap_i32[:B])
+                conv_state = conv_full.index_select(0, _rmap_t)
+                ssm = ssm_full
+            else:
+                conv_state = conv_full[:B]
+                ssm = ssm_full[:B]
             staging = getattr(cache, "gdn_staging", False) and T > 1
             if staging:
                 stage = cache.gdn_stage.setdefault(self.layer_idx, {})
-                _stage_put(stage, "base_conv", conv_state, cache.batch_size)
-                _stage_put(stage, "base_ssm", ssm, cache.batch_size)
-            elif pl == 0:
-                conv_state.zero_()
-                ssm.zero_()
+                _mr = cache.batch_size
+                _stage_put(stage, "base_conv", conv_state, _mr)
+                _stage_put(stage, "base_ssm",
+                           ssm.index_select(0, _rmap_t) if _rmap_t is not None else ssm, _mr)
+            elif not getattr(ctx, "graph_mode", False):
+                # Host-decided reset/restore branches a graph replay cannot re-evaluate;
+                # graph mode bakes only the steady state (gdn.py parity).
+                if pl == 0:
+                    conv_state.zero_()
+                    if _rmap_t is not None:
+                        ssm.index_fill_(0, _rmap_t, 0)
+                    else:
+                        ssm.zero_()
+                    cache.gdn_backup_pos[self.layer_idx] = -1
+                elif cache.gdn_backup_pos.get(self.layer_idx, -1) == pl:
+                    if _rmap_t is not None:
+                        conv_state.copy_(bconv.index_select(0, _rmap_t))
+                        ssm.index_copy_(0, _rmap_t, bssm.index_select(0, _rmap_t))
+                    else:
+                        conv_state.copy_(bconv_s)
+                        ssm.copy_(bssm_s)
         C = self.conv_dim_local
         K = self.conv_kernel
-        xx = qkv.transpose(1, 2)
-        if conv_state is not None:
-            if staging:
-                xh = torch.cat([conv_state, xx], dim=-1)
-                _stage_put(stage, "hist", xh, cache.batch_size)
-                xx = xh
-            else:
-                xx = torch.cat([conv_state, xx], dim=-1)
-        else:
-            xx = F.pad(xx, (K - 1, 0))
-        conv_out = F.conv1d(xx, self.conv1d_weight.view(C, 1, K), groups=C).transpose(1, 2)
-        if conv_state is not None:
+        cw = self.conv1d_weight.view(C, 1, K)
+        if cache is None:
+            xx = F.pad(qkv.transpose(1, 2), (K - 1, 0))
+            conv_out = F.conv1d(xx, cw, groups=C).transpose(1, 2)
+        elif staging:
+            xx = torch.cat([conv_state, qkv.transpose(1, 2)], dim=-1)
+            _stage_put(stage, "hist", xx, cache.batch_size)
+            conv_out = F.conv1d(xx, cw, groups=C).transpose(1, 2)
             conv_state.copy_(xx[..., -(K - 1):])
-            if staging:
+            if _rmap_list is not None:
+                cache.gdn_stage_start = list(attn_params.batch_seq_lens)
+                stage["row_map"] = list(_rmap_list)
+            else:
                 cache.gdn_stage_start = pl
-                cache.gdn_stage_len = T
+            cache.gdn_stage_len = T
+        elif T == 1:
+            if _rmap_t is not None:
+                bconv.index_copy_(0, _rmap_t, conv_state)
+                bssm.index_copy_(0, _rmap_t, ssm.index_select(0, _rmap_t))
+            else:
+                bconv_s.copy_(conv_state)
+                bssm_s.copy_(ssm)
+            cache.gdn_backup_pos[self.layer_idx] = pl
+            xx = torch.cat([conv_state, qkv.transpose(1, 2)], dim=-1)
+            conv_out = F.conv1d(xx, cw, groups=C).transpose(1, 2)
+            conv_state.copy_(xx[..., -(K - 1):])
+        else:
+            xx = torch.cat([conv_state, qkv[:, :-1].transpose(1, 2)], dim=-1)
+            conv_out = F.conv1d(xx, cw, groups=C).transpose(1, 2)
+            new_conv = xx[..., -(K - 1):].contiguous()
+            if _rmap_t is not None:
+                bconv.index_copy_(0, _rmap_t, new_conv)
+                bssm.index_copy_(0, _rmap_t, ssm.index_select(0, _rmap_t))
+            else:
+                bconv_s.copy_(new_conv)
+                bssm_s.copy_(ssm)
+            cache.gdn_backup_pos[self.layer_idx] = pl + T - 1
+            xl = torch.cat([new_conv, qkv[:, -1:].transpose(1, 2)], dim=-1)
+            last = F.conv1d(xl, cw, groups=C).transpose(1, 2)
+            conv_out = torch.cat([conv_out, last], dim=1)
+            conv_state.copy_(xl[..., -(K - 1):])
+            tp_split = True
+        # Scatter the updated active conv rows back to their cache slots (batched).
+        if _rmap_t is not None:
+            conv_full.index_copy_(0, _rmap_t, conv_state)
         conv_out = F.silu(conv_out)
         qc, kc, vc = conv_out.split([kd_l, kd_l * self.hh, vd_l * self.hh], dim=-1)
         qh = qc.view(B, T, nk_l, self.dk)
@@ -485,7 +557,19 @@ class ExLlamaV2GDPAttention(ExLlamaV2Module):
             _stage_put(stage, "qkv", conv_out.detach(), cache.batch_size)
             _stage_put(stage, "beta", beta.detach(), cache.batch_size)
             _stage_put(stage, "g", g.detach(), cache.batch_size)
-        o = self._scan_local(qh, kh, vh, g, beta, ssm, nk_l, nv_l, cache is None or T > 1)
+        if tp_split:
+            o = self._scan_local(qh[:, :-1], kh[:, :-1], vh[:, :-1], g[:, :-1], beta[:, :-1],
+                                 ssm, nk_l, nv_l, True, row_map=_rmap_t)
+            if _rmap_t is not None:
+                bssm.index_copy_(0, _rmap_t, ssm.index_select(0, _rmap_t))
+            else:
+                bssm_s.copy_(ssm)
+            o_last = self._scan_local(qh[:, -1:], kh[:, -1:], vh[:, -1:], g[:, -1:], beta[:, -1:],
+                                      ssm, nk_l, nv_l, False, row_map=_rmap_t)
+            o = torch.cat([o, o_last], dim=1)
+        else:
+            o = self._scan_local(qh, kh, vh, g, beta, ssm, nk_l, nv_l,
+                                 cache is None or T > 1, row_map=_rmap_t)
         # gate FIRST then grouped norm (reference norm_before_gate=False); see _gated_norm.
         gated = o.float() * F.silu(gate.view(B, T, nv_l, self.dv).float())
         on = _rms_norm(gated, self.o_norm_w.view(nv_l, self.dv), self.eps).to(x.dtype).view(B, T, vd_l)
@@ -495,7 +579,7 @@ class ExLlamaV2GDPAttention(ExLlamaV2Module):
             return {"hidden_states": out, "post_norm": x, "pre_out": on}
         return out
 
-    def _scan_local(self, qh, kh, vh, g, beta, state, nk_l, nv_l, chunked):
+    def _scan_local(self, qh, kh, vh, g, beta, state, nk_l, nv_l, chunked, row_map=None):
         B, T = qh.shape[:2]
         hh = self.hh
         ks = kh.permute(0, 1, 3, 2, 4).reshape(B, T * hh, nk_l, self.dk)
@@ -506,10 +590,15 @@ class ExLlamaV2GDPAttention(ExLlamaV2Module):
         qs = torch.zeros((B, T * hh, nk_l, self.dk), dtype=qh.dtype, device=qh.device)
         qs[:, hh - 1::hh] = qh
         if chunked:
-            o = _chunk_scan(_l2norm(qs.float()), _l2norm(ks.float()),
-                            vs.float(), gs.float(), bs.float(), state)
+            qn, kn = _l2norm(qs.float()), _l2norm(ks.float())
+            if row_map is not None:
+                st = state.index_select(0, row_map)
+                o = _chunk_scan(qn, kn, vs.float(), gs.float(), bs.float(), st)
+                state.index_copy_(0, row_map, st)
+            else:
+                o = _chunk_scan(qn, kn, vs.float(), gs.float(), bs.float(), state)
         else:
-            o = _recurrent_scan_raw(qs, ks, vs, gs, bs, state)
+            o = _recurrent_scan_raw(qs, ks, vs, gs, bs, state, row_map=row_map)
         return o[:, hh - 1::hh]
 
 
@@ -854,16 +943,43 @@ class ExLlamaV2DSAAttention(ExLlamaV2Module):
         if cache is not None and T == 1:
             ao = self._decode_fixed(q, k, v, x, cache, past_len, B)
         elif cache is not None:
-            self._write_kv(cache, k, v, past_len, B, T)
-            kv_len = past_len + T
-            kcache, vcache = self._read_kv(cache, kv_len)
             ik = self._indexer_keys(x)
-            cache.idx_k_states[self.layer_idx][:B, past_len:kv_len] = ik
-            if kv_len <= self.topk:
-                ao = self._attend_dense(q, kcache, vcache, kv_len, past_len)
+            _rmap = getattr(attn_params, "batch_row_map", None)
+            if _rmap is not None and B > 1:
+                # Batched MTP verify: each row writes KV/indexer at its OWN position
+                # into its OWN cache slot and attends over its own prefix. Process per
+                # row on a persistent row view (reuses the verified single-row math;
+                # the row view narrows key_states/value_states/kv_i8/idx_k_states to
+                # the slot). One wo all-reduce after the loop keeps collectives in
+                # lockstep across ranks. The old code wrote all B rows at a single
+                # host past_len -> cross-slot corruption.
+                _bsl = attn_params.batch_seq_lens
+                aos = []
+                for b in range(B):
+                    rv = cache.row_view(_rmap[b])
+                    p = _bsl[b]
+                    self._write_kv(rv, k[b:b + 1], v[b:b + 1], p, 1, T)
+                    rv.idx_k_states[self.layer_idx][:1, p:p + T] = ik[b:b + 1]
+                    kc, vc = self._read_kv(rv, p + T)
+                    self._cache = rv
+                    if p + T <= self.topk:
+                        ab = self._attend_dense(q[b:b + 1], kc, vc, p + T, p)
+                    else:
+                        sel = self._indexer_select(x[b:b + 1], ik[b:b + 1], p)
+                        ab = self._attend(q[b:b + 1], kc, vc, sel, p)
+                    aos.append(ab)
+                self._cache = cache
+                ao = torch.cat(aos, dim=0)
             else:
-                sel = self._indexer_select(x, ik, past_len)
-                ao = self._attend(q, kcache, vcache, sel, past_len)
+                self._write_kv(cache, k, v, past_len, B, T)
+                kv_len = past_len + T
+                kcache, vcache = self._read_kv(cache, kv_len)
+                cache.idx_k_states[self.layer_idx][:B, past_len:kv_len] = ik
+                if kv_len <= self.topk:
+                    ao = self._attend_dense(q, kcache, vcache, kv_len, past_len)
+                else:
+                    sel = self._indexer_select(x, ik, past_len)
+                    ao = self._attend(q, kcache, vcache, sel, past_len)
         else:
             ik = self._indexer_keys(x)
             class _C: pass

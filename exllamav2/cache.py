@@ -2684,6 +2684,14 @@ class _RowCacheView(ExLlamaV2CacheBase):
         return [t[self._row:self._row + 1] if t is not None else None
                 for t in self._rc.gdn_ssm_backup]
 
+    # DSA indexer keys (NemoChonk / Qwen4-Exp): narrow to this slot like key_states,
+    # else the DSA's [:B] indexer write/read hits row 0 of the FULL cache (the
+    # slot-0 bug) instead of this row -- corrupts sparse attention on every row>0.
+    @property
+    def idx_k_states(self):
+        return [t[self._row:self._row + 1] if t is not None else None
+                for t in self._rc.idx_k_states]
+
     def begin_prefill_staging(self, needed, row = None):
         self._rc.begin_prefill_staging(needed, row = self._row)
 

@@ -31,7 +31,7 @@ MD = os.environ.get("NEMO_MODEL_DIR",
                     "models/NemoChonk-Nano-95B-A7B-EXL25-6U-HAD-AWQ-HB16")
 MAXSEQ = int(os.environ.get("NEMO_MAXSEQ", "4096"))
 MAXINPUT = int(os.environ.get("NEMO_MAXINPUT", "2048"))
-SPLIT = [20.0, 22.0, 22.0, 22.0]
+SPLIT = [float(x) for x in os.environ.get("NEMO_SPLIT", "20,22,22,22").split(",")]
 PROMPT = os.environ.get("NEMO_PROMPT", "The capital of France is")
 NTOK = int(os.environ.get("NEMO_TOKENS", "40"))
 MODE = sys.argv[1] if len(sys.argv) > 1 else "tp"
@@ -112,8 +112,40 @@ def run_single():
     print("[repro] TEXT:", tok.decode(out), flush=True)
 
 
+def run_mtp():
+    from exllamav2.tp_mp import TPProcessGroup
+    from exllamav2.mtp_nemochonk import NemoChonkMTPDrafter
+    from exllamav2.mtp_builtin_mp import BuiltinMTPMPAdapter
+    from exllamav2.mtp_mp import MTPMPDriver
+    tok, ids = get_ids()
+    n = ids.shape[-1]
+    W = int(os.environ.get("NEMO_W", "3"))
+    pg = TPProcessGroup(MD, SPLIT, MAXSEQ, MAXSEQ, "ExLlamaV2Cache_Nemo",
+                        max_input_len=MAXINPUT, max_batch=1)
+    pg.start()
+    drafter = NemoChonkMTPDrafter(pg.model, device=0, num_draft_tokens=W,
+                                 max_seq_len=MAXSEQ, max_batch=1)
+    adapter = BuiltinMTPMPAdapter(drafter, pg)
+    pg.enable_mtp(adapter, num_draft_tokens=W)
+    print(f"[repro] MTP loaded W={W}", flush=True)
+    logits, state = pg.forward_state(ids, last_id_only=True, cpu_logits=True,
+                                     return_row_states=True)
+    drv = MTPMPDriver(pg, adapter, window=W, heal=True)
+    drv.begin(ids, logits, state)
+    print(f"[repro] begin cur={pg.cache.current_seq_len} expected_pos={drv.expected_pos}", flush=True)
+    out = [drv.step() for _ in range(NTOK)]
+    st = drv.stats() if hasattr(drv, "stats") else {}
+    print("[repro] MTP stats:", {k: st.get(k) for k in ("rounds", "acc_per_round", "emitted_per_round")}, flush=True)
+    print("[repro] IDS:", out, flush=True)
+    print("[repro] TEXT:", tok.decode(out), flush=True)
+    pg.close()
+    print("[repro] CLOSED", flush=True)
+
+
 if __name__ == "__main__":
     if MODE == "tp":
         run_tp()
+    elif MODE == "mtp":
+        run_mtp()
     else:
         run_single()
