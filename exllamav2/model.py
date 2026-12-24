@@ -2144,29 +2144,7 @@ class ExLlamaV2:
         if runner is not None:
             _kv = _max_past + seq_len
             _cap_kv = getattr(runner, "capture_kv", 0)
-            _outside = (_kv > _cap_kv + TP_GRAPH_KV_ENVELOPE
-                        or _kv < _cap_kv - TP_GRAPH_KV_ENVELOPE)
-            # BUG 117 at B>1: the max-kv envelope alone misses a SINGLE row's large kv
-            # rewind (a prompt-cache boundary / cold restore) when concurrent rows keep
-            # the batch max high -- that row replays an attention launch baked at a
-            # different per-row kv geometry and attends to stale context (the verbatim
-            # copy/paste of a prior reply seen at B>1 but never at B=1, where no other
-            # row can mask the rewind). Track per-row capture kv keyed by cache row and
-            # recapture when ANY active row deviates beyond the envelope, or is new to
-            # this graph family. Graphs stay enabled; this only forces a recapture.
-            if not _outside:
-                _cap_rows = getattr(runner, "capture_kv_rows", None)
-                if _cap_rows is None:
-                    _outside = True
-                else:
-                    _cur_rows = ({_rmap[b]: _pos_list[b] + seq_len for b in range(batch_size)}
-                                 if _batched else {_rmap[0]: past_len + seq_len})
-                    for _r, _kv_r in _cur_rows.items():
-                        _ck = _cap_rows.get(_r)
-                        if _ck is None or abs(_kv_r - _ck) > TP_GRAPH_KV_ENVELOPE:
-                            _outside = True
-                            break
-            if _outside:
+            if _kv > _cap_kv + TP_GRAPH_KV_ENVELOPE or _kv < _cap_kv - TP_GRAPH_KV_ENVELOPE:
                 # Context-regime change for THIS shape: recapture only its (B, q_len)
                 # family at the new length (graphs stay enabled). The old global clear
                 # thrashed under multi-batch -- concurrent jobs at different context
@@ -2403,10 +2381,6 @@ class ExLlamaV2:
             # BUG 117: remember the kv length this graph was captured at, so a later step far
             # outside this envelope recaptures instead of replaying an invalid baked launch.
             runner.capture_kv = _max_past + seq_len
-            # Per-row capture kv keyed by cache row (B>1 restore-rewind envelope, above).
-            runner.capture_kv_rows = (
-                {_rmap[b]: _pos_list[b] + seq_len for b in range(batch_size)}
-                if _batched else {_rmap[0]: past_len + seq_len})
             self.tp_graph.add(batch_size, seq_len, runner,
                               state = state_mode, last_id_only = last_id_only)
 

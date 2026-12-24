@@ -3731,11 +3731,14 @@ class ExLlamaV2Cache_Paged(ExLlamaV2CacheBase):
         if i not in self.kv_i8:
             return [None], [None]
         # INT8-primary full layer with live staging: hand the staging buffer to
-        # the eager prefill attention (same contract as _RowCacheView).
+        # the eager prefill attention (same contract as _RowCacheView). Use the
+        # ACTIVE prefilling row's staging -- hardcoding row 0 fed a non-zero
+        # prefilling row row 0's fp16 staging at B>1 (corrupt full-layer KV).
         if (not self.is_swa_layer[i] and self.int8_primary and self._i8_stage_rows):
-            sk = self._i8_stage_k.get(0, {})
+            r = next(iter(self._i8_stage_rows)) if len(self._i8_stage_rows) == 1 else 0
+            sk = self._i8_stage_k.get(r, {})
             if i in sk:
-                return [sk[i]], [self._i8_stage_v[0][i]]
+                return [sk[i]], [self._i8_stage_v[r][i]]
         kq, vq, ks, vs = self.kv_i8[i]
         pk, pv = self._kv_persist[i]
         return ([kq if pk else None], [vq if pv else None])
