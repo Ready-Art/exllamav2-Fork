@@ -236,19 +236,32 @@ def _tail_literal_only(pattern_str):
 
     idxs = spine_literals(tree)
     if not idxs:
-        return False, set()
+        return False, set(), False
     tail = tree[idxs[-1] + 1:]
 
     chars = set()
+    wide = False
 
     def collect(seq):
-        nonlocal chars
+        nonlocal chars, wide
         for op, av in seq:
             if op == sre_parse.LITERAL:
                 chars.add(chr(av))
             elif op == sre_parse.CATEGORY:
                 if av == sre_parse.CATEGORY_SPACE:
                     chars |= _WS
+                elif av == sre_parse.CATEGORY_WORD:
+                    # A word-category tail (e.g. the antislop "...but\s+\w")
+                    # completes on any word char. The structural class-ban probe
+                    # is still sound, but the bounded ASCII alphabet can miss
+                    # unicode word chars -> mark wide so the probe covers EVERY
+                    # token first char (cheap tail-automaton test, not the lazy
+                    # full-pattern probe that exploded to ~200k tests/token).
+                    chars |= set(string.ascii_letters + string.digits + "_")
+                    wide = True
+                elif av == sre_parse.CATEGORY_DIGIT:
+                    chars |= set(string.digits)
+                    wide = True
                 else:
                     return False
             elif op == sre_parse.IN:
@@ -263,6 +276,14 @@ def _tail_literal_only(pattern_str):
                         chars |= {chr(c) for c in range(a2[0], a2[1] + 1)}
                     elif o2 == sre_parse.CATEGORY and a2 == sre_parse.CATEGORY_SPACE:
                         chars |= _WS
+                    elif o2 == sre_parse.CATEGORY and a2 == sre_parse.CATEGORY_WORD:
+                        # \w parses as IN[CATEGORY_WORD]; a word-class tail
+                        # completes on any word char -> wide probe (see above).
+                        chars |= set(string.ascii_letters + string.digits + "_")
+                        wide = True
+                    elif o2 == sre_parse.CATEGORY and a2 == sre_parse.CATEGORY_DIGIT:
+                        chars |= set(string.digits)
+                        wide = True
                     else:
                         return False
             elif op == sre_parse.SUBPATTERN:
@@ -286,7 +307,7 @@ def _tail_literal_only(pattern_str):
         for op, av in _walk_all(tree):
             if op == sre_parse.LITERAL:
                 chars.add(chr(av))
-    return ok, chars
+    return ok, chars, wide
 
 
 def _strip_asserts(seq):
@@ -758,6 +779,7 @@ class _Engine:
         self.ordered = []
         self.tail_ok = []
         self.tail_chars = []
+        self.tail_wide = []      # tail has a word/digit category -> probe all first chars
         self.spans = []
         self.minlen = []
         self.req_dist = []
@@ -774,6 +796,7 @@ class _Engine:
         self.fast = []            # req-empty continuation fast path (or None)
         self.ending_idx = []      # tokens containing a mandatory ending literal
         self._tail_cache = {}     # (pi, tail_text, token) -> completion decision
+        self._full_cache = {}     # (pi, full_tail_text, token) -> completion decision
         # tokens whose text can contain a FULL match starting at some internal
         # offset. Boundary context (\b, ^, lookbehind) depends on the tail, so
         # these are candidates tested in context at mask time, NOT unconditional
@@ -806,14 +829,15 @@ class _Engine:
             except Exception:
                 req, ordered, span, minlen, req_dist = [], False, _WINDOW_CAP, 1, []
             try:
-                tok_only, tchars = _tail_literal_only(p)
+                tok_only, tchars, twide = _tail_literal_only(p)
             except Exception:
-                tok_only, tchars = False, set()
+                tok_only, tchars, twide = False, set(), False
             self.patterns.append(comp)
             self.raw_patterns.append(p)
             self.required.append(req)
             self.ordered.append(ordered)
             self.tail_ok.append(tok_only)
+            self.tail_wide.append(twide)
             self.tail_chars.append(tchars | _WS | set(",;:.\u2014\u2013-!?'\""))
             self.spans.append(span)
             self.minlen.append(max(1, minlen))
@@ -1339,7 +1363,14 @@ class RegexBanFilter(ExLlamaV2Filter):
             fc = eng.first_char_index()
             banned_chars = set()
             exact_tail = set()
-            probe = sorted(eng.tail_chars[pi] | set(r.lower()))
+            # A word/digit-category tail can complete on ANY word char (incl.
+            # unicode the bounded ASCII alphabet misses) -> probe every token
+            # first char. The test is the SMALL tail automaton (not the lazy
+            # full pattern), so this stays cheap while remaining sound.
+            if eng.tail_wide[pi]:
+                probe = sorted(fc.keys())
+            else:
+                probe = sorted(eng.tail_chars[pi] | set(r.lower()))
             for c in probe:
                 if c not in fc:
                     continue
@@ -1482,9 +1513,17 @@ class RegexBanFilter(ExLlamaV2Filter):
                     print(f"[regex-ban] WARNING: {len(exact_full)} exact completion "
                           f"tests for pattern {eng.raw_patterns[pi]!r} (exotic "
                           f"pattern; consider bounded literals)", flush=True)
+                fcache = eng._full_cache
                 for i in exact_full:
-                    m = comp.match(q + eng.texts[i])
-                    if m is not None and m.end() > qlen:
+                    key = (pi, q, i)
+                    hit = fcache.get(key)
+                    if hit is None:
+                        m = comp.match(q + eng.texts[i])
+                        hit = m is not None and m.end() > qlen
+                        if len(fcache) > 200000:
+                            fcache.clear()
+                        fcache[key] = hit
+                    if hit:
                         banned.add(i)
                 if exact_tail:
                     T = eng.tail_re[pi]
