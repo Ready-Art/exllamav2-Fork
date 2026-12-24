@@ -24,8 +24,12 @@ def main():
     for n in SIZES:
         env = dict(os.environ, BISECT_CHILD=str(n))
         print(f"=== feed rows={n} ===", flush=True)
+        # Child must run in exl2work (parent of exllamav2-Fork): model
+        # dirs are relative to it. (Previously two dirname()s landed in
+        # exllamav2-Fork and every size failed on the model-dir assert.)
+        workdir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         r = subprocess.run([sys.executable, os.path.abspath(__file__)],
-                           env=env, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+                           env=env, cwd=workdir)
         print(f"rows={n} exit={r.returncode}", flush=True)
         if r.returncode != 0:
             print(f"FIRST FAILING SIZE: {n} (bisect smaller sizes / chunk)")
@@ -50,6 +54,12 @@ def run_child(n):
 
     md = os.environ.get("DFLASH_MODEL_DIR", "models/Muse-Glimmer-1.5-30B-EXL25-6U-HB16")
     draft = os.environ.get("DFLASH_DRAFT_DIR", "weights/Muse-Glimmer-1.5-30B-assistant")
+    if not os.path.isabs(md) and not os.path.exists(md):
+        _wd = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        if os.path.exists(os.path.join(_wd, md)):
+            md = os.path.join(_wd, md)
+            draft = os.path.join(_wd, draft) if not os.path.isabs(draft) else draft
+    print(f"[bisect] cwd={os.getcwd()} model_dir={md}", flush=True)
     c = ExLlamaV2Config()
     c.model_dir = md
     c.prepare()
