@@ -41,4 +41,20 @@ void mtp_int4_gemm_cuda_f32
     cudaStream_t stream
 );
 
+// Benchmark-only forced dispatch (ignores EXL2_MTP_INT4_V2): use_v2 selects v2
+// for any m=1..16 on eligible shapes, else v1. For same-process A/B benches.
+void mtp_int4_gemm_cuda_force
+(
+    const half* x,
+    const uint8_t* w4,
+    const half* scale,
+    half* out,
+    int m,
+    int N,
+    int K,
+    int group_size,
+    bool use_v2,
+    cudaStream_t stream
+);
+
 #endif

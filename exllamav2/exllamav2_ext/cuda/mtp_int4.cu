@@ -219,20 +219,23 @@ mtp_int4_gemm_kernel_v2
     }
 }
 
-// Default ON (user order 2026-12-23): the v2 kernel is the draft default
-// for eligible shapes (m <= 4, K % 16 == 0, group % 16 == 0); everything
-// else keeps v1 byte-for-byte. Opt out explicitly with
-// EXL2_MTP_INT4_V2=0 / false / off / no. Read once.
+// Default OFF (2026-12-24 same-session A/B): the v2 kernel is CORRECT (parity
+// rel_l2 ~4e-4) but measurably SLOWER than v1 across m=1..16 and all draft shard
+// geometries (v2/v1 ~0.5-0.97; e.g. m=3 N=4992 K=6656: v2 0.102ms vs v1 0.0625ms,
+// 1.6x slower). The wider 16-weight stripes raise register pressure and cut
+// occupancy; occupancy already hides the FMA-chain latency v2 targeted, so v1's
+// 8-weight stripes win. v1 stays the default; opt IN to v2 with EXL2_MTP_INT4_V2=1
+// (eligible shapes m <= 4, K % 16 == 0, group % 16 == 0). Read once.
 static bool mtp_int4_v2_enabled()
 {
     static const bool on = []() {
         const char* v = std::getenv("EXL2_MTP_INT4_V2");
-        bool on = true;
+        bool on = false;
         if (v)
-            on = !(std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
-                   std::strcmp(v, "off") == 0 || std::strcmp(v, "no") == 0);
+            on = (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+                  std::strcmp(v, "on") == 0 || std::strcmp(v, "yes") == 0);
         if (on)
-            std::fprintf(stderr, "[mtp_int4] EXL2_MTP_INT4_V2=1 (default): v2 kernel enabled for m<=4, K%%16==0, group%%16==0\n");
+            std::fprintf(stderr, "[mtp_int4] EXL2_MTP_INT4_V2=1: v2 kernel enabled for m<=4, K%%16==0, group%%16==0 (NOTE: A/B measured slower than v1)\n");
         return on;
     }();
     return on;
@@ -288,6 +291,70 @@ void mtp_int4_gemm_cuda_t
 
 template void mtp_int4_gemm_cuda_t<half>(const half*, const uint8_t*, const half*, half*, int, int, int, int, cudaStream_t);
 template void mtp_int4_gemm_cuda_t<float>(const half*, const uint8_t*, const half*, float*, int, int, int, int, cudaStream_t);
+
+// Benchmark-only forced dispatch (ignores the env gate): use_v2 selects the v2
+// kernel for ANY m=1..16 (eligible shapes), else v1. Lets a single process A/B
+// v1 vs v2 interleaved at the current power state across the whole m range.
+template <typename OUT>
+void mtp_int4_gemm_cuda_force_t
+(
+    const half* x, const uint8_t* w4, const half* scale, OUT* out,
+    int m, int N, int K, int group_size, bool use_v2, cudaStream_t stream
+)
+{
+    dim3 grid((N + 7) / 8);
+    if (use_v2 && K % 16 == 0 && group_size % 16 == 0)
+    {
+        switch (m)
+        {
+            case 1: mtp_int4_gemm_kernel_v2<1, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 2: mtp_int4_gemm_kernel_v2<2, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 3: mtp_int4_gemm_kernel_v2<3, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 4: mtp_int4_gemm_kernel_v2<4, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 5: mtp_int4_gemm_kernel_v2<5, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 6: mtp_int4_gemm_kernel_v2<6, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 7: mtp_int4_gemm_kernel_v2<7, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 8: mtp_int4_gemm_kernel_v2<8, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 9: mtp_int4_gemm_kernel_v2<9, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 10: mtp_int4_gemm_kernel_v2<10, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 11: mtp_int4_gemm_kernel_v2<11, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 12: mtp_int4_gemm_kernel_v2<12, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 13: mtp_int4_gemm_kernel_v2<13, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 14: mtp_int4_gemm_kernel_v2<14, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 15: mtp_int4_gemm_kernel_v2<15, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+            case 16: mtp_int4_gemm_kernel_v2<16, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        }
+        return;
+    }
+    switch (m)
+    {
+        case 1: mtp_int4_gemm_kernel<1, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 2: mtp_int4_gemm_kernel<2, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 3: mtp_int4_gemm_kernel<3, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 4: mtp_int4_gemm_kernel<4, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 5: mtp_int4_gemm_kernel<5, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 6: mtp_int4_gemm_kernel<6, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 7: mtp_int4_gemm_kernel<7, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 8: mtp_int4_gemm_kernel<8, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 9: mtp_int4_gemm_kernel<9, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 10: mtp_int4_gemm_kernel<10, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 11: mtp_int4_gemm_kernel<11, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 12: mtp_int4_gemm_kernel<12, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 13: mtp_int4_gemm_kernel<13, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 14: mtp_int4_gemm_kernel<14, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 15: mtp_int4_gemm_kernel<15, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+        case 16: mtp_int4_gemm_kernel<16, OUT><<<grid, 256, 0, stream>>>(x, w4, scale, out, N, K, group_size); break;
+    }
+}
+
+void mtp_int4_gemm_cuda_force
+(
+    const half* x, const uint8_t* w4, const half* scale, half* out,
+    int m, int N, int K, int group_size, bool use_v2, cudaStream_t stream
+)
+{
+    mtp_int4_gemm_cuda_force_t<half>(x, w4, scale, out, m, N, K, group_size, use_v2, stream);
+}
 
 void mtp_int4_gemm_cuda
 (

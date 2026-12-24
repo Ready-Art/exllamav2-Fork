@@ -594,10 +594,26 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
 
         next_token, next_ptokens, next_pprobs, next_prob, eos, next_logits, dev_logits = self._gen_single_token(self.settings)
 
-        # End immediately if it was a stop token
+        # End immediately if it was a stop token. The stop token itself is not
+        # output (it is never appended to the held buffers). Earlier text may have
+        # been held back by a possible banned/stop-string prefix; no later token
+        # can resolve it now, so flush the held text AND its tokens/probs/logits
+        # (upstream exllamav3 4c1f7b5 -- emit_held at stop token), then clear.
 
         if next_token.item() in self.stop_tokens:
-            return self.held_text, True, self.no_tokens, self.no_probs, self.no_ptokens, self.no_pprobs, self.no_logits, None
+            stream_text = self.held_text
+            stream_tokens = self.held_tokens
+            stream_probs = self.held_probs
+            stream_ptokens = self.held_ptokens
+            stream_pprobs = self.held_pprobs
+            stream_logits = self.held_logits
+            self.held_text = ""
+            self.held_tokens = self.no_tokens
+            self.held_probs = self.no_probs
+            self.held_ptokens = self.no_ptokens
+            self.held_pprobs = self.no_pprobs
+            self.held_logits = self.no_logits
+            return stream_text, True, stream_tokens, stream_probs, stream_ptokens, stream_pprobs, stream_logits, None
 
         id_to_piece = self.tokenizer.get_id_to_piece_list(self.decode_special_tokens)
         new_text = id_to_piece[next_token]
@@ -612,9 +628,14 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
         if self.return_logits:
             self.held_logits = torch.cat([self.held_logits, next_logits], dim = 0)
 
-        # Return now if newly added token ends a filter
+        # A filter ended (or a stop token was sampled). Do NOT return yet: stop
+        # strings must still be trimmed and banned strings suppressed on this
+        # final token (upstream exllamav3 #841). `ending` gates the partial-match
+        # / incomplete-UTF-8 HOLD branches below so unresolved prefixes flush at
+        # the limit instead of holding past it. The EOS emit happens after the
+        # banned/stop-string matching.
 
-        if eos: return self.held_text, True, self.held_tokens, self.held_probs, self.held_ptokens, self.held_pprobs, self.held_logits, None
+        ending = eos
 
         # Hold text if it contains an incomplete character
 
@@ -623,10 +644,9 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
                 self.held_tokens,
                 decode_special_tokens = self.decode_special_tokens
             )[0]
-            if not "�" in test_decode:
-                self.held_text = test_decode
-            else:
+            if not ending and "�" in test_decode:
                 return "", False, self.no_tokens, self.no_probs, self.no_ptokens, self.no_pprobs, self.no_logits, None
+            self.held_text = test_decode
 
         # Hold text as long as it contains part of a banned string
 
@@ -683,7 +703,7 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
                 self.blocked_tokens.append(offending_token.item())
                 extra_ret = { "suppressed": offending_text }
                 return "", False, self.no_tokens, self.no_probs, self.no_ptokens, self.no_pprobs, self.no_logits, extra_ret
-            if match == -2:
+            if match == -2 and not ending:
                 if self.ban_checkpoint is None: set_checkpoint()
                 return "", False, self.no_tokens, self.no_probs, self.no_ptokens, self.no_pprobs, self.no_logits, None
 
@@ -697,8 +717,29 @@ class ExLlamaV2StreamingGenerator(ExLlamaV2BaseGenerator):
             )
             if match >= 0:
                 return self.held_text[:match], True, self.no_tokens, self.no_probs, self.no_ptokens, self.no_pprobs, self.no_logits, None
-            if match == -2:
+            if match == -2 and not ending:
                 return "", False, self.no_tokens, self.no_probs, self.no_ptokens, self.no_pprobs, self.no_logits, None
+
+        # Filter ended: flush whatever is held AFTER stop/banned matching, so a
+        # stop string completed on the final token was trimmed and a banned
+        # string suppressed; partial prefixes resolved by the not-ending gates.
+        if ending:
+            self.ban_checkpoint = None
+            self.blocked_tokens = []
+            self.blocked_position = -1
+            stream_text = self.held_text
+            stream_tokens = self.held_tokens
+            stream_probs = self.held_probs
+            stream_ptokens = self.held_ptokens
+            stream_pprobs = self.held_pprobs
+            stream_logits = self.held_logits
+            self.held_text = ""
+            self.held_tokens = self.no_tokens
+            self.held_probs = self.no_probs
+            self.held_ptokens = self.no_ptokens
+            self.held_pprobs = self.no_pprobs
+            self.held_logits = self.no_logits
+            return stream_text, True, stream_tokens, stream_probs, stream_ptokens, stream_pprobs, stream_logits, None
 
         # No stop condition or banned string, so clear checkpoint and return whatever is being held
 

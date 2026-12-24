@@ -127,12 +127,30 @@ torch::Tensor mtp_int4_gemm
     int64_t group_size = 32
 );
 
+torch::Tensor mtp_int4_gemm_force
+(
+    torch::Tensor x,
+    torch::Tensor w4,
+    torch::Tensor scale,
+    int64_t group_size = 32,
+    bool use_v2 = true
+);
+
 torch::Tensor mtp_q6_gemm
 (
     torch::Tensor x,
     torch::Tensor w6,
     torch::Tensor scale,
     int64_t group_size = 32
+);
+
+torch::Tensor mtp_q6_gemm_force
+(
+    torch::Tensor x,
+    torch::Tensor w6,
+    torch::Tensor scale,
+    int64_t group_size = 32,
+    bool use_v2 = true
 );
 
 // fp32-output variants (TP row-parallel partials: no fp16 rounding before allreduce).

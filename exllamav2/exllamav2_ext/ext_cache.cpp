@@ -661,6 +661,43 @@ torch::Tensor mtp_int4_gemm
     return out;
 }
 
+// Benchmark-only: force v1 (use_v2=false) or v2 (use_v2=true) regardless of the
+// EXL2_MTP_INT4_V2 env gate, for same-process A/B across m=1..16.
+torch::Tensor mtp_int4_gemm_force
+(
+    torch::Tensor x,
+    torch::Tensor w4,
+    torch::Tensor scale,
+    int64_t group_size,
+    bool use_v2
+)
+{
+    TORCH_CHECK_DTYPE(x, kHalf);
+    TORCH_CHECK_DTYPE(w4, kByte);
+    TORCH_CHECK_DTYPE(scale, kHalf);
+    TORCH_CHECK(x.dim() == 2 && w4.dim() == 2, "mtp_int4_gemm_force: x (m,K), w4 (N,K/2)");
+    TORCH_CHECK(x.size(1) == w4.size(1) * 2, "mtp_int4_gemm_force: K mismatch");
+    TORCH_CHECK(x.size(0) >= 1 && x.size(0) <= 16, "mtp_int4_gemm_force: m must be 1..16");
+    TORCH_CHECK(x.is_contiguous() && w4.is_contiguous() && scale.is_contiguous(),
+                "mtp_int4_gemm_force: contiguous inputs required");
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    int m = (int) x.size(0);
+    int N = (int) w4.size(0);
+    int K = (int) w4.size(1) * 2;
+    int gs = group_size > 0 ? (int) group_size : K;
+    TORCH_CHECK(gs % 8 == 0 && K % gs == 0, "mtp_int4_gemm_force: bad group_size");
+    TORCH_CHECK(scale.numel() == (int64_t) N * (K / gs), "mtp_int4_gemm_force: scale shape mismatch");
+    torch::Tensor out = torch::empty({m, N}, x.options());
+    mtp_int4_gemm_cuda_force
+    (
+        (const half*) x.data_ptr(), (const uint8_t*) w4.data_ptr(),
+        (const half*) scale.data_ptr(), (half*) out.data_ptr(),
+        m, N, K, gs, use_v2, stream
+    );
+    return out;
+}
+
 // Weight-only Q6 GEMV (same contract as mtp_int4_gemm): out(m,N) = x(m,K) fp16
 // @ w6(N,K)^T * scale(N,K/gs) fp16. w6 is PACKED uint8 (N, K*3/4), four signed
 // 6-bit weights (range -31..31) per 3 bytes. m <= 16; larger m chunked by caller.
@@ -698,6 +735,44 @@ torch::Tensor mtp_q6_gemm
         (const half*) scale.data_ptr(),
         (half*) out.data_ptr(),
         m, N, K, gs, stream
+    );
+    return out;
+}
+
+// Benchmark-only: force v1 (use_v2=false) or v2 (use_v2=true) regardless of the
+// EXL2_MTP_Q6_V2 env gate, for same-process A/B across m=1..16.
+torch::Tensor mtp_q6_gemm_force
+(
+    torch::Tensor x,
+    torch::Tensor w6,
+    torch::Tensor scale,
+    int64_t group_size,
+    bool use_v2
+)
+{
+    TORCH_CHECK_DTYPE(x, kHalf);
+    TORCH_CHECK_DTYPE(w6, kByte);
+    TORCH_CHECK_DTYPE(scale, kHalf);
+    TORCH_CHECK(x.dim() == 2 && w6.dim() == 2, "mtp_q6_gemm_force: x (m,K), w6 (N,K*3/4)");
+    TORCH_CHECK(x.size(1) % 4 == 0 && w6.size(1) == x.size(1) * 3 / 4,
+                "mtp_q6_gemm_force: K mismatch");
+    TORCH_CHECK(x.size(0) >= 1 && x.size(0) <= 16, "mtp_q6_gemm_force: m must be 1..16");
+    TORCH_CHECK(x.is_contiguous() && w6.is_contiguous() && scale.is_contiguous(),
+                "mtp_q6_gemm_force: contiguous inputs required");
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    int m = (int) x.size(0);
+    int N = (int) w6.size(0);
+    int K = (int) x.size(1);
+    int gs = group_size > 0 ? (int) group_size : K;
+    TORCH_CHECK(gs % 4 == 0 && K % gs == 0, "mtp_q6_gemm_force: bad group_size");
+    TORCH_CHECK(scale.numel() == (int64_t) N * (K / gs), "mtp_q6_gemm_force: scale shape mismatch");
+    torch::Tensor out = torch::empty({m, N}, x.options());
+    mtp_q6_gemm_cuda_force
+    (
+        (const half*) x.data_ptr(), (const uint8_t*) w6.data_ptr(),
+        (const half*) scale.data_ptr(), (half*) out.data_ptr(),
+        m, N, K, gs, use_v2, stream
     );
     return out;
 }
