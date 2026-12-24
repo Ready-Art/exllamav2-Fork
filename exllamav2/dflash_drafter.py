@@ -796,7 +796,12 @@ class DFlashDrafter:
         # measurably degrades draft agreement). v1 has FULL-attention layers that
         # read the whole context -> keeps the full-depth position-indexed cache.
         self._ring = None
-        if self.is_dflash2:
+        # EXL2_DFLASH_RING=0 (opt-in A/B, default ON): force FULL-DEPTH draft KV
+        # (the NeMo reference behavior -- DynamicCache + crop, no modulo ring and
+        # no stale-band clamp). Isolates whether the ring+clamp corrupts drafts
+        # after a prompt-cache rewind. Costs ~max_seq_len/ring x draft-KV VRAM.
+        _ring_on = os.environ.get("EXL2_DFLASH_RING", "1") != "0"
+        if self.is_dflash2 and _ring_on:
             self._ring = ((self.sliding_window + self.block_size + _PAGE - 1)
                           // _PAGE) * _PAGE
             depth = self._ring
