@@ -1268,24 +1268,50 @@ class DFlashDrafter:
             }
         return mk(), mk()
 
+    @staticmethod
+    def _dg_plan_geometry(q_len, kv_len, ring_length=None):
+        """Pure plan geometry for one draft block (CPU-testable).
+
+        Returns (indptr, lpl, total, page_size): indptr/lpl as Python
+        lists, total = number of page indices to stage. ring_length
+        (DFlash2 ring): page_size-1 plan over the logical window; else
+        the 128-page plan over kv_len."""
+        if ring_length is not None:
+            return [0, int(ring_length)], [1], int(ring_length), 1
+        pages = (int(kv_len) + _PAGE - 1) // _PAGE
+        return [0, pages], [int(kv_len) - (pages - 1) * _PAGE], pages, _PAGE
+
+    def _dg_eligible(self, row, window, pos):
+        """Pure graph-eligibility predicate (no CUDA, no side effects).
+        The graph needs a constant ring dequant length (steady state) and
+        no stale-clamp shift; non-ring INT8 dequant length varies with
+        pos, so it stays eager."""
+        if (row, window) in self._dg_failed:
+            return False
+        if self.is_dflash2:
+            if pos < self.sliding_window - 1:
+                return False
+            start = max(0, pos - (self.sliding_window - 1))
+            return _dflash_stale_start(self._ring, self._ctx_len[row],
+                                       self._ring_hi[row], start, pos,
+                                       window + 1) == start
+        return not self._kv_int8
+
     def _dg_plan(self, ent, q_len, kv_len, ring_indices=None):
         """Host-side FI plan into the entry's fixed buffers (called before
         every replay, never inside capture). ring_indices (DFlash2 ring):
         page_size-1 plan over the logical window; else 128-page plan."""
         if ring_indices is not None:
             length = int(ring_indices.shape[0])
+            indptr, lpl, total, page_size = self._dg_plan_geometry(
+                q_len, kv_len, ring_length=length)
             ent["stage"][:length].copy_(ring_indices)
-            ent["indptr"].copy_(torch.tensor([0, length], dtype=torch.int32, device=self.dev))
-            ent["lpl"].fill_(1)
-            page_size = 1
         else:
-            pages = (kv_len + _PAGE - 1) // _PAGE
-            ent["stage"][:pages].copy_(torch.arange(pages, dtype=torch.int32, device=self.dev))
-            ent["indptr"].copy_(torch.tensor([0, pages], dtype=torch.int32, device=self.dev))
-            ent["lpl"].copy_(torch.tensor([kv_len - (pages - 1) * _PAGE], dtype=torch.int32, device=self.dev))
-            page_size = _PAGE
+            indptr, lpl, total, page_size = self._dg_plan_geometry(q_len, kv_len)
+            ent["stage"][:total].copy_(torch.arange(total, dtype=torch.int32, device=self.dev))
+        ent["indptr"].copy_(torch.tensor(indptr, dtype=torch.int32, device=self.dev))
+        ent["lpl"].copy_(torch.tensor(lpl, dtype=torch.int32, device=self.dev))
         ent["qo"].copy_(torch.tensor([0, q_len], dtype=torch.int32, device=self.dev))
-        total = length if ring_indices is not None else pages
         if self.is_dflash2:
             geom = ((ent["swa"], False, self.sliding_window - 1),
                     (ent["full"], False, self.sliding_window - 1))
@@ -1512,21 +1538,12 @@ class DFlashDrafter:
         draft_window, or None when ineligible / on any error (caller falls
         back to the eager path, whose K/V writes are idempotent)."""
         row = self._cur_row
-        if (row, window) in self._dg_failed:
+        if not self._dg_eligible(row, window, pos):
             return None
         if self.sparse is not None and self.sparse.should_probe():
             return None
         if self.is_dflash2 and self.sparse is not None and self.sparse.active:
             return None    # selector walk over subset logits is eager-only
-        if self.is_dflash2:
-            # Steady state only: constant dequant length + no stale clamp.
-            if pos < self.sliding_window - 1:
-                return None
-            start = max(0, pos - (self.sliding_window - 1))
-            if _dflash_stale_start(self._ring, self.ctx_len, self._ring_hi[row], start, pos, window + 1) != start:
-                return None
-        elif self._kv_int8:
-            return None    # non-ring INT8 dequant length varies with pos
         ent = self._ensure_draft_graph(row, window)
         if ent is None:
             return None

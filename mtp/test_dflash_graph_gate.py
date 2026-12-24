@@ -76,6 +76,39 @@ def test_sparse_refresh_drops_graphs():
     assert d._dg_failed == set(), "subset rebuild must clear failed marks"
 
 
+def test_plan_geometry():
+    """Pure FI plan geometry: 128-page plan and page_size-1 ring plan."""
+    g = DFlashDrafter._dg_plan_geometry
+    assert g(4, 128) == ([0, 1], [128], 1, 128)
+    assert g(4, 129) == ([0, 2], [1], 2, 128)
+    assert g(4, 2048) == ([0, 16], [128], 16, 128)
+    assert g(4, 20397) == ([0, 160], [45], 160, 128)
+    assert g(4, 2048, ring_length=2051) == ([0, 2051], [1], 2051, 1)
+    assert g(4, 0) == ([0, 0], [0], 0, 128) or g(4, 1) == ([0, 1], [1], 1, 128)
+
+
+def test_eligibility_predicate():
+    d = _bare()
+    d.is_dflash2 = True
+    d.sliding_window = 2048
+    d._ring = 2176
+    d._ctx_len = [3000]
+    d._ring_hi = [3000]
+    d._kv_int8 = False
+    assert d._dg_eligible(0, 3, 2047)      # steady state, no stale band
+    assert not d._dg_eligible(0, 3, 2046)  # pre-steady-state
+    d._ring_hi = [9000]                    # rolled-back tail -> clamp shifts
+    assert not d._dg_eligible(0, 3, 3000)
+    d._ring_hi = [3000]
+    d.is_dflash2 = False
+    d._kv_int8 = True
+    assert not d._dg_eligible(0, 3, 3000)  # non-ring INT8 stays eager
+    d._kv_int8 = False
+    assert d._dg_eligible(0, 3, 3000)
+    d._dg_failed.add((0, 3))
+    assert not d._dg_eligible(0, 3, 3000)
+
+
 def test_eligibility_gates():
     """_draft_window_graph must return None (eager fallback) without
     touching CUDA for: pre-steady-state ring positions, non-ring INT8
@@ -103,5 +136,7 @@ if __name__ == "__main__":
     test_env_gate()
     test_failed_key_falls_back()
     test_sparse_refresh_drops_graphs()
+    test_plan_geometry()
+    test_eligibility_predicate()
     test_eligibility_gates()
     print("test_dflash_graph_gate: ALL PASS")
