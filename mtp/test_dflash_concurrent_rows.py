@@ -409,6 +409,7 @@ def make_driver(pg, drafter):
     drv._full_rounds = 0
     drv._acc_ema = 0.0
     drv._ad_next_eval = 0
+    drv._ad_W = W
     drv._ad_draft_step = 0.0
     drv._ad_nondraft = 0.0
     drv.agree_bi = {}

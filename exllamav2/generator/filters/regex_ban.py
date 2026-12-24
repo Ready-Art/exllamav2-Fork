@@ -1037,10 +1037,14 @@ class RegexBanFilter(ExLlamaV2Filter):
                     # required continuation); other completion paths ride `cand`.
                     cands = [i for i in fc.get(suffix[0], ())
                              if eng.folded[i].startswith(suffix)]
-                    if sig is not None:
-                        pre = ll[:k]
-                        cands = [i for i in cands
-                                 if sig.search(pre + eng.folded[i]) is not None]
+                    # NOTE: no sig prefilter here. The sig encodes the
+                    # literal + its mandatory continuation, but a split
+                    # candidate only completes the LITERAL -- the
+                    # continuation may arrive in a later token (e.g. tail
+                    # "...bu" + token "t" must stay a candidate; the exact
+                    # full-pattern test in ban_spec decides). Filtering on
+                    # sig.search(pre + text) dropped exactly those
+                    # boundary-split candidates (tail-split test).
                     split.update(cands)
         return split
 
