@@ -1725,6 +1725,67 @@ class DFlashDrafter:
             pred = tok
         return path.view(1, window), qinfo
 
+    def _selector_walk_batch(self, hidden, logits, anchors, window,
+                             temps=None, rngs=None):
+        """Batched pairwise walk: ONE GPU sync per position for ALL rows (the
+        per-row walk syncs B*W times). Same scores/math as _selector_walk;
+        per-row rng draw order preserved (row r's t-th draw is its t-th call).
+        hidden (B, q_len, H) post-norm; logits (B, q_len, V) transformed.
+        temps[bi] == 0 rows stay GREEDY (qinfo None) even in a mixed batch.
+        Returns (path (B, window) device, qinfos per row or None)."""
+        B = hidden.shape[0]
+        k = self.selector_top_k
+        h_mask = hidden[:, 1:, :]                                # (B, W, H)
+        lg = logits[:, 1:, :].float()                            # (B, W, V)
+        unary, cand = torch.topk(lg, k, dim=-1)                  # (B, W, k)
+        gate_h = self._mm(h_mask.reshape(-1, hidden.shape[-1]),
+                          self.sel_hidden_proj).float().view(B, window, -1)
+        pred_cb = self.sel_pred_codebook
+        succ_cb = self.sel_succ_codebook
+        pred = torch.tensor(anchors, dtype=torch.long, device=self.dev)
+        path = torch.empty(B, window, dtype=torch.long, device=self.dev)
+        rows_t = torch.arange(B, device=self.dev)
+        sample_rows = [bi for bi in range(B)
+                       if temps is not None and rngs is not None and temps[bi] > 0.0]
+        if sample_rows:
+            temp_t = torch.tensor([temps[bi] if temps[bi] > 0.0 else 1.0
+                                   for bi in range(B)], dtype=torch.float32, device=self.dev)
+            sampled_t = torch.tensor([bi in sample_rows for bi in range(B)],
+                                     dtype=torch.bool, device=self.dev)
+            qs = torch.empty(B, window, k, dtype=torch.float32, device=self.dev)
+            idxs = torch.empty(B, window, dtype=torch.long, device=self.dev)
+        for t in range(window):
+            gate = pred_cb[pred].float() * gate_h[:, t]          # (B, rank)
+            succ = succ_cb[cand[:, t]].float()                   # (B, k, rank)
+            scores = unary[:, t] + torch.bmm(succ, gate.unsqueeze(-1)).squeeze(-1)
+            if sample_rows:
+                q = torch.softmax(scores / temp_t.unsqueeze(-1), dim=-1)
+                u = torch.tensor([rngs[bi]() if bi in sample_rows else 0.0
+                                  for bi in range(B)], dtype=torch.float32, device=self.dev)
+                idx_s = torch.searchsorted(torch.cumsum(q, dim=-1),
+                                           u.unsqueeze(-1)).squeeze(-1).clamp_(max=k - 1)
+                idx = torch.where(sampled_t, idx_s, scores.argmax(dim=-1))
+                qs[:, t] = q
+                idxs[:, t] = idx
+            else:
+                idx = scores.argmax(dim=-1)
+            tok = cand[rows_t, t, idx]
+            path[:, t] = tok
+            pred = tok
+        if not sample_rows:
+            return path, None
+        qc = qs.cpu()
+        cc = cand.cpu()
+        ic = idxs.cpu()
+        qinfos = []
+        for bi in range(B):
+            if bi in sample_rows:
+                qinfos.append([(cc[bi, t], qc[bi, t], float(qc[bi, t, ic[bi, t]]))
+                               for t in range(window)])
+            else:
+                qinfos.append(None)
+        return path, qinfos
+
     def draft_window(self, last_token: torch.Tensor, last_state, pos: int,
                      window: int | None = None, return_logits: bool = False,
                      draft_temp: float = 0.0, rng=None, return_qinfo: bool = False):
@@ -2096,6 +2157,14 @@ class DFlashDrafter:
                               temps=None, rngs=None, return_qinfo=False):
         rows = getattr(self, "_b_rows", None) or list(range(base_tok.shape[0]))
         window = self.num_draft_tokens if window is None else int(window)
+        # ONE TP lockstep for all rows (ring layout): the per-row loop paid B x
+        # (fanout + plan + layers + head + selector + recv) -- the concurrent
+        # t/s collapse vs the batched-graph MTP drafter. EXL2_DFLASH_TP_BATCH=0
+        # restores the per-row loop. Full-depth (non-ring) int8 keeps per-row.
+        if len(rows) > 1 and self._tp_st["C"]["ring"] \
+                and os.environ.get("EXL2_DFLASH_TP_BATCH", "1") != "0":
+            return self._draft_window_batch_tp_locked(
+                base_tok, rows, pos, window, temps, rngs, return_qinfo)
         out = []
         qinfos = []
         for bi, r in enumerate(rows):
@@ -2108,6 +2177,40 @@ class DFlashDrafter:
             qinfos.append(qi)
         self._set_row(0)
         drafts = torch.cat(out, dim=0)
+        return (drafts, qinfos) if return_qinfo else drafts
+
+    def _draft_window_batch_tp_locked(self, base_tok, rows, pos, window,
+                                      temps, rngs, return_qinfo):
+        """Batched TP draft block: one fanout, one broadcast, one sharded-layer
+        pass (2 AR/layer total, not per row), one head AG, one batched selector
+        walk, one recv round. Master alone runs the selector (as in per-row TP)."""
+        import torch.distributed as dist
+        st = self._tp_st
+        group = st["group"]
+        B = len(rows)
+        q_len = window + 1
+        anchors = [int(base_tok[bi, 0].item()) for bi in range(B)]
+        pos_list = [int(p) for p in pos]
+        self._tp_pg.fanout_dflash_tp_draft_batch(rows, anchors, pos_list, window)
+        with torch.inference_mode(False):
+            _dtp_plan_ring_batch(st, rows, pos_list, q_len)
+            ids = torch.full((B, q_len), self.mask_token_id, dtype=torch.long)
+            for bi, a in enumerate(anchors):
+                ids[bi, 0] = a
+            x = self._embed(ids).view(B, q_len, self.hidden_size).contiguous()
+            dist.broadcast(x, src=0, group=group)
+            x = _dtp_layers_batch(st, x, rows, pos_list, q_len)
+            x = _rmsnorm(x, st["final_norm"], self.rms_norm_eps)
+            logits = _dtp_head_batch(st, x)
+            if self.output_multiplier != 1.0:
+                logits = logits * self.output_multiplier
+            if self.softcap:
+                ext_c.softcap_(logits, float(self.softcap))
+            draft, qinfos = self._selector_walk_batch(
+                x, logits, anchors, window, temps=temps, rngs=rngs)
+        for rr in range(1, self._tp_world):
+            self._tp_pg.workers[rr].recv()
+        drafts = draft.cpu()
         return (drafts, qinfos) if return_qinfo else drafts
 
     # ---- TP feed (replicated fc + broadcast aux; head-local fused_kv shard) ----
@@ -2145,6 +2248,35 @@ class DFlashDrafter:
             self.feed_context_tp(torch.cat([self._last_aux, vaux[:m_acc]], dim=0), pos - 1)
 
     def feed_verify_batch_tp(self, rows, vaux, m_acc_list, pos_list, mode_b=True):
+        # ONE TP lockstep for all rows' accepted-prefix aux feeds (ring layout,
+        # mode B): one broadcast + one fc/fused_kv GEMM pass + per-row scatter,
+        # instead of B sequential fanout/broadcast/feed/recv rounds.
+        if len(rows) > 1 and mode_b and self._tp_st["C"]["ring"] \
+                and os.environ.get("EXL2_DFLASH_TP_BATCH", "1") != "0":
+            import torch.distributed as dist
+            st = self._tp_st
+            parts, p0s, counts = [], [], []
+            for bi, r in enumerate(rows):
+                n = int(m_acc_list[bi]) + 1
+                parts.append(vaux[bi, :n])
+                p0s.append(int(pos_list[bi]))
+                counts.append(n)
+            aux = torch.cat(parts, dim=0).to(self.dev, dtype=torch.half).contiguous()
+            self._tp_pg.fanout_dflash_tp_feed_batch(rows, p0s, counts)
+            dist.broadcast(aux, src=0, group=st["group"])
+            _dtp_feed_chunk_batch(st, aux, rows, p0s, counts)
+            for rr in range(1, self._tp_world):
+                self._tp_pg.workers[rr].recv()
+            off = 0
+            for bi, r in enumerate(rows):
+                n = counts[bi]
+                self._ctx_len[r] = p0s[bi] + n
+                self._ring_hi[r] = max(self._ring_hi[r], p0s[bi] + n)
+                st["ctx_len"][r] = self._ctx_len[r]
+                st["ring_hi"][r] = self._ring_hi[r]
+                self._last_aux_store[r] = aux[off + n - 1:off + n].to("cpu", dtype=torch.half).clone()
+                off += n
+            return
         for bi, r in enumerate(rows):
             self._set_row(r)
             self.feed_verify_tp(vaux[bi], int(m_acc_list[bi]), int(pos_list[bi]), mode_b)
@@ -2659,6 +2791,285 @@ def _dtp_plan_ring(st, pos, q_len):
         head_dim_qk=hd, page_size=page_size, causal=False, pos_encoding_mode="NONE",
         window_left=C["sw"] - 1, logits_soft_cap=None, sm_scale=hd ** -0.5,
         q_data_type=torch.half, kv_data_type=torch.half)
+
+
+def _dtp_batch_windows(st, rows, pos_list, q_len):
+    """Per-row (start, length) draft windows with the stale-band clamp. Master
+    and workers compute the identical geometry from the same ring bookkeeping."""
+    C = st["C"]
+    ring = C["ring"]
+    out = []
+    for r, pos in zip(rows, pos_list):
+        start = max(0, pos - (C["sw"] - 1))
+        start = _dflash_stale_start(ring, st["ctx_len"][r], st["ring_hi"][r],
+                                    start, pos, q_len)
+        out.append((start, pos + q_len - start))
+    return out
+
+
+def _dtp_deq_bufs(st, B):
+    """Lazy batch dequant window buffers (ring int8): row bi's window lands at
+    [bi*depth, bi*depth+length) so one FI plan can address all rows' pages."""
+    depth = st["C"]["depth"]
+    nkv_loc, hd = st["C"]["nkv_loc"], st["C"]["hd"]
+    buf = st.get("deq_b")
+    if buf is None or buf[0].shape[0] < B * depth:
+        k = torch.zeros((B * depth, nkv_loc, hd), dtype=torch.half, device=st["dev"])
+        v = torch.zeros_like(k)
+        st["deq_b"] = buf = (k, v)
+    return buf
+
+
+def _dtp_plan_ring_batch(st, rows, pos_list, q_len):
+    """One multi-request FI plan for B draft blocks (ring layout only). int8
+    windows are dequantized per-layer into per-row slices of the batch buffer
+    (_dtp_store_block_batch); fp16 reads ring slots directly. Geometry matches
+    B independent _dtp_plan_ring plans (per-request right alignment + window)."""
+    C = st["C"]
+    ring = C["ring"]
+    depth = C["depth"]
+    nkv_loc, hd = C["nkv_loc"], C["hd"]
+    B = len(rows)
+    wins = _dtp_batch_windows(st, rows, pos_list, q_len)
+    st["b_wins"] = wins
+    qo = torch.zeros(B + 1, dtype=torch.int32, device=st["dev"])
+    qo[1:] = q_len
+    qo = qo.cumsum(0, dtype=torch.int32)
+    kv_ip = [0]
+    idx_parts = []
+    for bi, (r, pos) in enumerate(zip(rows, pos_list)):
+        start, length = wins[bi]
+        kv_ip.append(kv_ip[-1] + length)
+        if C["kv_int8"]:
+            idx_parts.append(torch.arange(bi * depth, bi * depth + length,
+                                          dtype=torch.int32, device=st["dev"]))
+        else:
+            phys = (torch.arange(start, start + length, device=st["dev"],
+                                 dtype=torch.int64) % ring).to(torch.int32)
+            idx_parts.append(r * ring + phys)
+    st["wrap_swa"].plan(
+        qo_indptr=qo, paged_kv_indptr=torch.tensor(kv_ip, dtype=torch.int32, device=st["dev"]),
+        paged_kv_indices=torch.cat(idx_parts),
+        paged_kv_last_page_len=torch.ones(B, dtype=torch.int32, device=st["dev"]),
+        num_qo_heads=C["nq_loc"], num_kv_heads=nkv_loc,
+        head_dim_qk=hd, page_size=1, causal=False, pos_encoding_mode="NONE",
+        window_left=C["sw"] - 1, logits_soft_cap=None, sm_scale=hd ** -0.5,
+        q_data_type=torch.half, kv_data_type=torch.half)
+
+
+def _dtp_store_block_batch(st, li, k, v, rows, pos_list, q_len):
+    """k/v (B, q_len, nkv_loc, hd): per-row ring scatter + int8 quant, then each
+    row's planned window dequantized into its batch-buffer slice. Mirrors
+    _dtp_store_block + _dtp_deq_ring per row, vectorized across rows."""
+    C = st["C"]
+    ring = C["ring"]
+    depth = C["depth"]
+    nkv_loc, hd = C["nkv_loc"], C["hd"]
+    B = len(rows)
+    dev = st["dev"]
+    ridx = torch.tensor(rows, dtype=torch.long, device=dev).view(B, 1)
+    pos_t = torch.tensor(pos_list, dtype=torch.long, device=dev).view(B, 1)
+    bidx = (pos_t + torch.arange(q_len, device=dev).view(1, q_len)) % ring
+    if C["kv_int8"]:
+        kf = k.reshape(B * q_len, nkv_loc, hd)
+        vf = v.reshape(B * q_len, nkv_loc, hd)
+        ks = kf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+        vs = vf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+        kq = torch.round(kf / ks).clamp_(-127, 127).to(torch.int8).view(B, q_len, nkv_loc, hd)
+        vq = torch.round(vf / vs).clamp_(-127, 127).to(torch.int8).view(B, q_len, nkv_loc, hd)
+        st["k_store"][li][ridx, bidx] = kq
+        st["v_store"][li][ridx, bidx] = vq
+        st["k_scale"][li][ridx, bidx] = ks.view(B, q_len, nkv_loc, 1)
+        st["v_scale"][li][ridx, bidx] = vs.view(B, q_len, nkv_loc, 1)
+        deq_cache = _dtp_deq_cache_on(st)
+        if deq_cache:
+            for bi, r in enumerate(rows):
+                st["deq_dirty"][li][r].append((pos_list[bi], q_len))
+        kb, vb = _dtp_deq_bufs(st, B)
+        for bi, r in enumerate(rows):
+            start, length = st["b_wins"][bi]
+            off = bi * depth
+            idx = torch.arange(start, start + length, device=dev) % ring
+            if deq_cache:
+                if st["deq_stale"][li][r]:
+                    all_idx = torch.arange(ring, device=dev)
+                    st["deq_slot_k"][li][r].copy_(
+                        st["k_store"][li][r, all_idx].half() * st["k_scale"][li][r, all_idx])
+                    st["deq_slot_v"][li][r].copy_(
+                        st["v_store"][li][r, all_idx].half() * st["v_scale"][li][r, all_idx])
+                    st["deq_stale"][li][r] = False
+                for _p0, _rows in st["deq_dirty"][li][r]:
+                    _didx = torch.arange(_p0, _p0 + _rows, device=dev) % ring
+                    st["deq_slot_k"][li][r, _didx].copy_(
+                        st["k_store"][li][r, _didx].half() * st["k_scale"][li][r, _didx])
+                    st["deq_slot_v"][li][r, _didx].copy_(
+                        st["v_store"][li][r, _didx].half() * st["v_scale"][li][r, _didx])
+                st["deq_dirty"][li][r] = []
+                kb[off:off + length].copy_(st["deq_slot_k"][li][r, idx])
+                vb[off:off + length].copy_(st["deq_slot_v"][li][r, idx])
+            else:
+                kb[off:off + length].copy_(
+                    st["k_store"][li][r, idx].half() * st["k_scale"][li][r, idx])
+                vb[off:off + length].copy_(
+                    st["v_store"][li][r, idx].half() * st["v_scale"][li][r, idx])
+        return (kb.view(-1, 1, nkv_loc, hd), vb.view(-1, 1, nkv_loc, hd))
+    st["k_store"][li][ridx, bidx] = k.view(B, q_len, nkv_loc, hd)
+    st["v_store"][li][ridx, bidx] = v.view(B, q_len, nkv_loc, hd)
+    return (st["k_store"][li].view(-1, 1, nkv_loc, hd),
+            st["v_store"][li].view(-1, 1, nkv_loc, hd))
+
+
+def _dtp_grouped_convolve_batch(st, x, base_k, dyn, block_size):
+    """x (B, q_len, H), dyn (B, q_len, kernel, groups). Draft blocks always have
+    q_len <= block_size, so the shift is a per-row cat along dim 1 -- values and
+    order identical to B independent _dtp_grouped_convolve calls."""
+    B, q_len, H = x.shape
+    assert q_len <= block_size, "batched conv requires draft-block q_len <= block_size"
+    cg = st["C"]["conv_group_size"]
+    groups = H // cg
+    kernel = st["C"]["conv_kernel_size"]
+    xf = x.float().view(B, q_len, groups, cg)
+    basef = base_k.float().view(kernel, groups, cg)
+    dynf = dyn.float().view(B, q_len, kernel, groups)
+    out = torch.zeros_like(xf)
+    for offset in range(kernel):
+        coef = basef[offset].view(1, 1, groups, cg) + dynf[:, :, offset, :].unsqueeze(-1)
+        if offset == 0:
+            shifted = xf
+        elif offset < q_len:
+            shifted = torch.cat(
+                [torch.zeros(B, offset, groups, cg, dtype=xf.dtype, device=xf.device),
+                 xf[:, :-offset]], dim=1)
+        else:
+            shifted = torch.zeros_like(xf)
+        out = out + coef * shifted
+    return out.view(B, q_len, H).to(x.dtype)
+
+
+def _dtp_conv_prepare_batch(st, x, base, proj, block_size):
+    B, q_len, H = x.shape
+    groups = H // st["C"]["conv_group_size"]
+    kernel = st["C"]["conv_kernel_size"]
+    dyn = _dtp_mm(st, x.view(B * q_len, H), proj).view(B, q_len, 2, kernel, groups)
+    convolved = _dtp_grouped_convolve_batch(st, x, base[0], dyn[..., 0, :, :], block_size)
+    return convolved, dyn[..., 1, :, :]
+
+
+def _dtp_conv_finish_batch(st, x, post_dyn, base, block_size):
+    return _dtp_grouped_convolve_batch(st, x, base[1], post_dyn, block_size)
+
+
+def _dtp_layers_batch(st, x, rows, pos_list, q_len):
+    """x (B, q_len, H). Same math as _dtp_layers with rows flattened for the
+    GEMMs/norms; RoPE uses the kernel's batched device-position mode (per-row
+    base pos, token i at pos+i); attention is ONE multi-request FI run."""
+    C = st["C"]
+    group = st["group"]
+    B = len(rows)
+    nq_loc, nkv_loc, hd = C["nq_loc"], C["nkv_loc"], C["hd"]
+    eps = C["eps"]
+    bs = C["bs"]
+    pos_t = torch.tensor(pos_list, dtype=torch.int32, device=st["dev"])
+    for li, layer in enumerate(st["layers"]):
+        residual = x
+        y = _rmsnorm(x, layer["input_ln"], eps)
+        y, attn_dyn = _dtp_conv_prepare_batch(st, y, st["attn_conv_base"][li], st["attn_conv_proj"][li], bs)
+        q = _dtp_mm(st, y, layer["q"]).view(B, q_len, nq_loc, hd)
+        _head_rmsnorm(q, st["q_norm"][li], eps)
+        ext_c.rope_(q.view(B, q_len * nq_loc, hd), st["sin"], st["cos"], -1,
+                    nq_loc, hd, pos_t, True)
+        k = _dtp_mm(st, y, layer["k"]).view(B, q_len, nkv_loc, hd)
+        _head_rmsnorm(k, st["k_norm"][li], eps)
+        ext_c.rope_(k.view(B, q_len * nkv_loc, hd), st["sin"], st["cos"], -1,
+                    nkv_loc, hd, pos_t, True)
+        v = _dtp_mm(st, y, layer["v"]).view(B, q_len, nkv_loc, hd)
+        k_pages, v_pages = _dtp_store_block_batch(st, li, k, v, rows, pos_list, q_len)
+        out = st["wrap_swa"].run(q.view(B * q_len, nq_loc, hd), (k_pages, v_pages))
+        a = _dtp_mm(st, out.view(B, q_len, nq_loc * hd), layer["o"], f32=True)
+        a = _dtp_ar(a, group).half()
+        a = _dtp_conv_finish_batch(st, a, attn_dyn, st["attn_conv_base"][li], bs)
+        x = residual + a
+        residual = x
+        y = _rmsnorm(x, layer["post_attn_ln"], eps)
+        y, mlp_dyn = _dtp_conv_prepare_batch(st, y, st["mlp_conv_base"][li], st["mlp_conv_proj"][li], bs)
+        g = _dtp_mm(st, y, layer["gate"])
+        u = _dtp_mm(st, y, layer["up"])
+        inter = F.silu(g) * u
+        m = _dtp_mm(st, inter, layer["down"], f32=True)
+        m = _dtp_ar(m, group).half()
+        m = _dtp_conv_finish_batch(st, m, mlp_dyn, st["mlp_conv_base"][li], bs)
+        x = residual + m
+    return x
+
+
+def _dtp_head_batch(st, x):
+    B, q_len, H = x.shape
+    hl = st["head_fn"](x.reshape(-1, H))
+    full = st["head_gather"](hl)
+    return full.view(B, q_len, st["C"]["vocab"])
+
+
+def _dtp_feed_chunk_batch(st, aux, rows, p0_list, counts):
+    """Concatenated accepted-prefix aux (sum(counts), feat) -> one fc + fused_kv
+    GEMM pass, per-row RoPE bases, per-row ring scatter. Mirrors B independent
+    _dtp_feed_chunk calls (same quant math, same slot writes)."""
+    C = st["C"]
+    nkv_loc, hd = C["nkv_loc"], C["hd"]
+    L = C["num_layers"]
+    eps = C["eps"]
+    ring = C["ring"]
+    dev = st["dev"]
+    total = aux.shape[0]
+    fused = _rmsnorm(_dtp_mm(st, aux, st["fc"]), st["hidden_norm"], eps)
+    kv = _dtp_mm(st, fused, st["fused_kv"]).view(total, L, 2, nkv_loc, hd)
+    pos_parts = []
+    row_parts = []
+    for bi, (r, p0, n) in enumerate(zip(rows, p0_list, counts)):
+        pos_parts.append(torch.arange(p0, p0 + n, device=dev, dtype=torch.int32))
+        row_parts.append(torch.full((n,), bi, dtype=torch.long, device=dev))
+    pos_t = torch.cat(pos_parts)
+    # RoPE: batch=total, one token per batch slot -> the kernel's device-position
+    # mode (past_len=-1) gives token j exactly pos_t[j] (row/num_heads == 0).
+    for li in range(L):
+        k = kv[:, li, 0].contiguous()
+        _head_rmsnorm(k, st["k_norm"][li], eps)
+        ext_c.rope_(k.view(total, nkv_loc, hd), st["sin"], st["cos"], -1,
+                    nkv_loc, hd, pos_t, True)
+        v = kv[:, li, 1]
+        if C["kv_int8"]:
+            ks = k.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+            vs = v.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+            kq = torch.round(k / ks).clamp_(-127, 127).to(torch.int8)
+            vq = torch.round(v / vs).clamp_(-127, 127).to(torch.int8)
+            if ring:
+                idx = pos_t.long() % ring
+                ridx = torch.cat(row_parts)
+                st["k_store"][li][ridx, idx] = kq
+                st["v_store"][li][ridx, idx] = vq
+                st["k_scale"][li][ridx, idx] = ks
+                st["v_scale"][li][ridx, idx] = vs
+                if _dtp_deq_cache_on(st):
+                    for r, p0, n in zip(rows, p0_list, counts):
+                        st["deq_dirty"][li][r].append((p0, n))
+            else:
+                off = 0
+                for r, p0, n in zip(rows, p0_list, counts):
+                    st["k_store"][li][r, p0:p0 + n].copy_(kq[off:off + n])
+                    st["v_store"][li][r, p0:p0 + n].copy_(vq[off:off + n])
+                    st["k_scale"][li][r, p0:p0 + n].copy_(ks[off:off + n])
+                    st["v_scale"][li][r, p0:p0 + n].copy_(vs[off:off + n])
+                    off += n
+        elif ring:
+            idx = pos_t.long() % ring
+            ridx = torch.cat(row_parts)
+            st["k_store"][li][ridx, idx] = k
+            st["v_store"][li][ridx, idx] = v
+        else:
+            off = 0
+            for r, p0, n in zip(rows, p0_list, counts):
+                st["k_store"][li][r, p0:p0 + n].copy_(k[off:off + n])
+                st["v_store"][li][r, p0:p0 + n].copy_(v[off:off + n])
+                off += n
 
 
 def _dtp_store_block(st, li, k, v, pos, q_len):

@@ -748,6 +748,14 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 with torch.cuda.stream(_compute_stream(ctx["device"])):
                     _worker_dflash_tp_feed(ctx, *args)
                 conn.send(("ok", None))
+            elif cmd == "dflash-tp-draft-batch":
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    _worker_dflash_tp_draft_batch(ctx, *args)
+                conn.send(("ok", None))
+            elif cmd == "dflash-tp-feed-batch":
+                with torch.cuda.stream(_compute_stream(ctx["device"])):
+                    _worker_dflash_tp_feed_batch(ctx, *args)
+                conn.send(("ok", None))
             elif cmd == "dflash-tp-clone":
                 with torch.cuda.stream(_compute_stream(ctx["device"])):
                     _worker_dflash_tp_clone(ctx, *args)
@@ -1537,6 +1545,46 @@ def _worker_dflash_tp_feed(ctx, row, p0, rows):
     # Ring high-water mark (draft window stale-band clamp): the ring slots hold
     # content up to the highest fed position, which survives a later trim.
     st["ring_hi"][row] = max(st["ring_hi"][row], p0 + rows)
+    return None
+
+
+def _worker_dflash_tp_draft_batch(ctx, rows, anchors, pos_list, window):
+    """This rank's share of the BATCHED TP draft block: one multi-request plan,
+    one broadcast recv, one sharded-layer pass, one head shard + AG. Mirrors the
+    master's _draft_window_batch_tp_locked collective order exactly."""
+    import torch.distributed as dist
+    from exllamav2.dflash_drafter import (_dtp_plan_ring_batch, _dtp_layers_batch,
+                                          _dtp_head_batch, _rmsnorm)
+    st = ctx["dflash_tp"]
+    dev = ctx["device"]
+    B = len(rows)
+    q_len = window + 1
+    with torch.inference_mode(False):
+        _dtp_plan_ring_batch(st, rows, pos_list, q_len)
+        x = torch.empty(B, q_len, st["C"]["H"], dtype=torch.half, device=dev)
+        dist.broadcast(x, src=0, group=st["group"])
+        x = _dtp_layers_batch(st, x, rows, pos_list, q_len)
+        x = _rmsnorm(x, st["final_norm"], st["C"]["eps"])
+        _dtp_head_batch(st, x)
+    return None
+
+
+def _worker_dflash_tp_feed_batch(ctx, rows, p0_list, counts):
+    """Recv the concatenated accepted-prefix aux broadcast and feed every row's
+    head-local KV shard in one pass; per-row ctx_len/ring_hi bookkeeping."""
+    import torch.distributed as dist
+    from exllamav2.dflash_drafter import _dtp_feed_chunk_batch
+    st = ctx["dflash_tp"]
+    dev = ctx["device"]
+    total = sum(counts)
+    feat = st["C"]["aux_feat"]
+    with torch.inference_mode(False):
+        aux = torch.empty(total, feat, dtype=torch.half, device=dev)
+        dist.broadcast(aux, src=0, group=st["group"])
+        _dtp_feed_chunk_batch(st, aux, rows, p0_list, counts)
+    for r, p0, n in zip(rows, p0_list, counts):
+        st["ctx_len"][r] = p0 + n
+        st["ring_hi"][r] = max(st["ring_hi"][r], p0 + n)
     return None
 
 
@@ -3281,6 +3329,16 @@ class TPProcessGroup:
     def fanout_dflash_tp_feed(self, row, p0, rows):
         for device, w in sorted(self.workers.items()):
             w.send("dflash-tp-feed", (row, p0, rows))
+
+    @_fanout_drain
+    def fanout_dflash_tp_draft_batch(self, rows, anchors, pos_list, window):
+        for device, w in sorted(self.workers.items()):
+            w.send("dflash-tp-draft-batch", (rows, anchors, pos_list, window))
+
+    @_fanout_drain
+    def fanout_dflash_tp_feed_batch(self, rows, p0_list, counts):
+        for device, w in sorted(self.workers.items()):
+            w.send("dflash-tp-feed-batch", (rows, p0_list, counts))
 
     @_fanout_drain
     def fanout_dflash_tp_clone(self, src, dst, n):

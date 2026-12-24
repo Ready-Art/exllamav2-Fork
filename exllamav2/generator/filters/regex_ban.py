@@ -451,19 +451,24 @@ def _ops_to_regex(seq):
             else:
                 return None
         elif op == sre_parse.IN:
-            if any(o == sre_parse.NEGATE for o, _ in av):
-                return None
+            neg = any(o == sre_parse.NEGATE for o, _ in av)
             parts = []
             for o2, a2 in av:
+                if o2 == sre_parse.NEGATE:
+                    continue
                 if o2 == sre_parse.LITERAL:
                     parts.append(re.escape(chr(a2)))
                 elif o2 == sre_parse.RANGE:
                     parts.append(re.escape(chr(a2[0])) + "-" + re.escape(chr(a2[1])))
                 elif o2 == sre_parse.CATEGORY and a2 == sre_parse.CATEGORY_SPACE:
                     parts.append(r"\s")
+                elif o2 == sre_parse.CATEGORY and a2 == sre_parse.CATEGORY_WORD:
+                    parts.append(r"\w")
+                elif o2 == sre_parse.CATEGORY and a2 == sre_parse.CATEGORY_DIGIT:
+                    parts.append(r"\d")
                 else:
                     return None
-            out.append("[" + "".join(parts) + "]")
+            out.append("[^" + "".join(parts) + "]" if neg else "[" + "".join(parts) + "]")
         elif op == sre_parse.ANY:
             out.append(".")
         elif op in (sre_parse.MAX_REPEAT, sre_parse.MIN_REPEAT):
@@ -512,6 +517,154 @@ def _ops_to_regex(seq):
         else:
             return None
     return "".join(out)
+
+
+_WORD_RUN = re.compile(r"\w+$")
+
+
+def _ending_cover(seq):
+    """Literal runs (len>=2) every match of seq must contain at least one of:
+    the union of the covers of its MANDATORY elements. Optional (lo=0) repeats
+    and zero-width assertions contribute nothing; a BRANCH contributes the
+    union of its branch covers only when EVERY branch has a non-empty cover
+    (an uncovered branch could complete without any covered literal). Empty
+    result = no sound candidate restriction."""
+    cover = set()
+    cur = []
+
+    def flush():
+        if len(cur) >= 2:
+            cover.add("".join(cur))
+        cur.clear()
+
+    for op, av in seq:
+        if op == sre_parse.LITERAL:
+            cur.append(chr(av))
+            continue
+        flush()
+        if op == sre_parse.SUBPATTERN:
+            cover |= _ending_cover(av[-1])
+        elif op in (sre_parse.MAX_REPEAT, sre_parse.MIN_REPEAT,
+                    getattr(sre_parse, "POSSESSIVE_REPEAT", sre_parse.MAX_REPEAT)):
+            if av[0] >= 1:
+                cover |= _ending_cover(av[2])
+        elif op == sre_parse.BRANCH:
+            cs = [_ending_cover(br) for br in av[1]]
+            if all(cs):
+                cover |= set().union(*cs)
+    flush()
+    return cover
+
+
+def _tail_fast(pattern_str):
+    """Continuation fast path for req-empty ordered patterns whose tail after
+    the last spine literal is: negative lookaheads* + one char-class loop +
+    a mandatory literal ending (every branch covered). Returns a dict
+    (cont, forbidden, excluded, ending, spine_last) or None.
+
+    Soundness: a live start's tail text r is clean (no loop-excluded char, no
+    forbidden verb -- re-checked per mask below); the loop is memoryless, so
+    whether a token completes the pattern depends on r only through its
+    trailing word-char run (the only context a cross-boundary verb/trigger
+    join can see). Testing cont on frag+token with end > len(frag) is then
+    exactly the full-pattern completion test, at token-length cost instead of
+    clause-length cost. Completions split across the boundary are covered by
+    the join (the trigger forms inside frag+token) and the split-candidate set.
+    """
+    try:
+        tree = _parse(pattern_str)
+    except Exception:
+        return None
+
+    def spine_literals(seq):
+        idx = []
+        for i, (op, av) in enumerate(seq):
+            if op == sre_parse.LITERAL:
+                idx.append(i)
+            elif op == sre_parse.SUBPATTERN:
+                if spine_literals(av[-1]):
+                    idx.append(i)
+            elif op in (sre_parse.MAX_REPEAT, sre_parse.MIN_REPEAT) and av[0] >= 1:
+                if spine_literals(av[2]):
+                    idx.append(i)
+        return idx
+
+    idxs = spine_literals(tree)
+    if not idxs:
+        return None
+    last = idxs[-1]
+    # last merged spine literal run (the anchor the tail text is measured from)
+    run = []
+    for op, av in tree[:last + 1]:
+        if op == sre_parse.LITERAL:
+            run.append(chr(av))
+        else:
+            run = []
+    spine_last = "".join(run)
+    if not spine_last:
+        return None
+    tail = tree[last + 1:]
+    forbidden = []
+    i = 0
+    while i < len(tail) and tail[i][0] == sre_parse.ASSERT_NOT and tail[i][1][0] > 0:
+        s = _ops_to_regex(tail[i][1][1])
+        if s is None:
+            return None
+        try:
+            forbidden.append(_re_partial.compile(s, _FLAGS))
+        except Exception:
+            return None
+        i += 1
+    if i >= len(tail):
+        return None
+    op, av = tail[i]
+    if op not in (sre_parse.MAX_REPEAT, sre_parse.MIN_REPEAT):
+        return None
+    lo, hi, body = av
+    if lo > 1 or len(body) != 1:
+        return None
+    bop, bav = body[0]
+    excluded = None
+    if bop == sre_parse.IN and any(o == sre_parse.NEGATE for o, _ in bav):
+        parts = []
+        for o2, a2 in bav:
+            if o2 == sre_parse.NEGATE:
+                continue
+            if o2 == sre_parse.LITERAL:
+                parts.append(re.escape(chr(a2)))
+            elif o2 == sre_parse.RANGE:
+                parts.append(re.escape(chr(a2[0])) + "-" + re.escape(chr(a2[1])))
+            elif o2 == sre_parse.CATEGORY and a2 == sre_parse.CATEGORY_SPACE:
+                parts.append(r"\s")
+            else:
+                return None
+        try:
+            excluded = _re_partial.compile("[" + "".join(parts) + "]", _FLAGS)
+        except Exception:
+            return None
+    elif bop != sre_parse.ANY:
+        return None
+    ending = tail[i + 1:]
+    cover = _ending_cover(ending)
+    if not cover:
+        return None
+    s = _ops_to_regex(tail)
+    if not s:
+        return None
+    try:
+        cont = _re_partial.compile(s, _FLAGS)
+    except Exception:
+        return None
+    es = _ops_to_regex(ending)
+    if not es:
+        return None
+    try:
+        trigger = _re_partial.compile(es, _FLAGS)
+    except Exception:
+        return None
+    return {"cont": cont, "forbidden": forbidden, "excluded": excluded,
+            "trigger": trigger, "ending": sorted(cover),
+            "spine_last": spine_last.lower()}
 
 
 def _tail_regex(pattern_str):
@@ -618,6 +771,9 @@ class _Engine:
         self.prefix_span = []
         self.split_prefixes = []  # proper prefixes of all literals (tail-split)
         self.all_missing_idx = []  # tokens containing EVERY required literal
+        self.fast = []            # req-empty continuation fast path (or None)
+        self.ending_idx = []      # tokens containing a mandatory ending literal
+        self._tail_cache = {}     # (pi, tail_text, token) -> completion decision
         # tokens whose text can contain a FULL match starting at some internal
         # offset. Boundary context (\b, ^, lookbehind) depends on the tail, so
         # these are candidates tested in context at mask time, NOT unconditional
@@ -683,6 +839,12 @@ class _Engine:
             self.prefix_span.append(ps)
             self.split_prefixes.append(tuple(
                 l[:k].lower() for l in runs for k in range(1, len(l))))
+            fast = None
+            if not req and ordered and self.tail_re[-1] is None:
+                fast = _tail_fast(p)
+                if fast is not None:
+                    self.tail_re[-1] = fast["cont"]
+            self.fast.append(fast)
         self.window = min(_WINDOW_CAP, max(spans, default=64)) + 32
 
         # internal-match candidates (see class comment). Offset 0 is
@@ -736,6 +898,12 @@ class _Engine:
             for l in runs:
                 idx.update(self.containing(l))
             self.literal_any_idx.append(frozenset(idx))
+        for fast in self.fast:
+            idx = set()
+            if fast is not None:
+                for l in fast["ending"]:
+                    idx.update(self.containing(l))
+            self.ending_idx.append(frozenset(idx))
         for req in self.required:
             idx = None
             for l in req:
@@ -1114,6 +1282,38 @@ class RegexBanFilter(ExLlamaV2Filter):
         req = eng.required[pi]
         T = eng.tail_re[pi]
         r = None
+        fast = eng.fast[pi]
+        if fast is not None:
+            # Continuation fast path (req-empty ordered loop+ending patterns,
+            # e.g. the body-language comma splice): cleanliness re-check on the
+            # tail text, then token-length completion tests on the trailing
+            # word fragment instead of clause-length full-pattern tests over
+            # ~the whole vocab (the 200k-test explosion).
+            idx = qfold.find(fast["spine_last"])
+            if idx >= 0:
+                r = q[idx + len(fast["spine_last"]):]
+                if fast["excluded"] is not None and fast["excluded"].search(r):
+                    self._dead[pi].add(s)
+                    return set(), set(), set(), r
+                for fr in fast["forbidden"]:
+                    # ANCHORED at the comma (position 0 of r): a negative
+                    # lookahead fails iff its body matches right there. .match
+                    # replicates that; .search would over-match a quote/verb
+                    # appearing mid-clause (e.g. the apostrophe in "it's").
+                    if fr.match(r):
+                        self._dead[pi].add(s)
+                        return set(), set(), set(), r
+                if fast["trigger"].search(r):
+                    # The leftmost match already completes inside q (r is
+                    # loop-clean and lookahead-clean here): comp.match(q+token)
+                    # keeps ending at that in-q trigger (end <= qlen), so no
+                    # appended token can ever ban from this start again.
+                    self._dead[pi].add(s)
+                    return set(), set(), set(), r
+                mfrag = _WORD_RUN.search(r)
+                frag = mfrag.group(0) if mfrag else ""
+                return set(), split, set(eng.ending_idx[pi]), frag
+            # spine literal not in q yet (pending birth) -> legacy fallback
         if T is not None and req and eng.ordered[pi]:
             # structural continuation: probe the SMALL tail automaton on the
             # suffix after the last required literal (the full-pattern probe
@@ -1289,9 +1489,17 @@ class RegexBanFilter(ExLlamaV2Filter):
                 if exact_tail:
                     T = eng.tail_re[pi]
                     rlen = len(r)
+                    tcache = eng._tail_cache
                     for i in exact_tail:
-                        m = T.match(r + eng.texts[i])
-                        if m is not None and m.end() > rlen:
+                        key = (pi, r, i)
+                        hit = tcache.get(key)
+                        if hit is None:
+                            m = T.match(r + eng.texts[i])
+                            hit = m is not None and m.end() > rlen
+                            if len(tcache) > 200000:
+                                tcache.clear()
+                            tcache[key] = hit
+                        if hit:
                             banned.add(i)
         out = (tuple(sorted(banned)), tuple(sorted(chars)))
         self._ban_cache = (self._version, out)
