@@ -2464,6 +2464,12 @@ def _dtp_mm(st, x, w, f32=False):
     for i in range(0, n, blk):
         j = min(i + blk, n)
         wb = deq(q[i:j], s[i:j], g)
+        # A dequant shape mismatch here would otherwise surface as an
+        # illegal memory access downstream (the 12k-token TP feed crash,
+        # repro_tp_feed_blocking.log). Fail loudly at the source instead.
+        assert wb.shape == (j - i, shp[-1]), \
+            f"_dtp_mm dequant shape {tuple(wb.shape)} != {(j - i, shp[-1])} " \
+            f"(q rows {j - i}, K {shp[-1]}, bits {bits}, group {g})"
         out[:, i:j] = xf @ wb.t()
         del wb
     return out.view(*shp[:-1], n)
@@ -2534,6 +2540,8 @@ def _dtp_deq_cache_on(st):
 def _dtp_kv_quant_store(st, li, k, v, p0, rows):
     r = st["cur_row"]
     ring = st["C"]["ring"]
+    assert k.shape[0] == rows and v.shape[0] == rows, \
+        f"_dtp_kv_quant_store row mismatch: k {tuple(k.shape)} v {tuple(v.shape)} rows {rows}"
     ks = k.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
     vs = v.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
     kq = torch.round(k / ks).clamp_(-127, 127).to(torch.int8)

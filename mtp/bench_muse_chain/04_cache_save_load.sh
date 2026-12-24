@@ -42,7 +42,17 @@ start_server() {
   done
   echo "FAIL: server ($1) did not come up"; return 1
 }
-stop_server() { pkill -f "[m]ain.py" || true; sleep 8; }
+stop_server() {
+  pkill -f "[m]ain.py" || true
+  # TP workers outlive the master on graceful shutdown; wait until :5000
+  # is actually free or the next server falls back to :5001 and the
+  # continuation request hits the wrong (dying) process.
+  for i in $(seq 1 30); do
+    curl -s -m 2 http://127.0.0.1:5000/v1/models >/dev/null 2>&1 || { echo "port 5000 free"; return 0; }
+    sleep 5
+  done
+  echo "WARN: :5000 still bound after 150s"; return 1
+}
 
 start_server first || exit 1
 echo "--- reply 1 (12k prompt) ---"

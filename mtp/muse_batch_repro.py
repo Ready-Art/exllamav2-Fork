@@ -60,6 +60,12 @@ def main():
     n = ids.shape[-1]
 
     settings = ExLlamaV2Sampler.Settings()
+    if os.environ.get("DFLASH_SEED"):
+        import random as _random
+        _seed = int(os.environ["DFLASH_SEED"])
+        settings.seed = _seed
+        torch.manual_seed(_seed)
+        _random.seed(_seed)
     settings.temperature = float(os.environ.get("DFLASH_TEMP", "0.7"))
     settings.top_p = float(os.environ.get("DFLASH_TOP_P", "0.9"))
     settings.top_k = int(os.environ.get("DFLASH_TOP_K", "64"))
