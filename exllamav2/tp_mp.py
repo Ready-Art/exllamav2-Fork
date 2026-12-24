@@ -3053,7 +3053,11 @@ class TPProcessGroup:
         # latter allocated max_batch x full-depth KV and OOMed the master at B>1
         # (max_seq_len defaults to cache_size when unset, so B=4 tried ~25 GB).
         _draft_depth = min(self.max_seq_len, self.cache_tokens // self.max_batch)
-        drafter.alloc_kv(_draft_depth, max_batch=self.max_batch)
+        # Rope tables must cover the full target max_seq_len: feed positions
+        # are absolute, so a table sized to the depth bound reads OOB once
+        # a prompt crosses cache_tokens // max_batch (12k-token crash).
+        drafter.alloc_kv(_draft_depth, max_batch=self.max_batch,
+                         rope_maxpos=self.max_seq_len)
         self._mtp_kv = None   # DFlash keeps no MTP gather shadow
         # TP-sharded drafter (EXL2_DFLASH_TP=1, opt-in): shard weights + KV across the
         # ranks, drop the borrowed head (reuse target vocab shards). No-op when disabled

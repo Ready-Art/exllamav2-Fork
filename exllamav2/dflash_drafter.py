@@ -767,8 +767,16 @@ class DFlashDrafter:
 
     # ------------------------------------------------------------------ KV cache / rope
 
-    def alloc_kv(self, max_seq_len: int, max_batch: int = 1):
+    def alloc_kv(self, max_seq_len: int, max_batch: int = 1,
+                 rope_maxpos: int | None = None):
         """Allocate the position-indexed draft KV cache (all layers, full depth).
+
+        ``rope_maxpos`` (default: ``max_seq_len``) sizes the RoPE tables
+        independently of the KV depth bound. Callers that bound the per-row
+        KV depth by the cache share (``cache_tokens // max_batch``) must
+        still pass the full target ``max_seq_len`` here: feed positions are
+        absolute, and a table sized to the depth bound reads OOB once a
+        prompt crosses it (12k-token TP feed crash, 2026-12-23)."""
 
         Like vLLM's DFlash KV spec, the sliding layers keep FULL-depth context
         (the window is applied at attention time, not by eviction): a context
@@ -823,7 +831,7 @@ class DFlashDrafter:
             # (1, 1, maxpos, hd) fp16 -- the ext_c.rope_ table contract. Positions
             # are ABSOLUTE even with the ring KV (the ring only limits stored
             # context), so the table must cover max_seq_len, not the ring depth.
-            maxpos = max(max_seq_len, depth) + self.block_size + _PAGE
+            maxpos = max(rope_maxpos or max_seq_len, depth) + self.block_size + _PAGE
             inv_freq = 1.0 / (self.rope_theta ** (
                 torch.arange(0, hd, 2, device = self.dev).float() / hd))
             t = torch.arange(maxpos, device = self.dev, dtype = torch.float32)
@@ -2094,6 +2102,8 @@ class DFlashDrafter:
         rows = aux.shape[0]
         if rows == 0:
             return
+        assert p0 + rows <= self._rope_maxpos, \
+            f"DFlash TP feed {p0}+{rows} exceeds RoPE table {self._rope_maxpos}"
         assert p0 <= self._ctx_len[self._cur_row], "DFlash TP context hole"
         aux = aux.to(self.dev, dtype=torch.half)
         self._tp_pg.fanout_dflash_tp_feed(self._cur_row, p0, rows)
@@ -2227,6 +2237,8 @@ def _dflash_tp_cfg(d, world):
         "selector_top_k": d.selector_top_k, "world": world,
         "nq_loc": d.num_q_heads // world, "nkv_loc": d.num_kv_heads // world,
         "max_batch": d.max_batch, "depth": d.depth,
+        # RoPE table bound (set by alloc_kv; feed positions are absolute).
+        "rope_maxpos": d._rope_maxpos,
     }
 
 
@@ -2483,6 +2495,8 @@ def _dtp_ar(x, group):
 
 def _dtp_rope(st, x, pos, num_heads):
     rows = x.shape[1]
+    assert pos + rows <= st["C"]["rope_maxpos"], \
+        f"DFlash TP RoPE position {pos}+{rows} exceeds table {st['C']['rope_maxpos']}"
     ext_c.rope_(x.view(1, rows * num_heads, st["C"]["hd"]),
                 st["sin"], st["cos"], pos, num_heads, st["C"]["hd"], none_tensor, True)
 
