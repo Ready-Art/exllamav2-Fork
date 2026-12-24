@@ -839,7 +839,10 @@ class ExLlamaV2DSAAttention(ExLlamaV2Module):
         ctx = self.model.tp_context
         if not ctx.graph_mode and B == 1:
             ctx.set_pos(past_len)
-        pos = ctx.pos_tp.get(self.device_idx, ctx.pos)
+        # pos_tp is a persistent max_batch-wide buffer; a scalar (B=1) forward on a
+        # multi-batch cache must take only its own row's position, else view(B,1,1)
+        # fails on the full-batch size ("shape '[1,1,1]' invalid for input of size 2").
+        pos = ctx.pos_tp.get(self.device_idx, ctx.pos)[:B]
         pos64 = pos.to(torch.long)
         li = self.layer_idx
         S = min(self.topk, cache.idx_k_states[li].shape[1])
