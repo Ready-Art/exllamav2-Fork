@@ -2666,10 +2666,15 @@ class ExLlamaV2:
                 # a 2-tuple crashed every eager fallback (e.g. verify-graph
                 # capture OOM) with "too many values to unpack (expected 2)".
                 lg, _st, ax = r
-                aux_rows.append(ax)
+                # row_aux is a VIEW of the shared grow-only _dflash_aux_staging
+                # buffer; the next row's forward overwrites it. Clone so each
+                # batch row keeps its OWN aux (else cat returns the LAST row's
+                # aux for every row -> drafter fed the wrong row's context).
+                aux_rows.append(ax.clone() if ax is not None else None)
             elif return_row_states or return_last_state:
                 lg, st = r
-                state_rows.append(st)
+                # Same shared-staging view hazard as aux (_mtp_state_staging).
+                state_rows.append(st.clone() if st is not None else None)
             else:
                 lg = r
             logits_rows.append(lg)
