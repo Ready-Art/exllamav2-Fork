@@ -797,6 +797,7 @@ class _Engine:
         self.ending_idx = []      # tokens containing a mandatory ending literal
         self._tail_cache = {}     # (pi, tail_text, token) -> completion decision
         self._full_cache = {}     # (pi, full_tail_text, token) -> completion decision
+        self._tail_pass_cache = {}  # (pi, tail_text) -> frozenset of completing tokens
         # tokens whose text can contain a FULL match starting at some internal
         # offset. Boundary context (\b, ^, lookbehind) depends on the tail, so
         # these are candidates tested in context at mask time, NOT unconditional
@@ -809,6 +810,7 @@ class _Engine:
         self._fc_tensors = {}
         self._missing_cand_cache = {}
         self._detour_cache = {}
+        self._sig_pass_cache = {}
         self._exact_test_warned = False
 
         texts, folded = self._build_text_table(tokenizer)
@@ -1262,6 +1264,43 @@ class RegexBanFilter(ExLlamaV2Filter):
         eng._detour_cache[pi] = frozenset(cand)
         return eng._detour_cache[pi]
 
+    def _sig_pass_set(self, pi, sigs):
+        """Ids whose folded text passes the mandatory-continuation signature
+        prefilter (any sig matches). Pattern-level (start-independent) -> the
+        per-start/per-token fallback prefilter becomes a set intersection
+        instead of re-running len(sigs) regex searches per candidate per token
+        (the unordered-pattern lazy-loop fallback was ~12M searches/probe)."""
+        eng = self.engine
+        cached = eng._sig_pass_cache.get(pi)
+        if cached is not None:
+            return cached
+        passing = frozenset(
+            i for i, f in enumerate(eng.folded)
+            if any(sg.search(f) for sg in sigs))
+        eng._sig_pass_cache[pi] = passing
+        return passing
+
+    def _tail_pass_set(self, pi, r, ids):
+        """Subset of ``ids`` whose text completes the structural tail automaton
+        from tail text ``r`` (match extends past r). Depends only on (pi, r, id)
+        -- start-independent -- so cache the WHOLE completion set per (pi, r).
+        Word-category tails probe every first char, so a single live start can
+        carry ~100k exact_tail candidates; testing them per token thrashed the
+        bounded (pi, r, id) cache (200k cap) at a ~6% hit rate. One pass per
+        (pi, r) replaces ~millions of per-token tail regex tests."""
+        eng = self.engine
+        key = (pi, r)
+        cached = eng._tail_pass_cache.get(key)
+        if cached is not None:
+            return cached
+        T = eng.tail_re[pi]
+        rlen = len(r)
+        passing = frozenset(
+            i for i in ids
+            if (m := T.match(r + eng.texts[i])) is not None and m.end() > rlen)
+        eng._tail_pass_cache[key] = passing
+        return passing
+
     def _candidates_for_start(self, pi, s, cache):
         """(banned_classes, exact_full, exact_tail, r): supersets of the tokens
         completing pattern pi's partial match at absolute offset s. exact_full
@@ -1424,8 +1463,7 @@ class RegexBanFilter(ExLlamaV2Filter):
             keys = (req[-1:] if eng.ordered[pi] else req) + eng.tail_runs[pi]
             sigs = [eng.sig_map[pi][l] for l in keys if l in eng.sig_map[pi]]
             if sigs:
-                exact = {i for i in exact
-                         if any(sg.search(eng.folded[i]) for sg in sigs)}
+                exact &= self._sig_pass_set(pi, sigs)
         return banned_chars, exact | split, set(), None
 
     def ban_spec(self):
@@ -1526,20 +1564,7 @@ class RegexBanFilter(ExLlamaV2Filter):
                     if hit:
                         banned.add(i)
                 if exact_tail:
-                    T = eng.tail_re[pi]
-                    rlen = len(r)
-                    tcache = eng._tail_cache
-                    for i in exact_tail:
-                        key = (pi, r, i)
-                        hit = tcache.get(key)
-                        if hit is None:
-                            m = T.match(r + eng.texts[i])
-                            hit = m is not None and m.end() > rlen
-                            if len(tcache) > 200000:
-                                tcache.clear()
-                            tcache[key] = hit
-                        if hit:
-                            banned.add(i)
+                    banned.update(self._tail_pass_set(pi, r, exact_tail))
         out = (tuple(sorted(banned)), tuple(sorted(chars)))
         self._ban_cache = (self._version, out)
         return out
