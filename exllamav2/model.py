@@ -2195,7 +2195,7 @@ class ExLlamaV2:
                   f"state={state_mode} capture={runner is None}", flush=True)
 
         def _rd_print(tag):
-            if not _BATCH_RESDUMP or seq_len != 1 or ctx.rank not in (None, 0):
+            if not _BATCH_RESDUMP or seq_len > 32 or ctx.rank not in (None, 0):
                 return
             _refs = getattr(runner, "resdump_refs", None)
             if not _refs:
@@ -3097,7 +3097,7 @@ class ExLlamaV2:
                           f"rms={_xf.pow(2).mean().sqrt().item():.5f} "
                           f"sum={_xf.sum().item():.3f}", flush=True)
 
-                if _BATCH_RESDUMP and seq_len == 1 \
+                if _BATCH_RESDUMP and seq_len <= 32 \
                         and getattr(cache, "_row", 0) == _BATCH_RESDUMP_ROW \
                         and getattr(self.tp_context, "rank", None) in (None, 0):
                     _resdump_line("eager", batch_size, 0, past_len, idx,

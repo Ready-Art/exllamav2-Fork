@@ -1711,6 +1711,11 @@ class MTPMPBatchDriver:
         _i8p = bool((pg._mtp_kv or {}).get("i8p"))
         r0 = rows[0]
         if _xcd_on:
+            # Rewind BEFORE the solo re-run: forward_state_row computes at the row's
+            # CURRENT seq_len, which the verify/accept already advanced past pos[0].
+            # Without this the solo verifies at pos[0]+W+1 against the batch at pos[0]
+            # (different KV prefix) and the diff is a position artifact, not compute.
+            pg.mtp_set_seq_len_row(r0, pos[0])
             _vl_solo, _st_solo, _aux_solo = pg.forward_state_row(
                 r0, vids[0:1], last_id_only=False, return_row_aux=True)
             pg.mtp_set_seq_len_row(r0, pos[0])
