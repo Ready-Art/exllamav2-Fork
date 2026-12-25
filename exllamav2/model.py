@@ -2176,7 +2176,24 @@ class ExLlamaV2:
         if runner is not None:
             _kv = _max_past + seq_len
             _cap_kv = getattr(runner, "capture_kv", 0)
-            if _kv > _cap_kv + TP_GRAPH_KV_ENVELOPE or _kv < _cap_kv - TP_GRAPH_KV_ENVELOPE:
+            # BUG 117 (B>1 restore-rewind): the max-only envelope masks a single row's
+            # large kv REWIND (prompt-cache boundary/cold restore) while concurrent rows
+            # keep the batch max high -- the restored row replays a launch baked at the
+            # wrong per-row kv geometry and attends stale context (copy/paste). Add a
+            # per-row REWIND-ONLY trigger: recapture when any active row's kv falls far
+            # below its capture kv (a row new to the family references the capture max).
+            # Growth stays on the max trigger above, so normal decode never thrashes
+            # per-row recaptures (the mid-gen recapture loop that sank the first attempt).
+            _rewind = False
+            _cap_rows = getattr(runner, "capture_kv_rows", None)
+            if _cap_rows:
+                _cur_pos = _pos_list if _batched else [past_len]
+                for _b, _r in enumerate(_rmap):
+                    _ck = _cap_rows.get(_r, _cap_kv)
+                    if _cur_pos[_b] + seq_len < _ck - TP_GRAPH_KV_ENVELOPE:
+                        _rewind = True
+                        break
+            if _rewind or _kv > _cap_kv + TP_GRAPH_KV_ENVELOPE or _kv < _cap_kv - TP_GRAPH_KV_ENVELOPE:
                 # Context-regime change for THIS shape: recapture only its (B, q_len)
                 # family at the new length (graphs stay enabled). The old global clear
                 # thrashed under multi-batch -- concurrent jobs at different context
@@ -2186,7 +2203,7 @@ class ExLlamaV2:
                 # shape's launch is capture-baked at the wrong kv.
                 if os.environ.get("EXL2_GRAPHSTEP_DBG", "0") == "1":
                     print(f"[graphstep] RECAPTURE B={batch_size} ql={seq_len} "
-                          f"kv={_kv} cap_kv={_cap_kv} state={state_mode}", flush=True)
+                          f"kv={_kv} cap_kv={_cap_kv} rewind={_rewind} state={state_mode}", flush=True)
                 self._tp_graph_invalidate_shape(batch_size, seq_len)
                 runner = None
         if os.environ.get("EXL2_GRAPHSTEP_DBG", "0") == "1" and seq_len <= 32:
@@ -2435,6 +2452,11 @@ class ExLlamaV2:
             # BUG 117: remember the kv length this graph was captured at, so a later step far
             # outside this envelope recaptures instead of replaying an invalid baked launch.
             runner.capture_kv = _max_past + seq_len
+            # Per-row capture kv (cache-row identity) for the B>1 restore-rewind trigger.
+            runner.capture_kv_rows = {
+                _rmap[_b]: ((_pos_list[_b] if _batched else past_len) + seq_len)
+                for _b in range(batch_size)
+            }
             self.tp_graph.add(batch_size, seq_len, runner,
                               state = state_mode, last_id_only = last_id_only)
 
