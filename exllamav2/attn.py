@@ -3131,15 +3131,15 @@ class ExLlamaV2Attention(ExLlamaV2Module):
 
         batch_size, q_len, _ = hidden_states.size()
 
-        # Respect the caller's explicit past_len. The replicated TP dispatch
-        # (forward_tp_old) passes the ROW's position but hands us plain_cache =
+        # Decode (q_len==1): respect the caller's explicit past_len. The replicated TP
+        # dispatch (forward_tp_old) passes the ROW's position but hands us plain_cache =
         # cache._cache (the FULL cache, row view stripped); overriding past_len with
-        # plain_cache.current_seq_len would RoPE at the full-cache scalar position
-        # while the KV write uses attn_params.past_len (the row position) -> K rotated
-        # at the wrong position -> B=1 eager decode degeneration. Graph mode is immune
-        # (RoPE + write both read device pos_tp). Only fall back to the cache when the
-        # caller passed nothing.
-        if past_len is None:
+        # plain_cache.current_seq_len would RoPE at the full-cache scalar position while
+        # the KV write uses attn_params.past_len (the row position) -> K rotated at the
+        # wrong position -> B=1 eager decode degeneration. Graph mode is immune (RoPE +
+        # write both read device pos_tp). Prefill (q_len>1) keeps the cache override --
+        # its get_kv_state width relies on it.
+        if past_len is None or q_len > 1:
             past_len = 0 if cache is None else cache.current_seq_len
 
         # Project q, k, v
