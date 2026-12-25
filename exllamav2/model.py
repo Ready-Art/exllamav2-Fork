@@ -79,6 +79,30 @@ from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
 # writes wrong KV within the envelope window. Env-tunable (EXL2_TP_GRAPH_KV_ENVELOPE).
 TP_GRAPH_KV_ENVELOPE = int(os.environ.get("EXL2_TP_GRAPH_KV_ENVELOPE", "512"))
 
+# Opt-in B>1 corruption localizer (EXL2_BATCH_RESDUMP=1, default OFF): one line per
+# module boundary with batch row EXL2_BATCH_RESDUMP_ROW's residual stats, from the
+# graphed step (buffer refs recorded at capture, read after every replay) and from
+# the eager TP loop. Decode-sized steps only (q_len == 1). Diff the batched block
+# against a solo B=1 block at the SAME position to find the first diverging module.
+_BATCH_RESDUMP = os.environ.get("EXL2_BATCH_RESDUMP", "0") == "1"
+_BATCH_RESDUMP_ROW = int(os.environ.get("EXL2_BATCH_RESDUMP_ROW", "0"))
+
+
+def _resdump_line(tag, batch_size, row, pos, idx, name, x):
+    if not isinstance(x, torch.Tensor) or x.dim() < 2 or row >= x.shape[0]:
+        return
+    t = x[row].float()
+    if t.dim() > 1:
+        t = t[-1]
+    if t.numel() < 4:
+        return
+    rms = t.pow(2).mean().sqrt().item()
+    mx = t.abs().max().item()
+    h = t[:4].tolist()
+    print(f"[resdump {tag} B={batch_size} row={row} pos={pos}] {idx} {name} "
+          f"w={t.numel()} rms={rms:.6f} mx={mx:.6f} "
+          f"h={h[0]:.5f} {h[1]:.5f} {h[2]:.5f} {h[3]:.5f}", flush=True)
+
 
 def _torch_device(idx):
     if idx == -1: return "cpu"
@@ -2141,6 +2165,14 @@ class ExLlamaV2:
                 _wb_list if _batched else [getattr(cache, "window_beg", 0)],
                 _rmap, seq_len)
 
+        # EXL2_TP_GRAPHS=0 (or a permanent capture failure) must disable the BATCHED
+        # graph path too: forward_tp_batch calls _tp_graph_step directly, bypassing the
+        # scalar forward's can_capture gate. Without this the env-var A/B leaves the
+        # B>1 graphs captured and replaying, so "eager" comparisons are inert. Pool
+        # prep above still runs -- the per-row eager fallback needs the grown pages.
+        if not self.tp_graph.enabled or self.tp_graph.failed:
+            return None
+
         if runner is not None:
             _kv = _max_past + seq_len
             _cap_kv = getattr(runner, "capture_kv", 0)
@@ -2161,6 +2193,17 @@ class ExLlamaV2:
             print(f"[graphstep] B={batch_size} ql={seq_len} past={past_len} "
                   f"wb={getattr(cache, 'window_beg', 0)} rmap={_rmap} "
                   f"state={state_mode} capture={runner is None}", flush=True)
+
+        def _rd_print(tag):
+            if not _BATCH_RESDUMP or seq_len != 1 or ctx.rank not in (None, 0):
+                return
+            _refs = getattr(runner, "resdump_refs", None)
+            if not _refs:
+                return
+            _row = _BATCH_RESDUMP_ROW
+            _pos = _pos_list[_row] if _batched and _row < len(_pos_list) else past_len
+            for _i, _n, _x in _refs:
+                _resdump_line(tag, batch_size, _row, _pos, _i, _n, _x)
 
         def stage_inputs(input_buf):
             # Write every dynamic input on dev0's TP stream, ordered before the graph launch.
@@ -2226,11 +2269,18 @@ class ExLlamaV2:
                                        len(aux_taps) * self.config.hidden_size),
                                       dtype = _h0.dtype, device = ctx.device)
             out = {}
+            # EXL2_BATCH_RESDUMP: per-module residual buffer refs. In graph mode the
+            # module outputs are stable pool-owned buffers, so refs recorded at capture
+            # hold the CURRENT step's values when read after any later replay.
+            _rd_refs = []
 
             def step_fn():
                 # Start from the static embedded-input buffer; the embedding itself is host work
                 # and therefore outside the graph (see the note above).
                 x = input_buf
+                if _BATCH_RESDUMP:
+                    _rd_refs.clear()
+                    _rd_refs.append((0, "embedding", x))
                 # Sequence-parallel: the residual stream runs as this rank's hidden shard;
                 # slice the replicated embedding locally (no collective). Decode-sized
                 # steps keep the full width (decode_repl) -- no shard, no final gather.
@@ -2264,7 +2314,8 @@ class ExLlamaV2:
                     # (before module idx runs = after the tapped decoder layer's
                     # last module). The forward_chunk gate guarantees full width
                     # here (decode_repl).
-                    if state_mode == 3 and idx in aux_taps:
+                    if (state_mode == 3 and idx in aux_taps
+                            and os.environ.get("EXL2_DFLASH_AUX_OFF", "0") != "1"):
                         j = aux_taps.index(idx)
                         H = self.config.hidden_size
                         aux_buf[:, :, j * H : (j + 1) * H].copy_(x)
@@ -2280,6 +2331,8 @@ class ExLlamaV2:
                         past_len = past_len,
                         loras = _tp_loras,
                     )
+                    if _BATCH_RESDUMP:
+                        _rd_refs.append((idx, getattr(module, "key", type(module).__name__), x))
                 # Keep a reference to the logits so they are not freed; the graph writes into
                 # this buffer on every replay.
                 out["logits"] = x
@@ -2378,6 +2431,7 @@ class ExLlamaV2:
                 return None
             ctx.graph_mode = False
             runner.logits = out["logits"]
+            runner.resdump_refs = _rd_refs
             # BUG 117: remember the kv length this graph was captured at, so a later step far
             # outside this envelope recaptures instead of replaying an invalid baked launch.
             runner.capture_kv = _max_past + seq_len
@@ -2394,6 +2448,8 @@ class ExLlamaV2:
                     torch.cuda.set_stream(ctx.streams_dev[ctx.device])
                     try:
                         runner.replay()
+                        # On the TP stream: the reads must order after the graph launch.
+                        _rd_print("graph")
                     finally:
                         torch.cuda.set_stream(prev_stream)
             finally:
@@ -2454,6 +2510,8 @@ class ExLlamaV2:
                     # Replay while dev0's stream is still current: CUDAGraph.replay() launches on
                     # the torch current stream, and the graph's nodes were captured on this one.
                     runner.replay()
+                    # On the TP stream: the reads must order after the graph launch.
+                    _rd_print("graph")
                     if os.environ.get("EXL2_GRAPHSTEP_DBG", "0") == "1" and seq_len <= 32:
                         _kvl_bufs = getattr(ctx, "_int8_kvl", {})
                         _ts = [v[0] for (d, i, b, q), v in _kvl_bufs.items()
@@ -2583,6 +2641,13 @@ class ExLlamaV2:
         # Eager fallback: run each row through the verified scalar path on its persistent
         # row view. use_graphs=False keeps row-view captures out of the graph manager (a
         # row view is a different cache identity than the batched graphs' full cache).
+        # _tp_graph_step's _pool_prepare grew cache.seq_lens[r] to the write frontier
+        # (past+q_len) to size the page allocation. The graph path stages positions from
+        # the original pos_tp, but the scalar forward reads current_seq_len as the
+        # BEFORE-write past -- restore each active row's original position or the
+        # fallback writes/attends one q_len ahead into a stale slot (B>1 degeneration).
+        for b in range(B):
+            cache.seq_lens[row_map[b]] = seq_lens[b]
         logits_rows, state_rows, aux_rows = [], [], []
         for b in range(B):
             rv = cache.row_view(row_map[b])
@@ -3026,6 +3091,12 @@ class ExLlamaV2:
                     print(f"[res-trace] {idx} {getattr(module, 'key', type(module).__name__)} "
                           f"rms={_xf.pow(2).mean().sqrt().item():.5f} "
                           f"sum={_xf.sum().item():.3f}", flush=True)
+
+                if _BATCH_RESDUMP and seq_len == 1 \
+                        and getattr(cache, "_row", 0) == _BATCH_RESDUMP_ROW \
+                        and getattr(self.tp_context, "rank", None) in (None, 0):
+                    _resdump_line("eager", batch_size, 0, past_len, idx,
+                                  getattr(module, "key", type(module).__name__), x)
 
                 if preprocess_only and idx == self.last_kv_layer_idx:
                     x = None

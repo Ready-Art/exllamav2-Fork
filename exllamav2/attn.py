@@ -3217,6 +3217,10 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             # forward_torch and need the same contract. Offsets cases stay on the host
             # path (not graph-captured for replicated decode).
             _ctx = getattr(self.model, "tp_context", None)
+            if os.environ.get("EXL2_ROPE_DBG", "0") == "1" and getattr(self, "_tp_replicated", False) and self.layer_idx == 3:
+                _ptv = _ctx.pos_tp.get(self.device_idx) if _ctx else None
+                _rpv = _ctx.ring_pos_tp.get(self.device_idx) if _ctx else None
+                print(f"[ropedbg] L{self.layer_idx} gm={_ctx.graph_mode if _ctx else None} ql={q_len} past={past_len} pos_tp={int(_ptv[0]) if _ptv is not None else None} ring={int(_rpv[0]) if _rpv is not None else None} csl={cache.current_seq_len}", flush=True)
             if (_ctx is not None and _ctx.graph_mode
                     and getattr(self, "_tp_replicated", False)
                     and attn_params.position_offsets is None
