@@ -2230,11 +2230,25 @@ class DFlashDrafter:
         assert p0 + rows <= self._rope_maxpos, \
             f"DFlash TP feed {p0}+{rows} exceeds RoPE table {self._rope_maxpos}"
         assert p0 <= self._ctx_len[self._cur_row], "DFlash TP context hole"
-        aux = aux.to(self.dev, dtype=torch.half)
+        # Stage ONE chunk at a time, exactly as the non-TP feed_context does. aux is
+        # the whole prefill's taps (rows, n_features*hidden): 6 target layers x 6656
+        # hidden x fp16 = 78 KiB/row, so a ~100k prompt is 7.24 GiB. Moving it all to
+        # the master GPU at once OOMs there even though the draft KV ring only keeps
+        # ~2k positions. The persistent buffer bounds the transient to _CTX_CHUNK
+        # rows (~78 MiB) and keeps its address stable across chunks; copy_/broadcast/
+        # GEMM all serialize on the current stream (PGNCCL waits on it before each
+        # collective), so reusing it for the next chunk cannot race the previous one.
+        feat = aux.shape[-1]
+        nbuf = min(_CTX_CHUNK, rows)
+        buf = getattr(self, "_tp_feed_buf", None)
+        if buf is None or buf.shape[0] < nbuf or buf.shape[1] != feat:
+            buf = torch.empty((nbuf, feat), device=self.dev, dtype=torch.half)
+            self._tp_feed_buf = buf
         self._tp_pg.fanout_dflash_tp_feed(self._cur_row, p0, rows)
         for s in range(0, rows, _CTX_CHUNK):
             e = min(s + _CTX_CHUNK, rows)
-            chunk = aux[s:e].contiguous()
+            chunk = buf[: e - s]
+            chunk.copy_(aux[s:e], non_blocking=True)
             dist.broadcast(chunk, src=0, group=group)
             _dtp_feed_chunk(st, chunk, p0 + s, e - s)
         for rr in range(1, self._tp_world):

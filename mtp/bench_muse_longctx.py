@@ -106,6 +106,9 @@ def main():
               % (i, torch.cuda.memory_allocated(i) / 1024 ** 2,
                  torch.cuda.memory_reserved(i) / 1024 ** 2), flush=True)
     pg.close()
+    # Hard exit after results: skips interpreter-shutdown NCCL/CUDA static
+    # destructors that std::terminate once peers have exited (benign EXIT 134).
+    os._exit(0)
 
 
 if __name__ == "__main__":
