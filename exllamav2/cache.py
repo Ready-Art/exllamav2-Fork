@@ -3559,31 +3559,99 @@ class ExLlamaV2Cache_Paged(ExLlamaV2CacheBase):
 
     # ---------------------------------------------------------------- writes
 
+    def _page_run(self, arena: torch.Tensor, table: list, start: int, n: int):
+        """Split [start, start+n) into (head_take, lp0, npages, tail_take).
+
+        Returns None when the page table cannot cover the whole-page run, so the
+        caller falls back to the per-page loop (same behaviour as before)."""
+        page = self.page_size
+        head = min(page - start % page, n) if start % page else 0
+        npages = (n - head) // page
+        if npages:
+            lp0 = (start + head) // page
+            if lp0 + npages > len(table):
+                return None
+        else:
+            lp0 = 0
+        tail = n - head - npages * page
+        return head, lp0, npages, tail
+
     def _scatter_range(self, arena: torch.Tensor, table: list, start: int, n: int,
                        src: torch.Tensor):
         """Copy src[0, :n] (contiguous logical tokens) into arena pages via the
-        slot's page table. Page-granular chunks; tail partial page masked by n."""
+        slot's page table.
+
+        Batched: the whole-page run is ONE index_copy_ instead of one GPU copy per
+        page. The old per-page Python loop issued ceil(pos/128) launches per tensor
+        -- at 145k tokens ~59k for the full layers alone (~64k per pack across
+        layers/sides), which is what made a lineage save take 6-13 s on the
+        scheduler thread and stall every stream. Head/tail partial pages stay
+        single copies."""
+        if n <= 0:
+            return
         page = self.page_size
+        split = self._page_run(arena, table, start, n)
+        if split is None:
+            done = 0
+            while done < n:
+                lp = (start + done) // page
+                off = (start + done) % page
+                take = min(page - off, n - done)
+                arena[table[lp], off:off + take].copy_(src[0, done:done + take])
+                done += take
+            return
+        head, lp0, npages, tail = split
         done = 0
-        while done < n:
+        if head:
+            off = start % page
+            arena[table[start // page], off:off + head].copy_(src[0, :head])
+            done = head
+        if npages:
+            phys = torch.tensor(table[lp0:lp0 + npages], dtype=torch.long,
+                                device=arena.device)
+            rest = tuple(arena.shape[2:])
+            arena.index_copy_(
+                0, phys, src[0, done:done + npages * page].view(npages, page, *rest))
+            done += npages * page
+        if tail:
             lp = (start + done) // page
             off = (start + done) % page
-            take = min(page - off, n - done)
-            phys = table[lp]
-            arena[phys, off:off + take].copy_(src[0, done:done + take])
-            done += take
+            arena[table[lp], off:off + tail].copy_(src[0, done:done + tail])
 
     def _gather_range(self, arena: torch.Tensor, table: list, start: int, n: int,
                        dst: torch.Tensor):
+        """Inverse of _scatter_range; same batching (one index_select per run)."""
+        if n <= 0:
+            return
         page = self.page_size
+        split = self._page_run(arena, table, start, n)
+        if split is None:
+            done = 0
+            while done < n:
+                lp = (start + done) // page
+                off = (start + done) % page
+                take = min(page - off, n - done)
+                dst[0, done:done + take].copy_(arena[table[lp], off:off + take])
+                done += take
+            return
+        head, lp0, npages, tail = split
         done = 0
-        while done < n:
+        if head:
+            off = start % page
+            dst[0, :head].copy_(arena[table[start // page], off:off + head])
+            done = head
+        if npages:
+            phys = torch.tensor(table[lp0:lp0 + npages], dtype=torch.long,
+                                device=arena.device)
+            rest = tuple(arena.shape[2:])
+            torch.index_select(
+                arena, 0, phys,
+                out=dst[0, done:done + npages * page].view(npages, page, *rest))
+            done += npages * page
+        if tail:
             lp = (start + done) // page
             off = (start + done) % page
-            take = min(page - off, n - done)
-            phys = table[lp]
-            dst[0, done:done + take].copy_(arena[phys, off:off + take])
-            done += take
+            dst[0, done:done + tail].copy_(arena[table[lp], off:off + tail])
 
     def _q_scratch_for(self, i: int):
         """Bounded paired scratch row (both sides at their configured bits) for
