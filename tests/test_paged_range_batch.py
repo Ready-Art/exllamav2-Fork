@@ -131,5 +131,58 @@ class TestPagedRangeBatch(unittest.TestCase):
             self.scatter(b, short, 0, n, src)
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "cross-device staging needs a GPU")
+class TestPagedRangeCrossDevice(unittest.TestCase):
+    """index_copy_ / index_select(out=) require same-device operands, but the
+    per-page copy_ they replaced did H2D/D2H implicitly. The cold-restore path
+    (_restore_row_offload_paged) passes a HOST flat slice into a GPU arena, which
+    crashed rank 3 with 'source is on cpu ... wrapper_CUDA_index_copy_'. Both
+    helpers must stage across devices and stay byte-identical to the old loop."""
+
+    page = 128
+
+    def setUp(self):
+        self.stub = types.SimpleNamespace(page_size=self.page)
+        self.stub._page_run = types.MethodType(
+            ExLlamaV2Cache_Paged._page_run, self.stub)
+        self.scatter = types.MethodType(ExLlamaV2Cache_Paged._scatter_range, self.stub)
+        self.gather = types.MethodType(ExLlamaV2Cache_Paged._gather_range, self.stub)
+        self.dev = "cuda:0"
+
+    def test_scatter_host_src_into_device_arena(self):
+        npages, n, start = 40, 3000, 17
+        table = list(range(npages))
+        random.Random(3).shuffle(table)
+        src = torch.randint(-127, 127, (1, n, 2, 8), dtype=torch.int8)  # CPU
+        a = torch.zeros(npages, self.page, 2, 8, dtype=torch.int8, device=self.dev)
+        b = a.clone()
+        old_scatter(a, table, start, n, src, self.page)   # per-page H2D
+        self.scatter(b, table, start, n, src)             # staged + batched
+        self.assertTrue(torch.equal(a, b))
+
+    def test_gather_device_arena_into_host_dst(self):
+        npages, n, start = 40, 3000, 17
+        table = list(range(npages))
+        random.Random(5).shuffle(table)
+        arena = torch.randint(-127, 127, (npages, self.page, 2, 8),
+                              dtype=torch.int8, device=self.dev)
+        a = torch.zeros(1, n, 2, 8, dtype=torch.int8)     # CPU
+        b = a.clone()
+        old_gather(arena, table, start, n, a, self.page)  # per-page D2H
+        self.gather(arena, table, start, n, b)            # staged + batched
+        self.assertTrue(torch.equal(a, b))
+
+    def test_cross_device_roundtrip(self):
+        npages, n, start = 40, 3000, 17
+        table = list(range(npages))
+        random.Random(7).shuffle(table)
+        arena = torch.zeros(npages, self.page, 2, 8, dtype=torch.int8, device=self.dev)
+        src = torch.randint(-127, 127, (1, n, 2, 8), dtype=torch.int8)
+        self.scatter(arena, table, start, n, src)
+        out = torch.zeros_like(src)
+        self.gather(arena, table, start, n, out)
+        self.assertTrue(torch.equal(src, out))
+
+
 if __name__ == "__main__":
     unittest.main()

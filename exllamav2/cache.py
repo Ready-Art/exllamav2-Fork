@@ -3589,6 +3589,13 @@ class ExLlamaV2Cache_Paged(ExLlamaV2CacheBase):
         single copies."""
         if n <= 0:
             return
+        # index_copy_ requires same-device operands, but the per-page copy_ this
+        # replaced did H2D implicitly -- the cold-restore path
+        # (_restore_row_offload_paged) passes a HOST flat slice as src. Stage the
+        # whole range once: one transfer instead of one per page, and both the
+        # batched run and the fallback then see a device-local src.
+        if src.device != arena.device:
+            src = src.to(arena.device, non_blocking=True)
         page = self.page_size
         split = self._page_run(arena, table, start, n)
         if split is None:
@@ -3623,6 +3630,13 @@ class ExLlamaV2Cache_Paged(ExLlamaV2CacheBase):
         """Inverse of _scatter_range; same batching (one index_select per run)."""
         if n <= 0:
             return
+        # index_select(out=) requires the same device as its input, but the
+        # per-page copy_ this replaced did D2H implicitly. Gather into a
+        # device-local temp and copy back once at the end.
+        host_dst = None
+        if dst.device != arena.device:
+            host_dst = dst
+            dst = torch.empty(dst.shape, dtype=dst.dtype, device=arena.device)
         page = self.page_size
         split = self._page_run(arena, table, start, n)
         if split is None:
@@ -3633,25 +3647,27 @@ class ExLlamaV2Cache_Paged(ExLlamaV2CacheBase):
                 take = min(page - off, n - done)
                 dst[0, done:done + take].copy_(arena[table[lp], off:off + take])
                 done += take
-            return
-        head, lp0, npages, tail = split
-        done = 0
-        if head:
-            off = start % page
-            dst[0, :head].copy_(arena[table[start // page], off:off + head])
-            done = head
-        if npages:
-            phys = torch.tensor(table[lp0:lp0 + npages], dtype=torch.long,
-                                device=arena.device)
-            rest = tuple(arena.shape[2:])
-            torch.index_select(
-                arena, 0, phys,
-                out=dst[0, done:done + npages * page].view(npages, page, *rest))
-            done += npages * page
-        if tail:
-            lp = (start + done) // page
-            off = (start + done) % page
-            dst[0, done:done + tail].copy_(arena[table[lp], off:off + tail])
+        else:
+            head, lp0, npages, tail = split
+            done = 0
+            if head:
+                off = start % page
+                dst[0, :head].copy_(arena[table[start // page], off:off + head])
+                done = head
+            if npages:
+                phys = torch.tensor(table[lp0:lp0 + npages], dtype=torch.long,
+                                    device=arena.device)
+                rest = tuple(arena.shape[2:])
+                torch.index_select(
+                    arena, 0, phys,
+                    out=dst[0, done:done + npages * page].view(npages, page, *rest))
+                done += npages * page
+            if tail:
+                lp = (start + done) // page
+                off = (start + done) % page
+                dst[0, done:done + tail].copy_(arena[table[lp], off:off + tail])
+        if host_dst is not None:
+            host_dst.copy_(dst, non_blocking=True)
 
     def _q_scratch_for(self, i: int):
         """Bounded paired scratch row (both sides at their configured bits) for
