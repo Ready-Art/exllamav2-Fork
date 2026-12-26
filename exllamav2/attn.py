@@ -3355,6 +3355,19 @@ class ExLlamaV2Attention(ExLlamaV2Module):
             ao = ao * torch.sigmoid(attn_gate)
             attn_output = ao.reshape(batch_size, q_len, num_attention_heads * head_dim)
 
+        # Head-group-replicated TP (EXL2_TP_KV_GROUP): this rank attended only its own
+        # Q heads, so gather the head shards to the full attention width before the
+        # (full, replicated) o_proj. One allgather per layer buys back the world-fold
+        # redundant Q/K/V GEMMs and half the KV bytes. Same graph-safe _gather_nccl
+        # path the sharded TP o_proj uses (P2P small / NCCL large, row-keyed buffers).
+        if getattr(self, "_tp_kv_group", False):
+            _gathered = self.model.tp_context.allgather(
+                1,
+                [attn_output.reshape(batch_size * q_len, num_attention_heads * head_dim)],
+                BROADCAST_Q, BROADCAST_Q, dim = head_dim
+            )[0]
+            attn_output = _gathered.view(batch_size, q_len, -1)
+
         # Output projection
 
         attn_proj = self.o_proj.forward(attn_output, loras = loras)
@@ -3694,7 +3707,35 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         nkv = ki.shape[2]
         hd = self.head_dim
         depth = max_seq_len if page_table is not None else ki.shape[1]
-        hr = nq * q_len
+        _g = kv_i8_group(ks, hd, ki) if ks is not None else 0
+        _fa2_ok = (_g == 0 or _g % 16 == 0)
+        _legacy_i8 = (not window) and kv_pair_bits(i8pair, hd) == (8, 8)
+
+        # --- query-row padding to a compiled tensor-core NQ ---
+        # The FA2 verify kernel is templated on NQ=(nq/nkv)*q_len (hd128: 16/32/48).
+        # A head-group KV shard (EXL2_TP_KV_GROUP) gives nq/nkv=8, so W=2 -> NQ=24
+        # would fall back to the CUDA-core warp kernel (~35 GB/s effective), which
+        # dominates the round at long context. Appending duplicate query rows reaches
+        # the next compiled NQ while leaving every REAL row's causal frontier exactly
+        # unchanged: the kernel computes kv_len0 - ql + r + 1, so advancing kv_len0 by
+        # the same pad cancels out. Only the discarded tail rows read past the written
+        # frontier (the page tables carry +1 page of headroom for that lookup).
+        _ql, _qin, _kvl = q_len, q, kv_len_dev
+        if _legacy_i8 and _fa2_ok and nkv > 0 and nq % nkv == 0 \
+                and os.environ.get("EXL2_INT8_FA2", "1") != "0":
+            _ratio = nq // nkv
+            _nq_set = (16, 32) if hd == 512 else ((16, 32, 48) if hd == 128 else ())
+            if _nq_set and _ratio * q_len not in _nq_set:
+                for _cand in range(q_len + 1, q_len + 3):
+                    if _ratio * _cand in _nq_set:
+                        _ql = _cand
+                        break
+        if _ql != q_len:
+            _pad = _ql - q_len
+            _qin = torch.cat([q, q[:, -1:].expand(batch_size, _pad, nq, hd)], dim = 1)
+            _kvl = kv_len_dev + _pad
+
+        hr = nq * _ql
         # Fill-targeted flash-decoding splits (same contract as decode): size to
         # the query-row count hr so small-q windows fill the SMs. Flows to the
         # kvq warp kernel (int4/q6/int8/mixed) AND the int8 FA2/HMMA tensor-core
@@ -3716,18 +3757,18 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         # doesn't bind (pool mode passes the WHOLE SWA arena depth). A hd-blind
         # key hands the full layer the SWA layer's half-sized po/pl/o -> OOB
         # partial writes (illegal memory access) + invalid output view at capture.
-        b = bufs.get((dev, batch_size, q_len, nq, hd, splits))
+        b = bufs.get((dev, batch_size, _ql, nq, hd, splits))
         if b is None:
             # Persistent OUTPUT o (stable address) -- same BUG-121 contract as decode:
             # a fresh per-call o is freed after capture and its address recycled, so the
             # baked graph write corrupts live tensors on replay -> degeneration.
             b = (torch.empty(batch_size, splits, hr, hd, device = dev, dtype = torch.float32),
                  torch.empty(batch_size, splits, hr, 2, device = dev, dtype = torch.float32),
-                 torch.empty(batch_size, q_len, nq, hd, device = dev, dtype = torch.half))
-            bufs[(dev, batch_size, q_len, nq, hd, splits)] = b
+                 torch.empty(batch_size, _ql, nq, hd, device = dev, dtype = torch.half))
+            bufs[(dev, batch_size, _ql, nq, hd, splits)] = b
         po, pl, o = b
         _rm = row_map if row_map is not None else none_tensor
-        _qc = q.view(batch_size, q_len, nq, hd).contiguous()
+        _qc = _qin.view(batch_size, _ql, nq, hd).contiguous()
         # hd512 verify windows whose per-kv-head query count NQ=(nq/nkv)*q_len is 16
         # or 32 (Gemma-4 W=1/W=3) get a tensor-core kernel; else the warp kernel.
         #   EXL2_INT8_FA2=1 (default) -- FA2-style pipelined kernel: every warp does
@@ -3735,36 +3776,42 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         #     INT8 tiles, dequant in registers. Fixes the HMMA kernel's idle warps.
         #   EXL2_INT8_FA2=0 + EXL2_INT8_HMMA=1 -- the older HD-split HMMA kernel.
         #   both 0 -- the CUDA-core warp kernel.
-        _nq_rt = (nq // nkv) * q_len if nkv > 0 and nq % nkv == 0 else 0
+        _nq_rt = (nq // nkv) * _ql if nkv > 0 and nq % nkv == 0 else 0
         # hd512 (Gemma-4 W=1/W=3) and hd128 (Behemoth Mistral nq96/nkv8 group12,
         # W=3 -> NQ48) get the FA2 tensor-core kernel; hd128 previously had ONLY the
         # compute-bound warp kernel, making INT8 verify slow on the 128B model.
         _tc512 = hd == 512 and _nq_rt in (16, 32)
         _tc128 = hd == 128 and _nq_rt in (16, 32, 48)
         _tc = _tc512 or _tc128
-        # Per-group KV scales: FA2 dequantizes whole 16-dim k-steps with one scale,
-        # so it serves group_size 0 or a multiple of 16; the HMMA kernel is per-head
-        # only. Any other granularity falls to the warp kernel (per-lane group index).
-        _g = kv_i8_group(ks, hd, ki) if ks is not None else 0
-        _fa2_ok = (_g == 0 or _g % 16 == 0)
+        # _g / _fa2_ok / _legacy_i8 resolved above (the NQ padding needs them).
         # The tensor-core verify kernels are symmetric-INT8 only. Any other
-        # precision combination (q6, int4, mixed K/V) or a sliding-window ring
-        # takes the generic quantized warp kernel.
-        _legacy_i8 = (not window) and kv_pair_bits(i8pair, hd) == (8, 8)
+        # precision combination (q6, int4, mixed K/V, fp16) or a sliding-window ring
+        # takes the generic quantized warp kernel, which has no NQ constraint.
         _pt_v = page_table if page_table is not None else none_tensor
         if _legacy_i8 and _tc and _fa2_ok and os.environ.get("EXL2_INT8_FA2", "1") != "0":
-            ext_c.int8_attn_fa2(_qc, ki, vi, ks, vs, o, po, pl, kv_len_dev,
-                                batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm, _g,
+            ext_c.int8_attn_fa2(_qc, ki, vi, ks, vs, o, po, pl, _kvl,
+                                batch_size, _ql, nq, nkv, splits, self.scaling, hd, _rm, _g,
                                 _pt_v, pt_stride, max_seq_len)
         elif _legacy_i8 and _tc512 and _g == 0 and os.environ.get("EXL2_INT8_HMMA", "1") != "0":
-            ext_c.int8_attn_hmma(_qc, ki, vi, ks, vs, o, po, pl, kv_len_dev,
-                                 batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm,
+            ext_c.int8_attn_hmma(_qc, ki, vi, ks, vs, o, po, pl, _kvl,
+                                 batch_size, _ql, nq, nkv, splits, self.scaling, hd, _rm,
                                  _pt_v, pt_stride, max_seq_len)
         else:
-            kvq_attn(_qc, ki, vi, ks, vs, o, po, pl, kv_len_dev,
-                     batch_size, q_len, nq, nkv, splits, self.scaling, hd, _rm,
+            kvq_attn(_qc, ki, vi, ks, vs, o, po, pl, _kvl,
+                     batch_size, _ql, nq, nkv, splits, self.scaling, hd, _rm,
                      window = window,
                      page_table = page_table, pt_stride = pt_stride, max_seq_len = max_seq_len)
+        if _ql != q_len:
+            # Persistent slice-out buffer (stable address for graph replay) rather than
+            # a fresh reshape copy of the non-contiguous real-row view.
+            _ob = ctx.__dict__.setdefault("_int8_ver_pad_out", {})
+            _okey = (dev, batch_size, q_len, nq, hd)
+            _o = _ob.get(_okey)
+            if _o is None:
+                _o = torch.empty(batch_size, q_len, nq, hd, device = dev, dtype = torch.half)
+                _ob[_okey] = _o
+            _o.copy_(o[:, :q_len])
+            return _o.view(batch_size, q_len, nq * hd)
         return o.view(batch_size, q_len, nq * hd)
 
     def _attn_verify_split(self, q, k_cache, v_cache, q_len, dev):
@@ -4129,6 +4176,58 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         del w, full, temp_dq
         return shard
 
+    def _tp_load_rank_group(self, rank: int):
+        """
+        Head-group-replicated TP load (EXL2_TP_KV_GROUP=1, nkv < world).
+
+        Q/K/V are cut to this rank's head slice (one KV head, the Q heads of that
+        head's GQA group), while o_proj and the norms stay FULL: the local attention
+        output is allgathered to full width before o_proj, so no row-parallel q_perm
+        geometry or LoRA row slicing enters this path. That keeps the attention math
+        on the proven replicated paged kernels -- they read the module's head counts,
+        which become LOCAL here -- and adds exactly one collective per layer.
+
+        VRAM: Muse-Glimmer 32Q/2KV on 4 ranks drops from 4.15 GiB of replicated
+        attention weights per rank to ~1.5 GiB, and the KV cache stores one head per
+        rank instead of two (half the bytes per token at every context depth).
+        """
+        ctx = self.model.tp_context
+        self._tp_replicated = True
+        self._tp_kv_group = True
+        self.set_device_idx(rank)
+
+        # Norms reduce over the full hidden width (the residual stays replicated in
+        # the no-seqpar flow), so they load full exactly as the sharded TP path does.
+        if self.pre_layernorm is not None:
+            self.pre_layernorm.tp_load_rank(rank, BROADCAST_KV)
+        if self.post_layernorm is not None:
+            self.post_layernorm.tp_load_rank(rank, BROADCAST_KV)
+        for _n in (self.q_norm, self.k_norm, self.v_norm):
+            if _n is not None:
+                _n.set_device_idx(rank)
+                _n.load()
+                if _n.weight is not None:
+                    _n.weight.data = _n.weight.data.to(rank, non_blocking = False)
+                if _n.bias is not None:
+                    _n.bias.data = _n.bias.data.to(rank, non_blocking = False)
+
+        self.q_proj.tp_load_rank(rank, BROADCAST_Q, dim = self.head_dim * self.q_gate_width)
+        self.k_proj.tp_load_rank(rank, BROADCAST_KV, dim = self.head_dim)
+        if self.v_proj is not None:
+            self.v_proj.tp_load_rank(rank, BROADCAST_KV, dim = self.head_dim)
+        self.o_proj.load()
+        self.o_proj_row_parallel = False
+
+        # LOCAL head counts: forward_torch, the paged kernels, the scratch sizing and
+        # the FlashInfer plan keys all read these, so the whole local attention path
+        # follows the shard without further changes.
+        qsp = ctx.get_split(BROADCAST_Q)
+        kvsp = ctx.get_split(BROADCAST_KV)
+        self.num_attention_heads = qsp[0][2] - qsp[0][1]
+        self.num_key_value_heads = kvsp[0][2] - kvsp[0][1]
+        self.num_key_value_groups = self.num_attention_heads // self.num_key_value_heads
+        self.is_tp = True
+
     def tp_load_rank(self, rank: int):
         """
         Load only this attention block's slice for device ``rank``.
@@ -4154,9 +4253,14 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         # keeps the full head count on every rank (tp_narrow_cache_to_rank mirrors
         # this rule). The heavy MoE/GDN weights still shard normally.
         self._tp_replicated = False
+        self._tp_kv_group = False
         _nkv_layer = self.num_key_value_heads
-        if bool(getattr(self.archparams, "tp_kv_replicate", False)) or \
-                _nkv_layer < ctx.num_devices:
+        _repl = bool(getattr(self.archparams, "tp_kv_replicate", False)) or \
+            _nkv_layer < ctx.num_devices
+        if _repl and getattr(ctx, "kv_group", False) and _nkv_layer < ctx.num_devices:
+            self._tp_load_rank_group(rank)
+            return
+        if _repl:
             self._tp_replicated = True
             self.set_device_idx(rank)
             self.load()
@@ -4308,7 +4412,17 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         # Replicated-attention layers load and run the full block on every rank.
         if bool(getattr(self.archparams, "tp_kv_replicate", False)) or \
                 self.num_key_value_heads < devs:
-            s = self.scratch_space()
+            if getattr(ctx, "kv_group", False) and self.num_key_value_heads < devs:
+                # Group-replicated: size for the LOCAL head slice the loader will set,
+                # not the full block (temp_q/k/v scale with the head counts).
+                _qsp, _kvsp = ctx.get_split(BROADCAST_Q), ctx.get_split(BROADCAST_KV)
+                _nq, _nkv = self.num_attention_heads, self.num_key_value_heads
+                self.num_attention_heads = _qsp[0][2] - _qsp[0][1]
+                self.num_key_value_heads = _kvsp[0][2] - _kvsp[0][1]
+                s = self.scratch_space()
+                self.num_attention_heads, self.num_key_value_heads = _nq, _nkv
+            else:
+                s = self.scratch_space()
             self.tp_dq_size = [s] * devs
             return [s] * devs
 

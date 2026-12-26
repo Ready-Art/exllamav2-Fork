@@ -1774,8 +1774,10 @@ class ExLlamaV2:
             # gather then indexes past the host table (table[lp] IndexError). max()
             # keeps grow from rewinding seq_lens when it is ahead of this chunk's need.
             cache.grow(r, max(need, int(cache.seq_lens[r])))
-        ctx.ensure_pt_buffers("full", _pc.batch_size, _pc.max_pages_seq)
-        ctx.ensure_pt_buffers("swa", _pc.batch_size, _pc.ring_pages)
+        # +1 page matches ExLlamaV2Cache_Paged's device tables (verify NQ padding reads
+        # one logical page past the written frontier; see the allocation comment there).
+        ctx.ensure_pt_buffers("full", _pc.batch_size, _pc.max_pages_seq + 1)
+        ctx.ensure_pt_buffers("swa", _pc.batch_size, _pc.ring_pages + 1)
         # The paged write/attention kernels index the table by BATCH row (pt[b]),
         # so hand them the active slots' tables mapped through row_map (the FI plan
         # builders map identically). Content refreshed per replay at a stable address.

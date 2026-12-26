@@ -4074,14 +4074,69 @@ class TPProcessGroup:
                     elif isinstance(t, (list, tuple)):
                         kv += sum(x.numel() * x.element_size() for x in t if torch.is_tensor(x))
             for pair in getattr(self.cache, "kv_i8", {}).values():
-                kv += sum(t.numel() * t.element_size() for t in pair)
+                # fp16 sides carry None scales in the arena tuple.
+                kv += sum(t.numel() * t.element_size() for t in pair if torch.is_tensor(t))
+            # KV split by arena group: the full-depth pool scales with cache_size, the
+            # SWA rings are fixed (ring depth x (batch + idle lineages)).
+            kv_full = kv_swa = 0
+            _c = self.cache
+            if getattr(_c, "paged", False):
+                for i, pair in getattr(_c, "kv_i8", {}).items():
+                    _n = sum(t.numel() * t.element_size() for t in pair if torch.is_tensor(t))
+                    if _c.is_swa_layer[i]:
+                        kv_swa += _n
+                    else:
+                        kv_full += _n
+            # Attention weights by parallel layout: a replicated block (tp_kv_replicate)
+            # is loaded in FULL on every rank, so its footprint is the whole model's
+            # attention rather than a shard -- the dominant term when nkv < world.
+            w_attn = w_mlp = 0
+            seen_w = set()
+
+            def _wcount(t):
+                if torch.is_tensor(t) and t.is_cuda and t.data_ptr() not in seen_w:
+                    seen_w.add(t.data_ptr())
+                    return t.numel() * t.element_size()
+                return 0
+
+            def _walk(o, depth=0):
+                # Quantized weights live in lin.q_tensors (dict of tensors); fp16 in
+                # lin.linear.weight (nn.Parameter). Walk both, dedup by data_ptr.
+                if depth > 3:
+                    return 0
+                if torch.is_tensor(o):
+                    return _wcount(o)
+                if isinstance(o, dict):
+                    return sum(_walk(v, depth + 1) for v in o.values())
+                if isinstance(o, (list, tuple)):
+                    return sum(_walk(v, depth + 1) for v in o)
+                if isinstance(o, torch.nn.Module):
+                    return sum(_walk(v, depth + 1) for v in vars(o).values())
+                return 0
+
+            def _linear_bytes(lin):
+                return _walk(vars(lin))
+
+            from exllamav2.mlp import ExLlamaV2MLP
+            from exllamav2.linear import ExLlamaV2Linear
+            for mod in m.modules:
+                if isinstance(mod, ExLlamaV2Attention):
+                    for sub in (mod.q_proj, mod.k_proj, mod.v_proj, mod.o_proj):
+                        if sub is not None:
+                            w_attn += _linear_bytes(sub)
+                elif isinstance(mod, ExLlamaV2MLP):
+                    for sub in vars(mod).values():
+                        if isinstance(sub, ExLlamaV2Linear):
+                            w_mlp += _linear_bytes(sub)
             ndev = torch.cuda.device_count()
             per = " ".join(f"dev{i}={mb(torch.cuda.memory_allocated(i)):.0f}" for i in range(ndev))
             print(f"[vram] master torch alloc MiB: {per} (reserved dev0="
                   f"{mb(torch.cuda.memory_reserved(0)):.0f})", flush=True)
             print(f"[vram] components MiB: o_rs_fp16={mb(o_rs):.0f} mtp_shadow={mb(shadow):.0f} "
                   f"drafter={mb(draft):.0f} dflash_kv={mb(dflash_kv):.0f} "
-                  f"kv_cache={mb(kv):.0f}", flush=True)
+                  f"kv_cache={mb(kv):.0f} (full={mb(kv_full):.0f} swa={mb(kv_swa):.0f})", flush=True)
+            print(f"[vram] weights MiB: attn={mb(w_attn):.0f} mlp={mb(w_mlp):.0f} "
+                  f"kv_group={getattr(self.model.tp_context, 'kv_group', False)}", flush=True)
         except Exception as e:
             print(f"[vram] breakdown skipped ({type(e).__name__}: {e})", flush=True)
 

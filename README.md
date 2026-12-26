@@ -1157,6 +1157,7 @@ The same reference lives in
 | Variable | Default | Purpose |
 |---|---|---|
 | `EXL2_TP_P2P` | 1 | In-graph PCIe P2P kernels for small MP decode collectives; 0 = pure NCCL |
+| `EXL2_TP_KV_GROUP` | 1 | Head-group KV sharding when nkv < world: each rank owns ONE KV head + its Q shard, o_proj stays full (one allgather/layer). 0 = legacy fully-replicated attention block (full Q/K/V/O weights + full KV head set on every rank) |
 | `EXL2_TP_SEQPAR` | 1 | Sequence-parallel prefill; 0 = replicated prefill (A/B) |
 | `EXL2_TP_DECODE_REPLICATED` | 1 | Full-width residual decode (q_len ≤ 32); skips tiny post-norm stat allreduces |
 | `EXL2_TP_VOCAB_HEAD` | 1 | Vocab-parallel lm_head + logits allgather |

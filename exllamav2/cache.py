@@ -2434,7 +2434,10 @@ def tp_narrow_cache_to_rank(cache: ExLlamaV2CacheBase, tp_context, rank: int):
             continue
         # Replicated-attention layers (fewer KV heads than ranks, or tp_kv_replicate
         # arch) keep the FULL head count on every rank -- mirrors attn.tp_load_rank.
-        if _kv_repl_all or kvh < tp_context.num_devices:
+        # Head-group mode (EXL2_TP_KV_GROUP) is the exception: each rank owns ONE KV
+        # head there, so it narrows like a normally sharded layer.
+        if (_kv_repl_all or kvh < tp_context.num_devices) and not (
+                getattr(tp_context, "kv_group", False) and kvh < tp_context.num_devices):
             continue
         geo = tp_context.geometry_keys[li]
         sp = tp_context.geometry_splits[geo]["kv"][0]
@@ -2841,7 +2844,9 @@ def tp_rank_cache(
         # no num_key_value_heads (it derives per-layer geometry itself) -- mirrors
         # ExLlamaV2Cache_TP. Without this guard, non-Gemma TP archs (Qwen3MoE, Qwen3,
         # Llama) crash here because the MP path always builds an SWA base cache.
-        if bool(getattr(cfg.arch.lm, "tp_kv_replicate", False)):
+        if bool(getattr(cfg.arch.lm, "tp_kv_replicate", False)) and not (
+                getattr(model.tp_context, "kv_group", False)
+                and cfg.num_key_value_heads < model.tp_context.num_devices):
             # Replicated attention: every rank keeps the full KV head count.
             kwargs["num_key_value_heads"] = cfg.num_key_value_heads
         else:
@@ -3192,11 +3197,13 @@ class ExLlamaV2Cache_Paged(ExLlamaV2CacheBase):
         # model's KV. Replicated-attention layers keep the full head count.
         if tp_context is not None and rank is not None:
             _kv_repl_all = bool(getattr(cfg.arch.lm, "tp_kv_replicate", False))
+            _kv_group = bool(getattr(tp_context, "kv_group", False))
             for li in range(self.num_hidden_layers):
                 kvh = self.layer_num_kv_heads[li]
                 if kvh <= 0:
                     continue
-                if _kv_repl_all or kvh < tp_context.num_devices:
+                if (_kv_repl_all or kvh < tp_context.num_devices) and not (
+                        _kv_group and kvh < tp_context.num_devices):
                     continue
                 geo = tp_context.geometry_keys[li]
                 sp = tp_context.geometry_splits[geo]["kv"][0]
@@ -3391,8 +3398,13 @@ class ExLlamaV2Cache_Paged(ExLlamaV2CacheBase):
         # thread refreshes them in-place (_sync_device_tables) outside InferenceMode
         # on bind/grow/reset, which an inference tensor forbids.
         with torch.inference_mode(False):
-            self.pt_full_dev = torch.zeros((batch_size, self.max_pages_seq), dtype=torch.int32, device=dev)
-            self.pt_swa_dev = torch.zeros((batch_size, self.ring_pages), dtype=torch.int32, device=dev)
+            # +1 page of headroom: the INT8 verify kernel pads its query rows to a
+            # compiled tensor-core NQ and advances kv_len by the pad, so the discarded
+            # tail rows look up one logical page past the written frontier. The extra
+            # column stays zero (set_page_tables / _sync_device_tables zero the row
+            # first), mapping to physical page 0 -- valid memory, wrong data, discarded.
+            self.pt_full_dev = torch.zeros((batch_size, self.max_pages_seq + 1), dtype=torch.int32, device=dev)
+            self.pt_swa_dev = torch.zeros((batch_size, self.ring_pages + 1), dtype=torch.int32, device=dev)
 
         # Quantized-write scratch: one bounded row per (layer, side) reused by
         # kvq_quant_new (the verified row-linear quantizer), then scattered to

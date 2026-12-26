@@ -58,6 +58,71 @@ BROADCAST_DSA_Q = 8
 DECODE_REPL_MAX_Q = 32
 
 
+def kv_group_splits(num_q_heads: int, num_kv_heads: int, weights: list[float]):
+    """
+    Head-group-replicated TP split for ``num_kv_heads < world`` (the vLLM/Megatron
+    layout). Each rank owns exactly ONE KV head, and the ranks sharing that head
+    partition its query group contiguously -- so a rank's local Q heads all map to
+    its single local KV head and the local GQA ratio is just its Q-head count.
+
+    The alternative (``tp_kv_replicate``) runs the WHOLE attention block on every
+    rank: full Q/K/V/O weights and the full KV head set duplicated world times.
+    For Muse-Glimmer (32 Q / 2 KV heads, 4 ranks) that is 4.15 GiB of attention
+    weights per rank instead of ~1.1 GiB, and 2x the KV bytes per token.
+
+    Returns explicit ``(q_split, kv_split)`` lists of ``(dev, a, b)`` head ranges
+    (NOT cumulative counts -- the KV ranges repeat across ranks), or None when the
+    geometry cannot be expressed this way and the caller must keep the replicated
+    path. Ranks are assigned to heads by VRAM weight so a heavier card takes a
+    larger share of the query group.
+    """
+    world = len(weights)
+    if num_kv_heads <= 0 or num_kv_heads >= world or world <= 1:
+        return None
+    nkg = num_q_heads // num_kv_heads
+    if nkg * num_kv_heads != num_q_heads or nkg <= 0:
+        return None
+    total = sum(weights)
+    if total <= 0:
+        return None
+
+    # Center-of-mass assignment: rank r lands in the head band containing its
+    # midpoint of the cumulative VRAM weight.
+    head_of = []
+    cum = 0.0
+    for w in weights:
+        mid = (cum + w * 0.5) / total
+        head_of.append(min(num_kv_heads - 1, int(mid * num_kv_heads)))
+        cum += w
+    # A skewed gpu_split can leave a head with no rank; the uniform assignment
+    # guarantees coverage whenever world >= num_kv_heads.
+    if len(set(head_of)) < num_kv_heads:
+        head_of = [min(num_kv_heads - 1, (r * num_kv_heads) // world) for r in range(world)]
+
+    q_split, kv_split = [], []
+    for h in range(num_kv_heads):
+        ranks = [r for r in range(world) if head_of[r] == h]
+        # Prefer an EQUAL query partition: uniform local head counts keep the
+        # allgather on the equal-split P2P fast path and give every rank the same
+        # verify geometry (the INT8 tensor-core verify kernel keys on (nq/nkv)*q_len).
+        if nkg % len(ranks) == 0:
+            counts = [nkg // len(ranks)] * len(ranks)
+        else:
+            counts = integer_split(nkg, [weights[r] for r in ranks], 1)
+        # A rank with no query heads would own KV it never attends to; keep the
+        # replicated path instead of silently dropping it from the attention.
+        if any(c == 0 for c in counts):
+            return None
+        off = h * nkg
+        for r, c in zip(ranks, counts):
+            q_split.append((r, off, off + c))
+            kv_split.append((r, h, h + 1))
+            off += c
+    q_split.sort()
+    kv_split.sort()
+    return q_split, kv_split
+
+
 # Prefill cost attribution (EXL2_PREFILL_TRACE): CUDA-event pairs recorded around the
 # large rank-mode collectives, drained once per chunk by model.forward's trace print.
 # Events are only queued (no host sync here); the drain synchronizes once at the chunk
@@ -295,6 +360,11 @@ class TPContext:
         # Multiprocess mode: the device index this process owns, or None for the
         # single-process path. Set by TPContext.set_rank() from a worker before loading.
         self.rank = None
+
+        # Head-group-replicated attention (EXL2_TP_KV_GROUP=1): nkv < world layers shard
+        # Q and keep ONE KV head per rank instead of replicating the whole block. Set by
+        # define_split(); the attention loader, cache narrowing and scratch sizing read it.
+        self.kv_group = False
 
         # Abortable prefill (MP): the master's TPProcessGroup sets abort_flag to a
         # multiprocessing.Event the API layer signals on client disconnect. model.forward
@@ -1011,9 +1081,26 @@ class TPContext:
             gpu_split = [gs * 1024 for gs in gpu_split]
 
         # Q and KV splits
-
-        kv_split = integer_split(cfg.num_key_value_heads, gpu_split)
-        q_split = [s * cfg.num_key_value_groups for s in kv_split]
+        #
+        # EXL2_TP_KV_GROUP (default ON): head-group-replicated attention for nkv < world
+        # (see kv_group_splits). Each rank stores ONE KV head and a Q shard instead of the
+        # whole block, so the per-rank KV reserve below is the rank's real share. =0 keeps
+        # the legacy fully-replicated block (full Q/K/V/O weights + full KV on every rank).
+        self.kv_group = False
+        _grp0 = None
+        if os.environ.get("EXL2_TP_KV_GROUP", "1") != "0":
+            _grp0 = kv_group_splits(cfg.num_attention_heads, cfg.num_key_value_heads, gpu_split)
+        if _grp0 is not None:
+            self.kv_group = True
+            kv_split = [0] * len(gpu_split)
+            q_split = [0] * len(gpu_split)
+            for d, a, b in _grp0[1]:
+                kv_split[d] = b - a
+            for d, a, b in _grp0[0]:
+                q_split[d] = b - a
+        else:
+            kv_split = integer_split(cfg.num_key_value_heads, gpu_split)
+            q_split = [s * cfg.num_key_value_groups for s in kv_split]
         attn_ratio = [s / cfg.num_key_value_heads for s in kv_split]
 
         # Subtract size of cache according to KV split
@@ -1186,6 +1273,16 @@ class TPContext:
         self.vc_split, self.vc_split_devs = set_split(vc_split)
         self.rs_split, self.rs_split_devs = set_split(rs_split)
         self.q_split, self.q_split_devs = set_split(q_split)
+        if self.kv_group:
+            # Group-replicated ranges are explicit, not cumulative: two ranks own the
+            # SAME KV head, so set_split()'s running offset would invent head indices
+            # past the end of the projection.
+            _grp = kv_group_splits(cfg.num_attention_heads, cfg.num_key_value_heads, gpu_split)
+            if _grp is None:
+                self.kv_group = False
+            else:
+                self.q_split, self.q_split_devs = _grp[0], [d for d, _, _ in _grp[0]]
+                self.kv_split, self.kv_split_devs = _grp[1], [d for d, _, _ in _grp[1]]
         if getattr(cfg, "hybrid_linear_attn", False):
             self.gdn_k_split, self.gdn_k_split_devs = set_split(gdn_k_split)
             self.gdn_v_split, self.gdn_v_split_devs = set_split(gdn_v_split)
@@ -1227,12 +1324,18 @@ class TPContext:
                 self.geometry_keys.append((_hd, _qh, _kvh, _full))
         for _key in dict.fromkeys(self.geometry_keys):
             _hd, _qh, _kvh, _full = _key
-            _kv = integer_split(_kvh, gpu_split)
-            _nkg = _qh // _kvh
-            _q = [s * _nkg for s in _kv]
+            _g = kv_group_splits(_qh, _kvh, gpu_split) if self.kv_group else None
+            if _g is not None:
+                _qs = (_g[0], [d for d, _, _ in _g[0]])
+                _kvs = (_g[1], [d for d, _, _ in _g[1]])
+            else:
+                _kv = integer_split(_kvh, gpu_split)
+                _nkg = _qh // _kvh
+                _q = [s * _nkg for s in _kv]
+                _qs, _kvs = set_split(_q), set_split(_kv)
             self.geometry_splits[_key] = {
-                "kv": set_split(_kv),
-                "q": set_split(_q),
+                "kv": _kvs,
+                "q": _qs,
                 "id": set_split(id_split),
                 "rs": set_split(rs_split),
                 "vc": set_split(vc_split),
