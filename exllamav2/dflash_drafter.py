@@ -920,24 +920,29 @@ class DFlashDrafter:
             "DFlash context chunk exceeds ring depth"
         nkv, hd = self.num_kv_heads, self.head_dim
         L = self.num_hidden_layers
-        for s in range(0, rows, _CTX_CHUNK):
-            e = min(s + _CTX_CHUNK, rows)
-            a = aux[s:e].to(self.dev, dtype = torch.half, non_blocking = True)
+        # Ring tail-skip (same reasoning as feed_context_tp): only the last `ring`
+        # positions survive, so the head of a long prompt is GEMM work that is
+        # immediately overwritten. Final ring content is identical.
+        skip = max(0, rows - self._ring) if self._ring else 0
+        feed_p0, feed_rows = p0 + skip, rows - skip
+        for s in range(0, feed_rows, _CTX_CHUNK):
+            e = min(s + _CTX_CHUNK, feed_rows)
+            a = aux[skip + s:skip + e].to(self.dev, dtype = torch.half, non_blocking = True)
             fused = _rmsnorm(self._mm(a, self.fc), self.hidden_norm, self.rms_norm_eps)
             kv = self._mm(fused, self.fused_kv).view(e - s, L, 2, nkv, hd)
             for li in range(L):
                 k = kv[:, li, 0].contiguous()
                 _head_rmsnorm(k, self.layers[li].k_norm, self.rms_norm_eps)
-                self._rope(k.view(1, e - s, nkv, hd), p0 + s, nkv)
+                self._rope(k.view(1, e - s, nkv, hd), feed_p0 + s, nkv)
                 if self._kv_int8:
-                    self._kv_quant_store(li, k, kv[:, li, 1], p0 + s, e - s)
+                    self._kv_quant_store(li, k, kv[:, li, 1], feed_p0 + s, e - s)
                 elif self._ring:
-                    idx = torch.arange(p0 + s, p0 + e, device = self.dev) % self._ring
+                    idx = torch.arange(feed_p0 + s, feed_p0 + e, device = self.dev) % self._ring
                     self.k_cache[li][idx] = k
                     self.v_cache[li][idx] = kv[:, li, 1]
                 else:
-                    self.k_cache[li][p0 + s : p0 + e].copy_(k)
-                    self.v_cache[li][p0 + s : p0 + e].copy_(kv[:, li, 1])
+                    self.k_cache[li][feed_p0 + s : feed_p0 + e].copy_(k)
+                    self.v_cache[li][feed_p0 + s : feed_p0 + e].copy_(kv[:, li, 1])
         self.ctx_len = p0 + rows
         self._ring_hi[self._cur_row] = max(self._ring_hi[self._cur_row], p0 + rows)
         # CPU invariant: the mode-A re-feed cats this row with the verify aux,
@@ -2239,18 +2244,27 @@ class DFlashDrafter:
         # GEMM all serialize on the current stream (PGNCCL waits on it before each
         # collective), so reusing it for the next chunk cannot race the previous one.
         feat = aux.shape[-1]
-        nbuf = min(_CTX_CHUNK, rows)
+        # Ring tail-skip: writes are indexed pos % ring, so only the last `ring`
+        # positions survive a feed. Feeding the head of a long prompt runs the fc /
+        # fused_kv GEMMs for rows that are immediately overwritten -- a ~100k prompt
+        # fed ~97k rows to keep ~2k. Skip to the tail: the final ring content is
+        # byte-identical (the tail spans every residue exactly once), and because
+        # feed_p0 + feed_rows == p0 + rows the worker's ctx_len/ring_hi arithmetic
+        # is unchanged, so the fanout signature and worker loop stay as they are.
+        skip = max(0, rows - self._ring) if self._ring else 0
+        feed_p0, feed_rows = p0 + skip, rows - skip
+        nbuf = min(_CTX_CHUNK, feed_rows)
         buf = getattr(self, "_tp_feed_buf", None)
         if buf is None or buf.shape[0] < nbuf or buf.shape[1] != feat:
             buf = torch.empty((nbuf, feat), device=self.dev, dtype=torch.half)
             self._tp_feed_buf = buf
-        self._tp_pg.fanout_dflash_tp_feed(self._cur_row, p0, rows)
-        for s in range(0, rows, _CTX_CHUNK):
-            e = min(s + _CTX_CHUNK, rows)
+        self._tp_pg.fanout_dflash_tp_feed(self._cur_row, feed_p0, feed_rows)
+        for s in range(0, feed_rows, _CTX_CHUNK):
+            e = min(s + _CTX_CHUNK, feed_rows)
             chunk = buf[: e - s]
-            chunk.copy_(aux[s:e], non_blocking=True)
+            chunk.copy_(aux[skip + s:skip + e], non_blocking=True)
             dist.broadcast(chunk, src=0, group=group)
-            _dtp_feed_chunk(st, chunk, p0 + s, e - s)
+            _dtp_feed_chunk(st, chunk, feed_p0 + s, e - s)
         for rr in range(1, self._tp_world):
             self._tp_pg.workers[rr].recv()
         self._ctx_len[self._cur_row] = p0 + rows
