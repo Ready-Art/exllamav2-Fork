@@ -28,8 +28,10 @@ One ExLlamaV2NemoBlock per block (mixer + optional FFN + all wide-residual
 connections) — self-contained per row, so measurement is exact (no cross-module
 stash). MP rank-local TP: GDP shards value heads, DSA replicates KV (nkv=1) and
 shards q heads, MoE shards each expert's intermediate dim (column w1 / row w2).
-NO Triton. Graphs eager initially (data-dependent 512-expert routing + GDP dv64
-torch scan); kernels/graphs are the perf follow-up.
+NO Triton. Decode is graph-friendly: the fused q_nemo_moe expert loop (rows<=4,
+routing-weight early-exit) and the fused GDP recurrent scan (gdn_scan.cu, dk128 /
+dv>=32 -- Nemo's dv64 included; strided q/k staging covers DV<DK). Prefill/verify
+run the eager torch paths (data-dependent routing + chunked scan).
 """
 
 import math

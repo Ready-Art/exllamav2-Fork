@@ -58,15 +58,23 @@ __global__ void gdn_recurrent_kernel
     for (int t = 0; t < T; ++t)
     {
         // Stage raw q/k/v; accumulate sum-of-squares for the l2 norms.
-        float qraw = 0.f, kraw = 0.f;
-        if (j < DK)
+        // Strided over DK so DV < DK (NemoChonk GDP dv64 / dk128) stages EVERY
+        // q/k component: thread j owns components j, j+DV, ... < DK. The old
+        // if (j < DK) staging left sk/sq[DV..DK) uninitialized when blockDim=DV
+        // was smaller than DK, which is why the python gate required dv >= 128.
+        // At DV == DK each thread owns exactly one component (unchanged math).
+        float q2 = 0.f, k2 = 0.f;
+        for (int i = j; i < DK; i += DV)
         {
-            qraw = __half2float(q[qkv_base + (size_t) t * t_stride_qk + j]);
-            kraw = __half2float(k[qkv_base + (size_t) t * t_stride_qk + j]);
+            const float qraw = __half2float(q[qkv_base + (size_t) t * t_stride_qk + i]);
+            const float kraw = __half2float(k[qkv_base + (size_t) t * t_stride_qk + i]);
+            q2 += qraw * qraw;
+            k2 += kraw * kraw;
+            sq[i] = qraw;
+            sk[i] = kraw;
         }
         sv[j] = __half2float(v[v_base + (size_t) t * t_stride_v + j]);
 
-        float q2 = qraw * qraw, k2 = kraw * kraw;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1)
         {
@@ -78,10 +86,12 @@ __global__ void gdn_recurrent_kernel
 
         float qss = 0.f, kss = 0.f;
         for (int w = 0; w < nwarps; ++w) { qss += red[w]; kss += red[nwarps + w]; }
-        if (j < DK)
+        const float qinv = rsqrtf(qss + 1e-6f) * qscale;
+        const float kinv = rsqrtf(kss + 1e-6f);
+        for (int i = j; i < DK; i += DV)
         {
-            sq[j] = qraw * rsqrtf(qss + 1e-6f) * qscale;
-            sk[j] = kraw * rsqrtf(kss + 1e-6f);
+            sq[i] *= qinv;
+            sk[i] *= kinv;
         }
         __syncthreads();
 

@@ -79,11 +79,39 @@ class NemoChonkMTPDrafter:
         self.weights = {}
         self._load_weights()
 
-        # Borrowed target embed + head (full copies on the master).
+        # Borrowed target embed + head, mirroring Qwen35MTPDrafter. On MP the
+        # master's embed/head are VOCAB-SHARDED; EXL2_MTP_TP fans the rare
+        # full-head uses (sparse probe / rebuild / inactive fallback) out to the
+        # workers' vocab shards via self._pg (set by BuiltinMTPMPAdapter), so NO
+        # full fp16 head copy lives on the master (it was ~1.6 GB, plus a ~3.2 GB
+        # fp32 upcast EVERY draft step in the old _step). The full embed lives on
+        # CPU: lookup + H2D per call (~6 KB/draft token; saves ~1.6 GB VRAM).
+        self._tp_head = os.environ.get("EXL2_MTP_TP", "0") != "0"
+        self._full_embed = None
+        self._full_head = None
         emb_mod = self.model.modules[0]
-        self._full_embed = emb_mod.get_weight() if hasattr(emb_mod, "get_weight") else None
+        if getattr(emb_mod, "_tp_vocab_shard", None) is not None:
+            key = self.cfg.arch.lm_prefix + getattr(self.cfg.arch.lm, "embed_key", "embed_tokens") + ".weight"
+            fn = self.cfg.tensor_file_map.get(key)
+            if fn is not None:
+                st = STFile.open(fn, keymap=self.cfg.arch.keymap)
+                self._full_embed = st.get_tensor(key, device="cpu").half()
+        else:
+            w = emb_mod.get_weight() if hasattr(emb_mod, "get_weight") else None
+            if isinstance(w, tuple):
+                w = w[0]
+            if w is not None:
+                self._full_embed = w.detach().to("cpu", torch.half)
         head_mod = self.model.modules[self.model.head_layer_idx]
-        self._full_head = head_mod.linear.weight.data if hasattr(head_mod, "linear") else None
+        if not self._tp_head:
+            _hk = self.cfg.arch.lm_prefix + self.cfg.arch.lm.keys.get("lm_head", "lm_head") + ".weight"
+            if getattr(head_mod, "_tp_vocab_parallel", False):
+                fn = self.cfg.tensor_file_map.get(_hk)
+                if fn is not None:
+                    st = STFile.open(fn, keymap=self.cfg.arch.keymap)
+                    self._full_head = st.get_tensor(_hk, device=self.device).half()
+            elif getattr(head_mod, "linear", None) is not None and head_mod.linear.weight is not None:
+                self._full_head = head_mod.linear.weight.data
         # Target readout (mix + final norm) applied to the piped 3-stream state.
         self._readout_logit = None
         self._target_norm_w = None
@@ -103,6 +131,32 @@ class NemoChonkMTPDrafter:
         self._w6 = {}
         self._exp_q = {}      # id(fused) -> list of per-expert (q, s, group)
         self._exp_kind = {}   # id(fused) -> "int4"/"int8"/"q6"
+        # Sparse draft head (opt-in sparse_draft_head): frequency-subset vocab
+        # columns for the draft argmax; verification keeps the target's full
+        # head, so output is unaffected. Mirrors Qwen35MTPDrafter (distributed
+        # full-head fns under EXL2_MTP_TP; subset int4 ~25 MB vs 1.6 GB full).
+        self.sparse = None
+        if sparse_head_columns > 0:
+            from exllamav2.sparse_head import SparseHead, stats_key_for
+            from exllamav2.weight_quant import resolve_sparse_weight_mode
+            _smode = resolve_sparse_weight_mode(self._w_mode)
+            _skey = stats_key_for(getattr(self.cfg, "model_dir", "model"), self.cfg.vocab_size)
+            if self._tp_head:
+                self.sparse = SparseHead(
+                    None, sparse_head_columns, _skey, self.cfg.vocab_size,
+                    self.device, int8=(_smode == "int8"), int4=(_smode == "int4"),
+                    q6=(_smode == "q6"),
+                    full_logits_fn=self._tp_full_logits, full_rows_fn=self._tp_full_rows)
+            elif self._full_head is not None:
+                self.sparse = SparseHead(
+                    self._full_head, sparse_head_columns,
+                    stats_key_for(getattr(self.cfg, "model_dir", "model"),
+                                  self._full_head.shape[0]),
+                    self.cfg.vocab_size, self.device, int8=(_smode == "int8"),
+                    int4=(_smode == "int4"), q6=(_smode == "q6"))
+            else:
+                print("[mtp-nemo] sparse_draft_head needs an fp16 lm_head in the "
+                      "checkpoint; staying full head", flush=True)
         if self._int8_w or self._int4_w or self._q6_w:
             self._quantize_weights()
         self._weights_to_device()
@@ -160,6 +214,65 @@ class NemoChonkMTPDrafter:
         for k, v in self.weights.items():
             if v is not None and v.device != self.device:
                 self.weights[k] = v.to(self.device)
+
+    # ---------------------------------------------------- embed / head / sparse
+
+    def _embed(self, ids: torch.Tensor) -> torch.Tensor:
+        if self._full_embed is not None:
+            return F.embedding(ids.to(self._full_embed.device), self._full_embed).to(self.device)
+        emb_mod = self.model.modules[0]
+        w = emb_mod.get_weight() if hasattr(emb_mod, "get_weight") else emb_mod.weight
+        if isinstance(w, tuple):
+            w = w[0]
+        return F.embedding(ids.to(w.device), w).to(self.device)
+
+    def _tp_full_logits(self, h: torch.Tensor) -> torch.Tensor:
+        """Distributed full-head logits (workers' vocab shards + VC allgather)."""
+        shp = h.shape
+        return self._pg.draft_head_logits(h.reshape(-1, shp[-1])).view(*shp[:-1], -1).to(self.device)
+
+    def _tp_full_rows(self, ids: torch.Tensor) -> torch.Tensor:
+        """Distributed full-head rows for the sparse subset rebuild."""
+        return self._pg.draft_head_rows(ids).to(self.device)
+
+    def _head_logits(self, h: torch.Tensor) -> torch.Tensor:
+        if self._tp_head:
+            return self._tp_full_logits(h)
+        if getattr(self, "_full_head", None) is not None:
+            return self._lin(h.to(self._full_head.device), self._full_head).to(self.device)
+        head = self.model.modules[self.model.head_layer_idx]
+        if head.q_handle is not None:
+            hh = safe_move_tensor(h, head.device())
+            return head.forward(hh).to(self.device)
+        if getattr(head, "_head_int8", False):
+            hh = safe_move_tensor(h, head.device()).reshape(-1, h.shape[-1])
+            return head.head_int8_matmul(hh).view(*h.shape[:-1], -1).to(self.device)
+        w = head.linear.weight if head.linear is not None else head.get_weight()
+        return F.linear(h.to(w.device), w).to(self.device)
+
+    def _draft_logits(self, h: torch.Tensor) -> torch.Tensor:
+        """Draft-head logits: the sparse subset when active, else the full head.
+        Verification always uses the target's full head -- output is unaffected."""
+        sp = self.sparse
+        if sp is not None and sp.active:
+            return sp.logits(h)
+        return self._head_logits(h)
+
+    def _argmax_draft(self, logits: torch.Tensor) -> torch.Tensor:
+        tok = logits.argmax(dim=-1)
+        sp = self.sparse
+        if sp is not None and sp.active:
+            tok = sp.map_ids(tok)
+        return tok
+
+    def observe_tokens(self, ids: torch.Tensor):
+        if self.sparse is not None:
+            self.sparse.observe(ids)
+
+    def refresh_sparse_head(self):
+        """Job-boundary subset rebuild (driver begin/begin_row)."""
+        if self.sparse is not None:
+            self.sparse.rebuild()
 
     # ---------------------------------------------------- weight-only quant GEMVs
 
@@ -367,15 +480,31 @@ class NemoChonkMTPDrafter:
         rw = scores.gather(-1, sel)
         rw = (rw / rw.sum(-1, keepdim=True) * self.routed_scale).to(x.dtype)
         out = torch.zeros(x.shape[0], self.latent, dtype=x.dtype, device=x.device)
-        mask = F.one_hot(sel, num_classes=self.num_experts).permute(2, 1, 0)
-        for e in range(self.num_experts):
-            idx, tx = torch.where(mask[e])
-            if tx.shape[0] == 0:
-                continue
-            cur = latent[tx]
-            h = _clamped_relu2(self._expert_lin(cur, p + "experts.w1", e), self.clamp)
-            d = self._expert_lin(h, p + "experts.w2", e)
-            out.index_add_(0, tx, (d * rw[tx, idx, None]).to(out.dtype))
+        rows = x.shape[0]
+        if rows <= 8:
+            # Draft/commit: loop the top-k slots (<= rows*10 expert GEMVs) instead
+            # of ALL 512 experts -- the torch.where loop was ~3000 kernel launches
+            # per draft step. One host sync for the routing ids; the int4 GEMVs
+            # stay on device. fp16 accumulation order differs from the grouped
+            # path (topk order vs expert order) -- rounding-level only.
+            sel_l = sel.tolist()
+            for bi in range(rows):
+                for j, e in enumerate(sel_l[bi]):
+                    cur = latent[bi:bi + 1]
+                    h = _clamped_relu2(self._expert_lin(cur, p + "experts.w1", e), self.clamp)
+                    d = self._expert_lin(h, p + "experts.w2", e)
+                    out[bi] += (d[0] * rw[bi, j]).to(out.dtype)
+        else:
+            # Prefill: group tokens per expert (the 512-loop amortizes over rows).
+            mask = F.one_hot(sel, num_classes=self.num_experts).permute(2, 1, 0)
+            for e in range(self.num_experts):
+                idx, tx = torch.where(mask[e])
+                if tx.shape[0] == 0:
+                    continue
+                cur = latent[tx]
+                h = _clamped_relu2(self._expert_lin(cur, p + "experts.w1", e), self.clamp)
+                d = self._expert_lin(h, p + "experts.w2", e)
+                out.index_add_(0, tx, (d * rw[tx, idx, None]).to(out.dtype))
         routed = self._lin(_rms_norm(out, w[p + "routed_expert_norm.weight"], self.eps),
                            w[p + "routed_expert_up_proj.weight"])
         sh = _clamped_relu2(self._lin(x, w[p + "shared_experts.w1.weight"]), self.clamp)
@@ -400,13 +529,13 @@ class NemoChonkMTPDrafter:
     def _step(self, tok, h, row, past_len):
         """One draft step. tok (B,) long, h (B,H). Returns (logits, h_out, new_len)."""
         w = self.weights
-        emb = F.embedding(tok, self._full_embed)
+        emb = self._embed(tok)
         ne = _rms_norm(emb, w["mtp_norm_e.weight"], self.eps)
         nh = _rms_norm(h, w["mtp_norm_h.weight"], self.eps)
         x = self._lin(torch.cat([ne, nh], dim=-1), w["mtp_linear.weight"]).unsqueeze(1)
         h_out, new_len = self._layer(x, row, past_len)
         h_out = h_out[:, 0]
-        logits = F.linear(h_out.float(), self._full_head.float())
+        logits = self._draft_logits(h_out)
         return logits, h_out, new_len
 
     # ------------------------------------------------------------------ protocol
@@ -446,7 +575,7 @@ class NemoChonkMTPDrafter:
         if L == 0:
             return
         h = self._target_hidden(target_states)
-        emb = F.embedding(ids.to(self.device), self._full_embed)
+        emb = self._embed(ids)
         ne = _rms_norm(emb, w["mtp_norm_e.weight"], self.eps)
         nh = _rms_norm(h, w["mtp_norm_h.weight"], self.eps)
         x = self._lin(torch.cat([ne, nh], dim=-1), w["mtp_linear.weight"])
@@ -466,7 +595,7 @@ class NemoChonkMTPDrafter:
         drafts = []
         for _ in range(num_tokens):
             logits, h, past = self._step(tok, h, 0, past)
-            tok = logits.argmax(-1)
+            tok = self._argmax_draft(logits)
             drafts.append(tok.item())
         self.kv_lens[0] = kv_save
         return torch.tensor(drafts, device=self.device, dtype=torch.long), None
@@ -479,7 +608,7 @@ class NemoChonkMTPDrafter:
             return
         r = self._row
         h = self._target_hidden(target_states)
-        emb = F.embedding(ids.to(self.device), self._full_embed)
+        emb = self._embed(ids)
         ne = _rms_norm(emb, w["mtp_norm_e.weight"], self.eps)
         nh = _rms_norm(h, w["mtp_norm_h.weight"], self.eps)
         x = self._lin(torch.cat([ne, nh], dim=-1), w["mtp_linear.weight"])
@@ -513,7 +642,7 @@ class NemoChonkMTPDrafter:
         for _ in range(num_tokens):
             for bi, r in enumerate(rows):
                 logits, hs[bi], pasts[bi] = self._step(toks[bi:bi + 1], hs[bi:bi + 1], r, pasts[bi])
-                toks[bi] = logits.argmax(-1)[0]
+                toks[bi] = self._argmax_draft(logits)[0]
                 drafts[bi, _] = toks[bi]
         for bi, r in enumerate(rows):
             self.kv_lens[r] = kv_save[bi]

@@ -76,7 +76,7 @@ def _recurrent_scan_raw(q, k, v, g, beta, state, row_map=None):
     """
     B, T, H, dk = q.shape
     dv = v.shape[-1]
-    if _GDN_CUDA and q.is_cuda and dk == 128 and 128 <= dv <= 1024 and dv % 32 == 0:
+    if _GDN_CUDA and q.is_cuda and dk == 128 and 32 <= dv <= 1024 and dv % 32 == 0:
         out = torch.empty((B, T, H, dv), dtype=torch.float32, device=q.device)
         ext_c.gdn_recurrent_scan(
             q.half().contiguous(), k.half().contiguous(), v.half().contiguous(),

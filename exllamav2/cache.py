@@ -1467,7 +1467,17 @@ class ExLlamaV2Cache_Hybrid(ExLlamaV2Cache):
         # per-layer path), NOT the fused fp16 kernel -- no tp_per_layer_geometry
         # requirement. GDN layers have no KV (kv_heads 0) and are skipped.
         self.page_size = 128
-        self.int8_primary = os.environ.get("EXL2_KV_INT8", "0") != "0"
+        # Resolve per-side KV precision exactly like the SWA cache (EXL2_KV /
+        # EXL2_KV_K / EXL2_KV_V, legacy EXL2_KV_INT8 fallback). tabby maps
+        # kv_cache_k/v to EXL2_KV_K/V, NOT the legacy bool -- reading only
+        # EXL2_KV_INT8 left the hybrid full-attn layers fp16 under an int8
+        # config (2x KV VRAM on every rank; the NemoChonk MTP load OOM).
+        _legacy_i8 = os.environ.get("EXL2_KV_INT8", "0") != "0"
+        _full, _ = kv_resolve_modes("EXL2_KV", "EXL2_KV_SWA", _legacy_i8)
+        self.int8_primary = (_full == (8, 8))
+        if _full != (16, 16) and not self.int8_primary:
+            print(f"[kv-i8] hybrid KV precision {_full} not wired (int8/int8 only); "
+                  f"staying fp16", flush=True)
         if self.int8_primary and getattr(model.config, "attn_logit_softcapping", None):
             print("[kv-i8] EXL2_KV_INT8 ignored: model uses attn_logit_softcapping", flush=True)
             self.int8_primary = False
