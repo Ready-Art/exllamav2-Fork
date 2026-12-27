@@ -30,6 +30,7 @@ import torch.nn.functional as F
 
 from exllamav2.stloader import STFile
 from exllamav2.compat import safe_move_tensor
+from exllamav2.ext import exllamav2_ext as ext_c
 from exllamav2.nemochonk import (
     _clamped_relu2, _rms_norm, _layer_norm, _fp8_fake_quant,
 )
@@ -158,8 +159,10 @@ class NemoChonkMTPDrafter:
                 print("[mtp-nemo] sparse_draft_head needs an fp16 lm_head in the "
                       "checkpoint; staying full head", flush=True)
         if self._int8_w or self._int4_w or self._q6_w:
-            self._quantize_weights()
-        self._weights_to_device()
+            self._quantize_experts()      # CPU-first; drops the fp16 fused experts
+        self._weights_to_device()         # move surviving small fp16 weights to GPU
+        if self._int8_w or self._int4_w or self._q6_w:
+            self._quantize_2d()           # key by id(GPU w) -- stable for the drafter's life
 
         # Per-row own KV + indexer cache (fp16).
         self.k_cache = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd),
@@ -276,17 +279,50 @@ class NemoChonkMTPDrafter:
 
     # ---------------------------------------------------- weight-only quant GEMVs
 
-    def _quantize_weights(self):
+    def _quant_cfg(self):
         from exllamav2.weight_quant import (
             quantize_int4, int4_group_for, quantize_int8, int8_group_for,
-            quantize_q6, q6_group_for, quantize_cpu_first)
-        p = "mtp_layers.0."
+            quantize_q6, q6_group_for)
         if self._q6_w:
-            quant, grp_for, kind, store = quantize_q6, q6_group_for, "q6", self._w6
-        elif self._int4_w:
-            quant, grp_for, kind, store = quantize_int4, int4_group_for, "int4", self._w4
-        else:
-            quant, grp_for, kind, store = quantize_int8, int8_group_for, "int8", self._w8
+            return quantize_q6, q6_group_for, "q6", self._w6
+        if self._int4_w:
+            return quantize_int4, int4_group_for, "int4", self._w4
+        return quantize_int8, int8_group_for, "int8", self._w8
+
+    def _quantize_experts(self):
+        # CPU-first: quantize the ~6 GB fp16 fused experts on CPU and DROP them
+        # BEFORE any GPU move (loading them fp16 to the master OOMs a 24 GB rank).
+        # Keyed by fused-tensor NAME (stable), consumed by _expert_lin.
+        from exllamav2.weight_quant import quantize_cpu_first
+        quant, grp_for, kind, _ = self._quant_cfg()
+        p = "mtp_layers.0."
+        with torch.inference_mode(False):
+            for fk in (p + "experts.w1", p + "experts.w2"):
+                fused = self.weights.get(fk)
+                if fused is None:
+                    continue
+                per, ok = [], True
+                for e in range(fused.shape[0]):
+                    grp = grp_for(fused.shape[2])
+                    if grp == 0:
+                        ok = False
+                        break
+                    q, s = quantize_cpu_first(fused[e], quant, grp, self.device)
+                    per.append((q, s, grp))
+                if ok:
+                    self._exp_q[fk] = per
+                    self._exp_kind[fk] = kind
+                    self.weights[fk] = None
+
+    def _quantize_2d(self):
+        # MUST run AFTER _weights_to_device: key by id(GPU tensor), which lives
+        # for the drafter's lifetime. The old order quantized the CPU tensors and
+        # keyed by id(CPU w); _weights_to_device then freed them and Python REUSED
+        # those ids for the new GPU tensors, so e.g. wk's id collided with wq's
+        # 4096-wide packed quant -> "shape [1,6,256] invalid for input 24576".
+        from exllamav2.weight_quant import quantize_cpu_first
+        quant, grp_for, kind, store = self._quant_cfg()
+        p = "mtp_layers.0."
         keys_2d = ["mtp_linear.weight",
                    p + "attention.wq.weight", p + "attention.wk.weight",
                    p + "attention.wv.weight", p + "attention.wo.weight",
@@ -307,23 +343,6 @@ class NemoChonkMTPDrafter:
                 q, s = quantize_cpu_first(w, quant, grp, self.device)
                 store[id(w)] = (q, s, grp)
                 n2d += 1
-            # Experts: quantize per expert and DROP the fp16 fused copies (~6 GB).
-            for fk in (p + "experts.w1", p + "experts.w2"):
-                fused = self.weights.get(fk)
-                if fused is None:
-                    continue
-                per, ok = [], True
-                for e in range(fused.shape[0]):
-                    grp = grp_for(fused.shape[2])
-                    if grp == 0:
-                        ok = False
-                        break
-                    q, s = quantize_cpu_first(fused[e], quant, grp, self.device)
-                    per.append((q, s, grp))
-                if ok:
-                    self._exp_q[fk] = per
-                    self._exp_kind[fk] = kind
-                    self.weights[fk] = None
         print(f"[mtp-nemo] {kind} weight-only GEMVs ({n2d} matrices, "
               f"{len(self._exp_q)} expert tensors; fp16 experts dropped)", flush=True)
 
@@ -596,9 +615,11 @@ class NemoChonkMTPDrafter:
         for _ in range(num_tokens):
             logits, h, past = self._step(tok, h, 0, past)
             tok = self._argmax_draft(logits)
-            drafts.append(tok.item())
+            drafts.append(tok)
         self.kv_lens[0] = kv_save
-        return torch.tensor(drafts, device=self.device, dtype=torch.long), None
+        # (1, W) contract (MTPMPDriver cat's with base_tok (1,1)). _step squeezes
+        # to (1,) per token, so cat(dim=-1) yields (W,) -- reshape to (1, W).
+        return torch.cat(drafts, dim=-1).view(1, -1), None
 
     def commit(self, ids, target_states, pos):
         """Advance own KV over committed ids (1,n) with target states (1,n,H) at pos."""

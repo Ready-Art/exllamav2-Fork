@@ -135,8 +135,7 @@ def run_mtp():
     adapter = BuiltinMTPMPAdapter(drafter, pg)
     pg.enable_mtp(adapter, num_draft_tokens=W)
     print(f"[repro] MTP loaded W={W}", flush=True)
-    logits, state = pg.forward_state(ids, last_id_only=True, cpu_logits=True,
-                                     return_row_states=True)
+    logits, state = pg.forward_state(ids, last_id_only=True, cpu_logits=True)
     drv = MTPMPDriver(pg, adapter, window=W, heal=True)
     drv.begin(ids, logits, state)
     print(f"[repro] begin cur={pg.cache.current_seq_len} expected_pos={drv.expected_pos}", flush=True)

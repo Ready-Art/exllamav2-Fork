@@ -54,7 +54,7 @@ void gdn_recurrent_scan
     }
     TORCH_CHECK(out.sizes() == v.sizes(), "out shape mismatch");
     TORCH_CHECK(DK == 128, "gdn_recurrent_scan: only DK=128 instantiated (got ", DK, ")");
-    TORCH_CHECK(DV >= DK && DV <= 1024 && DV % 32 == 0, "gdn_recurrent_scan: bad DV ", DV);
+    TORCH_CHECK(DV >= 32 && DV <= 1024 && DV % 32 == 0, "gdn_recurrent_scan: bad DV ", DV);
     TORCH_CHECK(q.is_contiguous() && k.is_contiguous() && v.is_contiguous() &&
                 g.is_contiguous() && beta.is_contiguous() && state.is_contiguous() && out.is_contiguous(),
                 "gdn_recurrent_scan: tensors must be contiguous");

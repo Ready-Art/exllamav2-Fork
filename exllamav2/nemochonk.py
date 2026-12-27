@@ -373,13 +373,25 @@ class ExLlamaV2GDPAttention(ExLlamaV2Module):
     def _replay(self, stage, bi, n, ssm):
         co = stage["qkv"][bi:bi + 1, :n]
         B = 1
-        qc, kc, vc = co.split([self.kd, self.kd * self.hh, self.vd * self.hh], dim=-1)
-        qh = qc.view(B, n, self.nk, self.dk)
-        kh = kc.view(B, n, self.nk, self.hh, self.dk)
-        vh = vc.view(B, n, self.nv, self.hh, self.dv)
         beta = stage["beta"][bi:bi + 1, :n]
         g = stage["g"][bi:bi + 1, :n]
-        self._scan(qh, kh, vh, g, beta, ssm, False)
+        if self.is_tp:
+            # Staged qkv/beta/g are RANK-LOCAL (value-head shard); split + scan
+            # with local dims, not the full-model kd/vd/nk/nv (the old full-dim
+            # split crashed: sum 16896 vs rank-local 4224).
+            nk_l, nv_l = self.tp_nv // self.group, self.tp_nv
+            kd, vd = self.kd_local, self.vd_local
+            qc, kc, vc = co.split([kd, kd * self.hh, vd * self.hh], dim=-1)
+            qh = qc.view(B, n, nk_l, self.dk)
+            kh = kc.view(B, n, nk_l, self.hh, self.dk)
+            vh = vc.view(B, n, nv_l, self.hh, self.dv)
+            self._scan_local(qh, kh, vh, g, beta, ssm, nk_l, nv_l, False)
+        else:
+            qc, kc, vc = co.split([self.kd, self.kd * self.hh, self.vd * self.hh], dim=-1)
+            qh = qc.view(B, n, self.nk, self.dk)
+            kh = kc.view(B, n, self.nk, self.hh, self.dk)
+            vh = vc.view(B, n, self.nv, self.hh, self.dv)
+            self._scan(qh, kh, vh, g, beta, ssm, False)
 
     # ---- MP rank-local TP (value-head shard; nk==nv so q/k shard identically)
 
