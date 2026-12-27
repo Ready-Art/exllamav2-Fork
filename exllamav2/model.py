@@ -2275,11 +2275,19 @@ class ExLlamaV2:
             # static buffer is recorded INSIDE the graph, so every replay refreshes it.
             state_buf = None
             aux_buf = None
+            # NemoChonk taps the WIDE-RESIDUAL stream (num_residuals * hidden_size)
+            # at head_layer_idx-1, not the single-stream hidden_size. Size the static
+            # state buffer to the actual tapped width, else state_buf.copy_(x)
+            # mismatches (H 3072 vs 3H 9216) and aborts BOTH bonus-decode and verify
+            # capture -> tp_graph.disable -> the whole path regresses to eager.
+            _state_w = self.config.hidden_size
+            if getattr(self.config.arch.lm, "nemochonk", False):
+                _state_w *= self.config.nemo_num_residuals
             if state_mode == 1:
-                state_buf = torch.empty((batch_size, 1, self.config.hidden_size),
+                state_buf = torch.empty((batch_size, 1, _state_w),
                                         dtype = _h0.dtype, device = ctx.device)
             elif state_mode == 2:
-                state_buf = torch.empty((batch_size, seq_len, self.config.hidden_size),
+                state_buf = torch.empty((batch_size, seq_len, _state_w),
                                         dtype = _h0.dtype, device = ctx.device)
             elif state_mode == 3:
                 # DFlash aux: one full-width residual snapshot per tap, in

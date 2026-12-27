@@ -40,7 +40,9 @@ class BuiltinMTPMPAdapter:
         self.is_dflash = False
         self.is_builtin = True
         self.num_draft_tokens = drafter.num_draft_tokens
-        self.backbone_hidden_size = drafter.hidden_size
+        # NemoChonk pipes the pre-readout wide-residual (num_residuals * H); other
+        # built-in drafters report backbone_hidden_size == hidden_size.
+        self.backbone_hidden_size = getattr(drafter, "backbone_hidden_size", drafter.hidden_size)
         # Append-capable prefill (prompt-cache reuse/restore prefills only the
         # suffix at its absolute start position). Qwen3.5 chain: yes; Qwen4-Exp: no.
         self._prefill_append = "start_pos" in inspect.signature(drafter.prefill).parameters
