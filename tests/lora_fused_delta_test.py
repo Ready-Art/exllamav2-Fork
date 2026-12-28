@@ -38,15 +38,19 @@ def run_case(name, n_adapters, in_f, out_f, r_list, rows=5, a_slice=None):
     lin._build_lora_fused(loras)
     full_in = in_f
     local_in = (a_slice[1] - a_slice[0]) if a_slice else in_f
-    x = torch.randn(rows, local_in, dtype=torch.float32)
-    out = torch.zeros(rows, out_f, dtype=torch.float32)
-    lin._lora_fused_mm(x.half(), out.half(), a_slice=a_slice)
-    expect = torch.zeros(rows, out_f, dtype=torch.float32)
-    for a, b in zip(aa, bb):
+    x = torch.randn(rows, local_in, dtype=torch.float32).half()
+    # out must BE the fp16 buffer addmm writes into (out.half() would copy and
+    # discard the result). Compare fused vs per-adapter in the SAME fp16 precision.
+    out = torch.zeros(rows, out_f, dtype=torch.half)
+    lin._lora_fused_mm(x, out, a_slice=a_slice)
+    expect = torch.zeros(rows, out_f, dtype=torch.half)
+    for l in loras:
+        a = lin.lora_a_tp[l]
+        b = lin.lora_b_tp[l]
         a_use = a[a_slice[0]:a_slice[1]] if a_slice else a
-        expect += (x @ a_use) @ b
-    err = (out.float() - expect).abs().max().item()
-    ok = err < 2e-2
+        expect += torch.matmul(torch.matmul(x, a_use), b)
+    err = (out.float() - expect.float()).abs().max().item()
+    ok = err < 1e-2
     print(f"[{'PASS' if ok else 'FAIL'}] {name}: max_abs_err={err:.5f} "
           f"A_fused{tuple(lin.lora_a_fused.shape)} B_fused{tuple(lin.lora_b_fused.shape)}")
     return ok
