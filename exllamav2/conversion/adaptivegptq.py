@@ -332,6 +332,11 @@ class AdaptiveGPTQ:
         this concurrently on three threads would race. quant-plan.md §6.4 / R11.
         """
 
+        # RTN fast lane needs no Hessian inverse (no error compensation). Still run
+        # the rest: HAD rotation of H, the AWQ protection scale, and the (identity)
+        # activation order are all required for the EXL2.5 stored-space quant.
+        no_h_inv = no_h_inv or getattr(self, "exl25_rtn", False)
+
         with torch.inference_mode():
 
             if self.hessian is None or self.num_batches == 0:
@@ -596,6 +601,99 @@ class AdaptiveGPTQ:
             q = q.to(dev)
             self.layer.weight.data = q
             self.weights = q.T
+
+
+    def quantize_exl25_rtn(self, keep_qweight = False, apply = False):
+        """EXL2.5 uniform fast lane, round-to-nearest (no GPTQ error compensation,
+        no Hessian inverse). Mirrors quantize()'s transforms/packing exactly — the
+        weights are already HAD-rotated + AWQ-scaled in stored space by
+        stage_weights/configure, and prepare_hessian(no_h_inv=True) set the AWQ
+        scale + identity perm — but quantizes each group with quantize_range_inplace
+        (independent per-group RTN) instead of the serial hessian error propagation.
+        Near-identical quality at >=6-bit; removes the O(out*in^2) recursion and the
+        O(in^3) inversion (the dominant conversion cost)."""
+
+        with torch.inference_mode():
+
+            current_device = self.quant_device
+            max_devices = torch.cuda.device_count()
+
+            weights_cpu = self.weights.cpu()
+
+            done = False
+            while not done:
+
+                try:
+
+                    weights = weights_cpu.to(torch.device(current_device)).clone()
+
+                    if keep_qweight:
+                        self.qweight = torch.zeros_like(weights, dtype = torch.short)
+
+                    num_groups = 0
+                    for bits_idx in range(len(self.bits)):
+                        num_groups += self.bits_groups[bits_idx]
+
+                    scale = []
+                    qscale = []
+                    qscale_max = torch.empty((num_groups,), dtype = torch.float, device = torch.device(current_device))
+                    qgroups = []
+
+                    group_idx = 0
+
+                    b = 0
+                    for bits_idx, bits in enumerate(self.bits):
+                        quantizer = AdaptiveQuantizer(bits = bits, scale_bits = self.scale_bits)
+
+                        for group in range(self.bits_groups[bits_idx]):
+                            a = b
+                            b = min(a + self.group_size[bits], self.rows)
+
+                            qgroups.append(bits)
+                            qgroups.append(0)
+
+                            quantizer.find_params(weights[a : b, :])
+                            scale.append(quantizer.scale)
+                            qscale.append(quantizer.qscale)
+                            qscale_max[group_idx] = quantizer.qscale_max
+
+                            ext_c.quantize_range_inplace(weights,
+                                                         quantizer.scale,
+                                                         self.qweight if keep_qweight else none_tensor,
+                                                         quantizer.qzero,
+                                                         quantizer.maxq,
+                                                         a,
+                                                         b)
+
+                            group_idx += 1
+
+                    # RTN quantized the weights in place; that buffer is the quant.
+                    self.quant = weights
+                    done = True
+
+                except torch.cuda.OutOfMemoryError as e:
+                    current_device += 1
+                    print(f" !! Out of memory (Q), moving to device {current_device}")
+                    if current_device == max_devices:
+                        raise e
+                    self.quant_device = current_device
+
+            self.quant = self.quant.to(self.out_dev())
+            self.invperm = torch.argsort(self.perm).to(self.out_dev())
+
+            self.scale = torch.stack(scale, dim = 0).to(self.out_dev())
+            self.qscale = torch.stack(qscale, dim = 0).to(self.out_dev())
+            self.qscale_max = qscale_max.to(torch.float16).to(self.out_dev())
+            self.qgroups = torch.tensor(qgroups, dtype = torch.short).to(self.out_dev())
+
+            weights = None
+            scale = None
+            qscale = None
+            qscale_max = None
+            qgroups = None
+
+            if apply:
+                self.apply_quant()
 
 
     def quantize(self, keep_qweight = False, apply = False):

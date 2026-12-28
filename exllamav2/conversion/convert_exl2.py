@@ -61,6 +61,11 @@ parser.add_argument("-x25h", "--exl25_hadamard", action = "store_true",
 parser.add_argument("-x25a", "--exl25_awq", action = "store_true",
                     help = "EXL2.5: AWQ-style per-channel protection scaling from calibration activations "
                            "(requires --exl25_uniform_bits).")
+parser.add_argument("-x25rtn", "--exl25_rtn", action = "store_true",
+                    help = "EXL2.5: round-to-nearest fast lane (requires --exl25_uniform_bits). Skips the GPTQ "
+                           "error-compensation recursion and Hessian inversion (keeps HAD/AWQ + one calibration "
+                           "forward for AWQ scales). Much faster; near-identical quality at >=6-bit. Opt-in; "
+                           "validate coherence before relying on it.")
 
 args = parser.parse_args()
 
@@ -185,13 +190,14 @@ job = {"in_dir": args.in_dir,
        "exl25": ({"uniform_bits": args.exl25_uniform_bits,
                  "group_size": args.exl25_group_size,
                  "hadamard": args.exl25_hadamard,
-                 "awq": args.exl25_awq}
-                if args.exl25_uniform_bits or args.exl25_hadamard or args.exl25_awq else None),
+                 "awq": args.exl25_awq,
+                 "rtn": args.exl25_rtn}
+                if args.exl25_uniform_bits or args.exl25_hadamard or args.exl25_awq or args.exl25_rtn else None),
        "progress": "begin"}
 
 if job["exl25"]:
-    if (job["exl25"]["hadamard"] or job["exl25"]["awq"]) and not job["exl25"]["uniform_bits"]:
-        print(" ## Error: --exl25_hadamard / --exl25_awq require --exl25_uniform_bits (fast lane)")
+    if (job["exl25"]["hadamard"] or job["exl25"]["awq"] or job["exl25"]["rtn"]) and not job["exl25"]["uniform_bits"]:
+        print(" ## Error: --exl25_hadamard / --exl25_awq / --exl25_rtn require --exl25_uniform_bits (fast lane)")
         sys.exit()
     print(f" -- EXL2.5: {job['exl25']}")
 

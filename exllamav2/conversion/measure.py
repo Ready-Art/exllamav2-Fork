@@ -110,7 +110,10 @@ def test_quant(source: ExLlamaV2Linear,
     for qp in qparams:
 
         lq.configure(qp.group_size, qp.bits, qp.bits_prop, qp.scale_bits)
-        lq.quantize()
+        if getattr(lq, "exl25_rtn", False):
+            lq.quantize_exl25_rtn()
+        else:
+            lq.quantize()
         quantized = lq.apply_temp()
         quantized.to("cpu")
 

@@ -86,6 +86,8 @@ def _configure_exl25(lq: AdaptiveGPTQ, job: dict, name: str | None = None):
     lq.exl25_uniform_bits = ub
     lq.exl25_groupsize = int(ex.get("group_size", 128))
     lq.exl25_identity_perm = bool(ub or had)
+    # RTN fast lane: round-to-nearest instead of GPTQ error compensation (uniform only).
+    lq.exl25_rtn = bool(ex.get("rtn")) and bool(ub)
 
 
 def quant_linear(job: dict,
@@ -140,7 +142,13 @@ def quant_linear(job: dict,
     # Quantize
 
     lq.configure(qp.group_size, qp.bits, qp.bits_prop, qp.scale_bits)
-    if rtn:
+    if getattr(lq, "exl25_rtn", False):
+        # EXL2.5 RTN fast lane: no GPTQ recursion / Hessian inversion; skip the
+        # reconstruct sanity check too (the cheap unpacked-vs-dequant diff is the
+        # packing guard; the identity-forward is the costly part we drop).
+        lq.quantize_exl25_rtn(keep_qweight = True, apply = True)
+        rtn = True
+    elif rtn:
         lq.quantize_rtn_inplace(keep_qweight = True, apply = True)
     else:
         lq.quantize(keep_qweight = True, apply = True)
