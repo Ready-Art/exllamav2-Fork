@@ -53,9 +53,16 @@ class ExLlamaV2Lora:
         self.tensors = {}
         self.target_modules = {}
         self.bias_ignored = False
+        # User-requested strength (config scaling), kept separate from the
+        # alpha/r factor folded into lora_scaling below. Replacement tables
+        # (modules_to_save) blend with THIS weight in combine mode.
+        self.lora_user_scaling = float(lora_scaling)
         self.lora_scaling = lora_scaling
         self.embed_tokens = None
         self.lm_head = None
+        # Muse-Glimmer gate-fused q_proj: adapter q/gate halves buffered per
+        # module during the key loop, expanded into the fused layout after it.
+        self._gate_fuse_buf = {}
 
         # Compatibility check. The TP path (theplan.md §13) applies LoRA as explicit
         # dtype-safe matmul deltas on the projection outputs, so an FP32 residual
@@ -216,6 +223,37 @@ class ExLlamaV2Lora:
                 continue
 
             decoder_layer = decoder_layer.replace("_checkpoint_wrapped_module.", "")
+
+            # Muse-Glimmer: self_attn.gate_proj is FUSED into q_proj at load
+            # (per-head interleaved [q(hd), gate(hd)] rows, module.py
+            # _maybe_fuse_gate). There is no standalone gate_proj module, and
+            # the fused q_proj is 2x the adapter's q_proj width. Buffer both
+            # halves here and expand them into the fused layout after the loop
+            # (see _finalize_gate_fuse). Qwen3.5-style native fused q_proj has
+            # no _gate_fuse_key and full-width adapter tensors -> normal path.
+            if decoder_part == "self_attn" and decoder_layer in ("q_proj", "gate_proj"):
+                qmod = self.model.modules_dict.get(prefix + str(decoder_idx) + ".self_attn.q_proj")
+                if qmod is not None and getattr(qmod, "_gate_fuse_key", None) is not None:
+                    half = "gate" if decoder_layer == "gate_proj" else "q"
+                    if lora_half == "lora_A":
+                        if tensor.shape[1] != qmod.in_features:
+                            raise ValueError(f" ## Error: incompatible tensor shape in {self.lora_path}: {key}")
+                        t = tensor.T.contiguous()
+                    elif lora_half == "lora_B":
+                        if tensor.shape[0] != qmod.out_features // 2:
+                            raise ValueError(f" ## Error: incompatible tensor shape in {self.lora_path}: {key}")
+                        t = tensor.T.contiguous()
+                        if self.lora_scaling != 1.0: t.mul_(self.lora_scaling)
+                    else:
+                        raise ValueError(f" ## Error: unsupported layer in {self.lora_path}: {key}")
+                    if t.dtype == torch.bfloat16 or t.dtype == torch.float32:
+                        t = t.to(torch.float16)
+                    elif t.dtype != torch.float16:
+                        raise ValueError(f" ## Error: unsupported tensor dtype in {self.lora_path}")
+                    self._gate_fuse_buf.setdefault(qmod, {}).setdefault(half, {})[lora_half] = t
+                    self.target_modules[target_key] = qmod
+                    continue
+
             target_module = self.model.modules_dict.get(prefix + str(decoder_idx) + "." + decoder_part + "." + decoder_layer)
             if target_module is None:
                 raise ValueError(f" ## Error: LoRA target not in model: {prefix}{decoder_idx}.{decoder_part}.{decoder_layer}")
@@ -279,7 +317,43 @@ class ExLlamaV2Lora:
             self.tensors[target_key] = tensor
             self.target_modules[target_key] = target_module
 
+        self._finalize_gate_fuse()
         self.model.update_loras()
+
+
+    def _finalize_gate_fuse(self):
+        """Expand buffered q/gate adapter halves into the fused q_proj layout.
+
+        Fused rows are per-head [q(hd), gate(hd)]. A half's B (r, nq*hd) is
+        scattered into a zero (r, nq*2*hd) at its slot, so the delta lands only
+        on its own rows. When BOTH halves target the same module their ranks
+        concatenate: (x @ [A_q|A_g]) @ [B_q_exp; B_g_exp] = the interleaved sum
+        of the two deltas (the zero slots keep them disjoint).
+        """
+        for qmod, halves in self._gate_fuse_buf.items():
+            nq, hd = qmod._gate_fuse_heads, qmod._gate_fuse_hd
+            a_parts, b_parts = [], []
+            for half in ("q", "gate"):
+                h = halves.get(half)
+                if h is None: continue
+                a, b = h.get("lora_A"), h.get("lora_B")
+                if a is None or b is None:
+                    raise ValueError(f" ## Error: incomplete q/gate LoRA pair for {qmod.key} in {self.lora_path}")
+                r = a.shape[1]
+                b_exp = torch.zeros(r, nq, 2, hd, dtype = b.dtype, device = b.device)
+                b_exp[:, :, 0 if half == "q" else 1, :] = b.view(r, nq, hd)
+                a_parts.append(a)
+                b_parts.append(b_exp.reshape(r, nq * 2 * hd))
+            a_f = torch.cat(a_parts, dim = 1) if len(a_parts) > 1 else a_parts[0]
+            b_f = torch.cat(b_parts, dim = 0) if len(b_parts) > 1 else b_parts[0]
+            a_f = safe_move_tensor(a_f.contiguous(), qmod.device())
+            b_f = safe_move_tensor(b_f.contiguous(), qmod.device())
+            qmod.lora_a_tensors[self] = a_f
+            qmod.lora_b_tensors[self] = b_f
+            for tk, tm in self.target_modules.items():
+                if tm is qmod and tk not in self.tensors:
+                    self.tensors[tk] = a_f if tk.endswith("lora_A.weight") else b_f
+        self._gate_fuse_buf = {}
 
 
     def unload(self):

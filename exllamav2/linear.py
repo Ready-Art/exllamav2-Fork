@@ -463,13 +463,20 @@ class ExLlamaV2Linear(ExLlamaV2Module):
 
         # Linear forward
 
-        if self.key == 'lm_head' and loras is not None and loras[0].lm_head is not None:
-            hidden_states_out = loras[0].lm_head(hidden_states)
+        _blend_heads = None
+        if self.key == 'lm_head' and loras is not None:
+            _tl = [l for l in loras if l.lm_head is not None]
+            if len(_tl) == 1:
+                hidden_states_out = _tl[0].lm_head(hidden_states)
 
-            if intermediates:
-                return {"hidden_states": hidden_states_out}
-            else:
-                return hidden_states_out
+                if intermediates:
+                    return {"hidden_states": hidden_states_out}
+                else:
+                    return hidden_states_out
+            elif len(_tl) > 1:
+                # Several trained full heads: base logits from the normal path
+                # below, then strength-weighted delta blend (combine semantics).
+                _blend_heads = _tl
 
         if self.q_handle is not None and not force_recons:
 
@@ -523,9 +530,11 @@ class ExLlamaV2Linear(ExLlamaV2Module):
             # shards + masks -> graph-safe. Single-device (no masks): first adapter
             # wins, matching the legacy loras[0] semantics.
             _head_shards = getattr(self, "lora_head_shards", None)
-            if _head_shards:
+            if _head_shards and _blend_heads is None:
                 _hctx = getattr(self.model, "tp_context", None)
                 _hmasks = _hctx.lora_masks if _hctx is not None else None
+                _hcomb = getattr(_hctx, "lora_combine_rows", None) if _hctx is not None else None
+                _base_out = hidden_states_out.clone() if _hcomb is not None else None
                 for _lora, _hw in _head_shards.items():
                     if _hw is None:
                         continue
@@ -541,11 +550,20 @@ class ExLlamaV2Linear(ExLlamaV2Module):
                         _mask = _hmasks.get(_lora)
                         if _mask is not None:
                             if hidden_states.dim() == 3:
-                                _m = _mask[:hidden_states.shape[0]].view(-1, 1, 1).bool()
+                                _sel = _mask[:hidden_states.shape[0]].view(-1, 1, 1)
+                                _c = _hcomb[:hidden_states.shape[0]].view(-1, 1, 1) if _hcomb is not None else None
                             else:
                                 _ql = _hctx.lora_q_len or 1
-                                _m = _mask[:hidden_states.shape[0] // _ql].repeat_interleave(_ql).unsqueeze(-1).bool()
-                            hidden_states_out = torch.where(_m, _alt, hidden_states_out)
+                                _sel = _mask[:hidden_states.shape[0] // _ql].repeat_interleave(_ql).unsqueeze(-1)
+                                _c = _hcomb[:hidden_states.shape[0] // _ql].repeat_interleave(_ql).unsqueeze(-1) if _hcomb is not None else None
+                            if _c is not None:
+                                # Routing rows: exact replacement; combine rows:
+                                # base + w*(adapter - base) summed over adapters.
+                                hidden_states_out = torch.where((_sel * (1 - _c)).bool(), _alt, hidden_states_out)
+                                _w = getattr(_lora, "lora_user_scaling", 1.0)
+                                hidden_states_out = hidden_states_out + (_sel * _c * _w).to(hidden_states_out.dtype) * (_alt - _base_out)
+                            else:
+                                hidden_states_out = torch.where(_sel.bool(), _alt, hidden_states_out)
                         else:
                             hidden_states_out = _alt
                             break
@@ -562,6 +580,22 @@ class ExLlamaV2Linear(ExLlamaV2Module):
                 _shape = hidden_states_out.shape
                 _full = _ctx._gather_nccl(hidden_states_out.view(-1, _shape[-1]), BROADCAST_VC, 1, tag = 3)
                 hidden_states_out = _full.view(_shape[:-1] + (_full.shape[-1],))
+
+        if _blend_heads is not None:
+            # Single-device multiple trained heads: delta blend on the base
+            # logits. The fp16 base path already applied bias/prescale, so
+            # match that on the adapter logits; the q_handle path did not.
+            _base = hidden_states_out.clone()
+            _base_scaled = self.q_handle is None or force_recons
+            for _lora in _blend_heads:
+                _alt = _lora.lm_head(hidden_states)
+                if _base_scaled:
+                    if self.has_bias:
+                        _alt = _alt + self.get_bias_tensor()
+                    if self.prescale != 1:
+                        _alt = _alt * self.prescale
+                _w = getattr(_lora, "lora_user_scaling", 1.0)
+                hidden_states_out = hidden_states_out + _w * (_alt - _base)
 
         # Evaluate LoRAs
 

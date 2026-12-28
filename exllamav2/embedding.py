@@ -276,12 +276,24 @@ class ExLlamaV2Embedding(ExLlamaV2Module):
                 _shards = getattr(self, "lora_embed_shards", {})
                 if _shards:
                     _B = ids.shape[0]
+                    _comb = getattr(_ctx, "lora_combine_rows", None) if _ctx is not None else None
+                    _base_part = part.clone() if _comb is not None else None
                     for _lora, _shard in _shards.items():
                         _mask = _masks.get(_lora) if _masks is not None else None
                         _lp = torch.nn.functional.embedding(local, _shard)
                         _lp.mul_(in_range.to(_lp.dtype))
                         if _mask is not None:
-                            part = torch.where(_mask[:_B].view(_B, 1, 1).bool(), _lp, part)
+                            _sel = _mask[:_B].view(_B, 1, 1)
+                            if _comb is not None:
+                                _c = _comb[:_B].view(_B, 1, 1)
+                                # Routing rows: exact replacement (§13 semantics).
+                                part = torch.where((_sel * (1 - _c)).bool(), _lp, part)
+                                # Combine rows: base + w*(adapter - base), summed
+                                # over adapters; w = the user-requested strength.
+                                _w = getattr(_lora, "lora_user_scaling", 1.0)
+                                part = part + (_sel * _c * _w) * (_lp - _base_part)
+                            else:
+                                part = torch.where(_sel.bool(), _lp, part)
                         elif loras is not None and _lora in loras:
                             part = _lp
                 import torch.distributed as dist
@@ -297,17 +309,37 @@ class ExLlamaV2Embedding(ExLlamaV2Module):
                 _ids = hidden_states
                 _B = _ids.shape[0]
                 hidden_states = self.embedding(_ids)
+                _comb = getattr(_ctx, "lora_combine_rows", None) if _ctx is not None else None
+                _base_emb = hidden_states.clone() if _comb is not None else None
                 for _lora in loras:
                     if _lora.embed_tokens is None:
                         continue
                     _mask = _masks.get(_lora)
                     _le = _lora.embed_tokens(_ids)
                     if _mask is not None:
-                        hidden_states = torch.where(_mask[:_B].view(_B, 1, 1).bool(), _le, hidden_states)
+                        _sel = _mask[:_B].view(_B, 1, 1)
+                        if _comb is not None:
+                            _c = _comb[:_B].view(_B, 1, 1)
+                            hidden_states = torch.where((_sel * (1 - _c)).bool(), _le, hidden_states)
+                            _w = getattr(_lora, "lora_user_scaling", 1.0)
+                            hidden_states = hidden_states + (_sel * _c * _w) * (_le - _base_emb)
+                        else:
+                            hidden_states = torch.where(_sel.bool(), _le, hidden_states)
                     else:
                         hidden_states = _le
-            elif loras is not None and loras[0].embed_tokens is not None:
-                hidden_states = loras[0].embed_tokens(hidden_states)
+            elif loras is not None and any(l.embed_tokens is not None for l in loras):
+                # Single-device: one trained table replaces (legacy semantics);
+                # several blend as base + sum of strength-weighted deltas.
+                _tl = [l for l in loras if l.embed_tokens is not None]
+                if len(_tl) == 1:
+                    hidden_states = _tl[0].embed_tokens(hidden_states)
+                else:
+                    _ids = hidden_states
+                    _base_emb = self.embedding(_ids)
+                    hidden_states = _base_emb.clone()
+                    for _lora in _tl:
+                        _w = getattr(_lora, "lora_user_scaling", 1.0)
+                        hidden_states = hidden_states + _w * (_lora.embed_tokens(_ids) - _base_emb)
             else:
                 hidden_states = self.embedding(hidden_states)
 

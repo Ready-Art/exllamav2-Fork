@@ -4791,6 +4791,9 @@ class TPProcessGroup:
         self._loras.append(lora)
         lid = len(self._loras)
         assert all(i == lid for i in ids), "LoRA load order desync across ranks"
+        # Combine-mode stack generation: every load/unload changes the effective
+        # weights of the combined identity, so cached lineages must not survive it.
+        self._lora_gen = getattr(self, "_lora_gen", 0) + 1
         return lid
 
     @_fanout_drain
@@ -4802,6 +4805,7 @@ class TPProcessGroup:
         for l in getattr(self, "_loras", []):
             l.unload()
         self._loras = []
+        self._lora_gen = getattr(self, "_lora_gen", 0) + 1
         lids = getattr(self.cache, "lora_ids", None)
         if lids:
             for r in range(len(lids)):
@@ -4842,6 +4846,16 @@ class TPProcessGroup:
     def row_lora(self, row: int) -> int:
         lids = getattr(self.cache, "lora_ids", None)
         return lids[row] if lids else 0
+
+    def combined_lora_id(self) -> int:
+        """Combine-mode identity: ALL loaded adapters apply to every row, each at
+        its own strength. Negative so any stack change (generation bump on load /
+        unload) mismatches cached lineages and forces a re-prefill (§13 identity
+        rule). 0 when no adapters are loaded. Deterministic for a given load
+        sequence, so prompt-cache bundles survive a restart with the same stack."""
+        if not getattr(self, "_loras", []):
+            return 0
+        return -getattr(self, "_lora_gen", 1)
 
     @_fanout_drain
     def prefill_staging_begin(self, row, needed):

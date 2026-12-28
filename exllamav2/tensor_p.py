@@ -429,25 +429,37 @@ class TPContext:
                 if lora not in self.lora_masks:
                     self.lora_masks[lora] = torch.zeros(
                         max(max_batch, 1), dtype = torch.half, device = self.device)
+            if not hasattr(self, "lora_combine_rows"):
+                self.lora_combine_rows = torch.zeros(
+                    max(max_batch, 1), dtype = torch.half, device = self.device)
         for lora in list(self.lora_masks):
             if lora not in loras:
                 del self.lora_masks[lora]
 
     def stage_lora_masks(self, loras: list, row_lora_ids: list, q_len: int):
         """Refresh every adapter's mask for the current batch rows. ``row_lora_ids``
-        is the per-batch-row adapter index (0 = base, i+1 = loras[i]). Host-side write
-        into the persistent device buffer — runs OUTSIDE capture, before replay."""
+        is the per-batch-row adapter index (0 = base, i+1 = loras[i], NEGATIVE =
+        combine mode: ALL loaded adapters apply to that row, each at its own
+        pre-scaled strength). Host-side write into the persistent device buffer —
+        runs OUTSIDE capture, before replay."""
         self.lora_q_len = q_len
+        rows = len(row_lora_ids)
+        comb = getattr(self, "lora_combine_rows", None)
+        if comb is not None:
+            cvals = torch.tensor([1.0 if lid < 0 else 0.0 for lid in row_lora_ids],
+                                 dtype = torch.half, device = comb.device)
+            comb[:rows].copy_(cvals)
+            if rows < comb.numel():
+                comb[rows:].zero_()
         if not loras:
             return
-        rows = len(row_lora_ids)
         for i, lora in enumerate(loras):
-            active = any(lid == i + 1 for lid in row_lora_ids)
+            active = any(lid == i + 1 or lid < 0 for lid in row_lora_ids)
             self.lora_host_active[lora] = active
             m = self.lora_masks.get(lora)
             if m is None:
                 continue
-            vals = torch.tensor([1.0 if lid == i + 1 else 0.0 for lid in row_lora_ids],
+            vals = torch.tensor([1.0 if (lid == i + 1 or lid < 0) else 0.0 for lid in row_lora_ids],
                                 dtype = torch.half, device = m.device)
             m[:rows].copy_(vals)
             if rows < m.numel():
