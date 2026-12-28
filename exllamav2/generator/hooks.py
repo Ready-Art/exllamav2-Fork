@@ -1,4 +1,5 @@
 from __future__ import annotations
+import re
 import torch
 from typing import Callable
 from dataclasses import dataclass, field
@@ -44,12 +45,25 @@ class ExLlamaV2ReasoningBudget:
         # mid-tool-call (truncating long write_file content). A new channel header
         # ends the thought phase cleanly (no force).
         self.channel_tag = getattr(gen_settings, "reasoning_channel_tag", None)
+        # The thought channel's OWN recipient header (Muse " to=self"). A re-open
+        # of it is still reasoning, not a transition out -- see _observe.
+        self.self_channel = getattr(gen_settings, "reasoning_self_channel", None)
         self.in_reasoning = bool(getattr(gen_settings, "reasoning_budget_start_open", False))
         self.count = 0
         self.spent = False
         self.force_ids: list = []
         self.force_pos = 0
         self.tail: list = []
+        # Thought-loop guard (model-agnostic): a model stuck "correcting" itself
+        # near-verbatim repeats a thought block; force the closer early instead of
+        # burning the whole budget (or running free if the channel disarmed). Opt
+        # out with reasoning_loop_guard=False. Conservative: a >=loop_match fraction
+        # of a >=32-token block repeated consecutively, after loop_min tokens.
+        self.loop_guard = bool(getattr(gen_settings, "reasoning_loop_guard", True))
+        self.loop_min = int(getattr(gen_settings, "reasoning_loop_min_tokens", 256) or 256)
+        self.loop_match = float(getattr(gen_settings, "reasoning_loop_match", 0.9) or 0.9)
+        self.loop_buf: list = []
+        self._loop_next_check = self.loop_min
 
     @property
     def enabled(self) -> bool:
@@ -103,6 +117,10 @@ class ExLlamaV2ReasoningBudget:
             return
 
         self.count += 1
+        if self.loop_guard:
+            self.loop_buf.append(tid)
+            if len(self.loop_buf) > 4096:
+                del self.loop_buf[0]
         window = self.tokenizer.decode(torch.tensor(self.tail, dtype=torch.long), decode_special_tokens=True)
         if self.end_tag in window:
             # Model closed the channel itself -- the budget no longer applies.
@@ -110,18 +128,57 @@ class ExLlamaV2ReasoningBudget:
             self.spent = True
             return
         if self.channel_tag and self.count > 1 and self.channel_tag in window:
-            # Muse: a NEW recipient channel header (" to=<tool/user><|message|>")
-            # ends the thought phase even without <|eom|>. The opener's own header
-            # is behind the arm-reset frontier, so a header here is a transition
-            # (to the answer or a tool call) -- stop counting, never force mid-call.
-            self.in_reasoning = False
-            self.spent = True
-            return
+            # Muse: a recipient channel header (" to=<recipient><|message|>").
+            # Only a transition to a NON-self recipient (answer/tool) ends thought.
+            # A re-open of the SAME thought channel (" to=self") is still reasoning
+            # -- a correction loop that re-opens thought must stay capped/guarded,
+            # not disarm the budget and run free. A forming header (no complete
+            # recipient yet) is ignored until the recipient token arrives.
+            recipients = re.findall(re.escape(self.channel_tag) + r"([A-Za-z_][A-Za-z0-9_]*)", window)
+            self_rec = self.self_channel[len(self.channel_tag):] if self.self_channel else None
+            if any(r != self_rec for r in recipients):
+                self.in_reasoning = False
+                self.spent = True
+                return
+            if recipients:
+                # Self re-open: reset the frontier past the re-opened header so it
+                # does not re-trigger, and keep counting thought tokens.
+                self.tail = [tid]
+        # Thought-loop guard: a near-verbatim repeating block means the model is
+        # stuck correcting itself -- force the closer now rather than burn the cap.
+        if self.loop_guard and self.count >= self._loop_next_check:
+            self._loop_next_check = self.count + 32
+            if self._detect_loop():
+                self._prepare_force()
+                if not self.force_ids:
+                    self.spent = True
+                    self.in_reasoning = False
+                return
         if self.count >= self.budget:
             self._prepare_force()
             if not self.force_ids:
                 self.spent = True
                 self.in_reasoning = False
+
+    def _detect_loop(self):
+        """True when the recent thought near-verbatim repeats a consecutive block
+        (a correction loop). Conservative: >=32-token period, >=loop_match token
+        equality between the two adjacent blocks. Legitimate reasoning revisits
+        topics with varied phrasing and does not repeat long blocks verbatim."""
+        buf = self.loop_buf
+        n = len(buf)
+        for P in (32, 64, 128, 256):
+            if n < 2 * P:
+                continue
+            a = buf[n - 2 * P: n - P]
+            b = buf[n - P: n]
+            eq = 0
+            for x, y in zip(a, b):
+                if x == y:
+                    eq += 1
+            if eq >= self.loop_match * P:
+                return True
+        return False
 
     def observe(self, token):
         """Batch-driver observer: track the token and arm forcing at the cap, but
