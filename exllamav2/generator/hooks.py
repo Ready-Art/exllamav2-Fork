@@ -162,23 +162,40 @@ class ExLlamaV2ReasoningBudget:
 
     def _detect_loop(self):
         """True when the recent thought near-verbatim repeats a consecutive block
-        (a correction loop). Conservative: >=32-token period, >=loop_match token
+        (a correction loop). Conservative: >=16-token period, >=loop_match token
         equality between the two adjacent blocks. Legitimate reasoning revisits
-        topics with varied phrasing and does not repeat long blocks verbatim."""
+        topics with varied phrasing and does not repeat long blocks verbatim.
+
+        Period-agnostic: the old fixed-period probe (32/64/128/256) missed any
+        loop whose period fell between those values (a ~58-token sentence loop
+        never aligned, so the guard never fired and the thought ran to the cap).
+        Estimate the period from the most recent prior occurrence of a short
+        trailing anchor, then verify the two adjacent period-blocks match."""
         buf = self.loop_buf
         n = len(buf)
-        for P in (32, 64, 128, 256):
-            if n < 2 * P:
-                continue
-            a = buf[n - 2 * P: n - P]
-            b = buf[n - P: n]
-            eq = 0
-            for x, y in zip(a, b):
-                if x == y:
-                    eq += 1
-            if eq >= self.loop_match * P:
-                return True
-        return False
+        min_p = 16
+        if n < 2 * min_p:
+            return False
+        anchor = 8
+        sig = buf[n - anchor:]
+        first = sig[0]
+        found = -1
+        for j in range(n - anchor - min_p, -1, -1):
+            if buf[j] == first and buf[j:j + anchor] == sig:
+                found = j
+                break
+        if found < 0:
+            return False
+        P = (n - anchor) - found
+        if P < min_p or n < 2 * P:
+            return False
+        a = buf[n - 2 * P: n - P]
+        b = buf[n - P: n]
+        eq = 0
+        for x, y in zip(a, b):
+            if x == y:
+                eq += 1
+        return eq >= self.loop_match * P
 
     def observe(self, token):
         """Batch-driver observer: track the token and arm forcing at the cap, but
