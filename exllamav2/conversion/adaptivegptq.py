@@ -865,7 +865,12 @@ class AdaptiveGPTQ:
         gc.collect()
         torch.cuda.empty_cache()
 
-        q = q.to(self.apply_dev())
+        # self.quant is fp32 (the quantized copy of the fp32 working weights).
+        # Write back in the layer's original dtype (fp16): the post-quant
+        # calibration forward matmuls fp16 hidden states against this weight.
+        # The GPTQ path later overwrites it with the fp16 reconstruct, but the
+        # RTN fast lane returns before that write-back, so it relies on this.
+        q = q.to(device = self.apply_dev(), dtype = self.layer.weight.data.dtype)
         self.layer.weight.data = q
 
 
