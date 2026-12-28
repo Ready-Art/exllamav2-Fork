@@ -1269,6 +1269,14 @@ class ExLlamaV2:
                 for v in vars(module).values():
                     if isinstance(v, ExLlamaV2Linear):
                         for l in loras: v.prepare_tp_lora(l)
+            # Combine-mode fused delta: one rank-concatenated (A, B) per module so the
+            # forward applies a single matmul+addmm instead of one per adapter (§13 perf).
+            for module in self.modules:
+                if isinstance(module, ExLlamaV2Linear):
+                    module._build_lora_fused(loras)
+                for v in vars(module).values():
+                    if isinstance(v, ExLlamaV2Linear):
+                        v._build_lora_fused(loras)
             _cap = getattr(self, "_lora_mask_cap", None) or self.config.max_batch_size or 1
             ctx.init_lora_masks(loras, _cap)
             if self.tp_graph is not None:

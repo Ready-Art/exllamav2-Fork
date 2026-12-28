@@ -143,6 +143,13 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         # (process-lifetime) so CUDA graphs can bake their addresses.
         self.lora_a_tp = {}
         self.lora_b_tp = {}
+        # Combine-mode fused delta (theplan.md §13 perf): rank-concatenation of ALL
+        # loaded adapters' TP views, built by _build_lora_fused at update_loras time.
+        # sum_i (x@A_i)@B_i == (x @ [A_1|..|A_n]) @ [B_1;..;B_n], so combine mode
+        # applies ONE matmul+addmm per module instead of N (no per-row mask). Persistent
+        # (process-lifetime) so CUDA graphs bake the address; rebuilt on load/unload.
+        self.lora_a_fused = None
+        self.lora_b_fused = None
         self._lora_compacted = {}
         self._tp_col_range = None
         self._tp_col_perm = None
@@ -604,7 +611,15 @@ class ExLlamaV2Linear(ExLlamaV2Module):
             _row_range = getattr(self, "_tp_row_range", None)
             _col_range = getattr(self, "_tp_col_range", None)
             _tp_masks = _ctx.lora_masks if _ctx is not None else None
-            for lora in loras:
+            # Combine fast path: one rank-fused matmul+addmm, no per-row mask.
+            _fused = (_ctx is not None and getattr(_ctx, "lora_combine_all", False)
+                      and self.lora_a_fused is not None)
+            if _fused:
+                self._lora_fused_mm(
+                    hidden_states.view(-1, hidden_states.shape[-1]),
+                    hidden_states_out.view(-1, hidden_states_out.shape[-1]),
+                    a_slice = _row_range)
+            for lora in ([] if _fused else loras):
                 lora_a = self.lora_a_tensors.get(lora)
                 lora_b = self.lora_b_tensors.get(lora)
                 if lora_a is not None:
@@ -756,7 +771,12 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         # the delta at replay).
         if loras and ctx.lora_masks:
             q_len = ctx.lora_q_len or 1
-            for lora in loras:
+            _fused = (getattr(ctx, "lora_combine_all", False) and self.lora_a_fused is not None)
+            if _fused:
+                _li = lora_input.view(-1, lora_input.shape[-1]) if lora_input is not None else None
+                for hs, out, (dev, a, b) in zip(hidden_states, outputs, split):
+                    self._lora_fused_mm(_li if _li is not None else hs, out)
+            for lora in ([] if _fused else loras):
                 if not ctx.graph_mode and not ctx.lora_host_active.get(lora, True):
                     continue
                 lora_a = self.lora_a_tp.get(lora, self.lora_a_tensors.get(lora))
@@ -835,7 +855,18 @@ class ExLlamaV2Linear(ExLlamaV2Module):
             assert ctx.rank is not None, \
                 "row-parallel LoRA requires the MP rank-local path (forward_tp_row)"
             q_len = ctx.lora_q_len or 1
-            for lora in loras:
+            _fused = (getattr(ctx, "lora_combine_all", False) and self.lora_a_fused is not None)
+            if _fused:
+                partial_r = None
+                for hs, (dev, a, b) in zip(hidden_states, split):
+                    partial_r = torch.matmul(hs.to(self.lora_a_fused.dtype), self.lora_a_fused[a:b])
+                r_full = ctx.all_reduce_hidden(partial_r, "lora_r")
+                if ctx.rank == 0:
+                    if outputs[0].dtype == r_full.dtype:
+                        torch.addmm(outputs[0], r_full, self.lora_b_fused, out = outputs[0])
+                    else:
+                        outputs[0] += torch.matmul(r_full, self.lora_b_fused).to(outputs[0].dtype)
+            for lora in ([] if _fused else loras):
                 if not ctx.graph_mode and not ctx.lora_host_active.get(lora, True):
                     continue
                 lora_a = self.lora_a_tensors.get(lora)
@@ -1396,6 +1427,45 @@ class ExLlamaV2Linear(ExLlamaV2Module):
                     elif _k.endswith("lora_B.weight"):
                         lora.tensors[_k] = self.lora_b_tp[lora]
             self._lora_compacted[lora] = True
+
+    def _build_lora_fused(self, loras):
+        """Combine-mode fused delta: rank-concatenate every loaded adapter's TP views
+        on this module into one (A, B) pair. sum_i (x@A_i)@B_i == (x@A_cat)@B_cat with
+        A_cat=[A_1|..|A_n] (in, sum r) and B_cat=[B_1;..;B_n] (sum r, out). Built once
+        at update_loras (outside capture); persistent so graphs bake the address. The
+        views already carry the module's shard geometry (column B sliced, row/full kept
+        whole), so the apply sites use them exactly as the per-adapter path does."""
+        self.lora_a_fused = None
+        self.lora_b_fused = None
+        aa, bb = [], []
+        for l in loras:
+            a = self.lora_a_tp.get(l, self.lora_a_tensors.get(l))
+            b = self.lora_b_tp.get(l, self.lora_b_tensors.get(l))
+            if a is None or b is None:
+                continue
+            aa.append(a)
+            bb.append(b)
+        if not aa:
+            return
+        if len(aa) == 1:
+            self.lora_a_fused = aa[0]
+            self.lora_b_fused = bb[0]
+        else:
+            self.lora_a_fused = torch.cat(aa, dim = 1).contiguous()
+            self.lora_b_fused = torch.cat(bb, dim = 0).contiguous()
+
+    def _lora_fused_mm(self, x, out, a_slice = None):
+        """Apply the fused combine delta: one matmul + addmm into the reused GEMM
+        output, no per-row mask (combine masks are uniformly 1). a_slice selects the
+        local INPUT range for row-parallel geometry. Graph-safe (persistent A/B)."""
+        a = self.lora_a_fused
+        if a_slice is not None:
+            a = a[a_slice[0]:a_slice[1]]
+        temp = torch.matmul(x.to(a.dtype), a)
+        if out.dtype == temp.dtype:
+            torch.addmm(out, temp, self.lora_b_fused, out = out)
+        else:
+            out += torch.matmul(temp, self.lora_b_fused).to(out.dtype)
 
     def tp_load_rank_row(self, rank: int, broadcast_type_in: int, broadcast_type_out: int,
                          dim = None):

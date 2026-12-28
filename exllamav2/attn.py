@@ -3006,7 +3006,11 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                     if loras and _ctx.lora_masks and self._o_row_range is not None:
                         _q_len = _ctx.lora_q_len or 1
                         _lo, _hi = self._o_row_range
-                        for _lora in loras:
+                        _fused = (getattr(_ctx, "lora_combine_all", False)
+                                  and self.o_proj.lora_a_fused is not None)
+                        if _fused:
+                            self.o_proj._lora_fused_mm(attn_outputs[0], partial, a_slice = (_lo, _hi))
+                        for _lora in ([] if _fused else loras):
                             if not _ctx.lora_host_active.get(_lora, True):
                                 continue
                             _la = self.o_proj.lora_a_tensors.get(_lora)
@@ -3932,7 +3936,11 @@ class ExLlamaV2Attention(ExLlamaV2Module):
         if loras and ctx.lora_masks and (ctx.rank is None or ctx.rank == 0):
             _q_len = ctx.lora_q_len or 1
             torch.cuda.set_stream(self.model.get_device_context(dev0).stream)
-            for _lora in loras:
+            _fused = (getattr(ctx, "lora_combine_all", False)
+                      and self.o_proj.lora_a_fused is not None)
+            if _fused:
+                self.o_proj._lora_fused_mm(gathered[0], partials[0])
+            for _lora in ([] if _fused else loras):
                 if not ctx.graph_mode and not ctx.lora_host_active.get(_lora, True):
                     continue
                 _la = self.o_proj.lora_a_tensors.get(_lora)

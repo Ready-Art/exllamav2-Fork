@@ -471,7 +471,11 @@ class ExLlamaV2MLP(ExLlamaV2Module):
         a, b = rng
         rows = x_shard.shape[0]
         q_len = ctx.lora_q_len or 1
-        for _lora in loras:
+        _fused = (getattr(ctx, "lora_combine_all", False)
+                  and self.down_proj.lora_a_fused is not None)
+        if _fused:
+            self.down_proj._lora_fused_mm(x_shard, partial, a_slice = (a, b))
+        for _lora in ([] if _fused else loras):
             if not ctx.graph_mode and not ctx.lora_host_active.get(_lora, True):
                 continue
             _la = self.down_proj.lora_a_tensors.get(_lora)

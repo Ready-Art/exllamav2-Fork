@@ -444,6 +444,11 @@ class TPContext:
         runs OUTSIDE capture, before replay."""
         self.lora_q_len = q_len
         rows = len(row_lora_ids)
+        # Combine-mode fast path: every active row carries ALL adapters (lid<0), so
+        # the per-module deltas sum into ONE rank-concatenated matmul+addmm with no
+        # per-row mask multiply (linear._build_lora_fused / _lora_fused_mm). Routing
+        # batches (any lid>=0) keep the per-adapter masked loop.
+        self.lora_combine_all = bool(loras) and all(lid < 0 for lid in row_lora_ids)
         comb = getattr(self, "lora_combine_rows", None)
         if comb is not None:
             cvals = torch.tensor([1.0 if lid < 0 else 0.0 for lid in row_lora_ids],
