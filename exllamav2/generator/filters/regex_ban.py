@@ -811,6 +811,7 @@ class _Engine:
         self._missing_cand_cache = {}
         self._detour_cache = {}
         self._sig_pass_cache = {}
+        self._split_cand_cache = {}  # suffix -> frozenset of suffix-initial token ids
         self._exact_test_warned = False
 
         texts, folded = self._build_text_table(tokenizer)
@@ -1213,9 +1214,9 @@ class RegexBanFilter(ExLlamaV2Filter):
         eng = self.engine
         split = set()
         fc = eng.first_char_index()
+        scc = eng._split_cand_cache
         for l in lits:
             ll = l.lower()
-            sig = eng.sig_map[pi].get(l)
             for k in range(1, len(ll)):
                 if qfold.endswith(ll[:k]):
                     suffix = ll[k:]
@@ -1229,8 +1230,15 @@ class RegexBanFilter(ExLlamaV2Filter):
                     # satisfies the literal's mandatory-continuation signature --
                     # both sound (a split completion must form the literal + its
                     # required continuation); other completion paths ride `cand`.
-                    cands = [i for i in fc.get(suffix[0], ())
-                             if eng.folded[i].startswith(suffix)]
+                    # The suffix-initial candidate set depends ONLY on the suffix
+                    # (start/pattern-independent) -> build once per suffix and reuse
+                    # across every token/start/row instead of re-scanning the
+                    # first-char index + startswith per token (the prose hot path).
+                    cands = scc.get(suffix)
+                    if cands is None:
+                        cands = frozenset(i for i in fc.get(suffix[0], ())
+                                          if eng.folded[i].startswith(suffix))
+                        scc[suffix] = cands
                     # NOTE: no sig prefilter here. The sig encodes the
                     # literal + its mandatory continuation, but a split
                     # candidate only completes the LITERAL -- the
