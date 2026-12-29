@@ -2065,8 +2065,8 @@ class MTPMPBatchDriver:
                         print(f"[think-dbg] row {r} budget ARMED at round "
                               f"{self.mtp_rounds}", flush=True)
                     if _b.forcing:
-                        print(f"[think-dbg] row {r} budget FORCING at count "
-                              f"{_b.count} round {self.mtp_rounds} "
+                        print(f"[think-dbg] row {r} budget FORCING ({_b.force_reason}) "
+                              f"at count {_b.count} round {self.mtp_rounds} "
                               f"force_ids={len(_b.force_ids)}", flush=True)
                 if _cut < len(_emit):
                     m_acc, bonus_id, last_state = self._budget_truncate(

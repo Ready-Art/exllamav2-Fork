@@ -18,14 +18,23 @@ class ExLlamaV2PostSamplingResult:
 ExLlamaV2PostSamplingHook = Callable[[ExLlamaV2PostSamplingResult], None]
 
 
+# Notice forced INTO the thought channel when the loop guard cuts a thought short.
+# It has to be visible there: a silent close looks like the model simply stopped.
+DEFAULT_GUARD_MESSAGE = (
+    "\n\n[Thought guard engaged: this reasoning has started repeating itself. "
+    "Closing the thought block here and answering with what I have so far.]"
+)
+
+
 class ExLlamaV2ReasoningBudget:
     """Caps the tokens a model may spend inside its thought (reasoning) channel.
 
-    Once `reasoning_budget_tokens` reasoning tokens have been emitted, the channel
-    closer tag followed by `reasoning_budget_message` is FORCED into the stream one
-    token per step, and normal sampling resumes on the answer. Forcing at the
-    token-accept point means the KV advances normally -- no re-prefill, no second
-    job, and the forced text is part of the sequence the model then continues from.
+    Once `reasoning_budget_tokens` reasoning tokens have been emitted (or the loop
+    guard cuts a repeating thought short), a notice + the channel closer + the
+    answer-channel opener are FORCED into the stream one token per step, and normal
+    sampling resumes on the answer. Forcing at the token-accept point means the KV
+    advances normally -- no re-prefill, no second job, and the forced text is part of
+    the sequence the model then continues from.
 
     Tags are model/template specific and supplied by the caller (e.g. Gemma-4
     `<|channel>` / `<channel|>` with header `thought\\n`, or `</think>`).
@@ -36,8 +45,14 @@ class ExLlamaV2ReasoningBudget:
         self.tokenizer = tokenizer
         self.budget = int(getattr(gen_settings, "reasoning_budget_tokens", 0) or 0)
         self.message = getattr(gen_settings, "reasoning_budget_message", "") or ""
+        self.guard_message = (getattr(gen_settings, "reasoning_guard_message", "") or "") \
+            or DEFAULT_GUARD_MESSAGE
         self.start_tag = getattr(gen_settings, "reasoning_start_tag", None)
         self.end_tag = getattr(gen_settings, "reasoning_end_tag", None)
+        # Answer-channel opener forced AFTER the closer (Muse
+        # "<|start|>assistant to=user<|message|>"). Empty for templates whose answer
+        # follows the closer directly (Gemma-4, [THINK]-style).
+        self.answer_tag = getattr(gen_settings, "reasoning_answer_tag", "") or ""
         # Muse recipient channels close by transitioning to a NEW channel header
         # (" to=<tool/user><|message|>"), not always by the end_tag (<|eom|>).
         # Without this the observer stays in_reasoning across the transition and
@@ -58,12 +73,18 @@ class ExLlamaV2ReasoningBudget:
         # near-verbatim repeats a thought block; force the closer early instead of
         # burning the whole budget (or running free if the channel disarmed). Opt
         # out with reasoning_loop_guard=False. Conservative: a >=loop_match fraction
-        # of a >=32-token block repeated consecutively, after loop_min tokens.
+        # of a >=16-token period, sustained over loop_repeat consecutive blocks,
+        # checked after loop_min thought tokens.
         self.loop_guard = bool(getattr(gen_settings, "reasoning_loop_guard", True))
         self.loop_min = int(getattr(gen_settings, "reasoning_loop_min_tokens", 256) or 256)
         self.loop_match = float(getattr(gen_settings, "reasoning_loop_match", 0.9) or 0.9)
+        # Consecutive near-verbatim periods required before the guard fires. Two
+        # adjacent blocks also match when the model legitimately restates/quotes a
+        # passage once; a stuck loop keeps going, so require a SUSTAINED repeat.
+        self.loop_repeat = max(2, int(getattr(gen_settings, "reasoning_loop_repeat", 3) or 3))
         self.loop_buf: list = []
         self._loop_next_check = self.loop_min
+        self.force_reason = ""
 
     @property
     def enabled(self) -> bool:
@@ -77,16 +98,38 @@ class ExLlamaV2ReasoningBudget:
         lets the budget cost a few resyncs instead of slowing the whole request."""
         return self.enabled and self.force_pos < len(self.force_ids)
 
-    def _prepare_force(self):
-        # encode_special_tokens: the closer tag (e.g. [/THINK]) is an extended-vocab
-        # token; without this it would be forced as literal text pieces.
-        enc = self.tokenizer.encode(self.end_tag + self.message, encode_special_tokens=True)
-        ids = enc.view(-1).tolist() if hasattr(enc, "view") else list(enc)
-        # encode() may prepend BOS; drop it so only the intended text is forced.
+    def _prepare_force(self, reason: str = "cap"):
+        """Queue: notice (INSIDE the thought channel) + closer + answer opener.
+
+        The notice goes BEFORE the closer. After the closer the stream is outside
+        the thought channel, so text there never reaches the thought block: Muse's
+        channel parser drops header-less prose, and on Gemma it lands in the reply.
+        Worse, bare prose after Muse's <|eom|> is off-distribution -- the template
+        expects a new "<|start|>assistant to=..." header there -- so the model often
+        ended the turn instead of answering: thought visible, reply empty.
+
+        The answer opener then puts the model in the reply channel, so it continues
+        with the reasoning it already has rather than stopping or re-thinking.
+
+        Each part is encoded separately: the pieces meet at special-token
+        boundaries, so a joint encode could BPE-merge the notice into the closer.
+        encode_special_tokens keeps extended-vocab tags ([/THINK], <|eom|>) as
+        single tokens instead of literal text.
+        """
+        self.force_reason = reason
+        notice = self.guard_message if reason == "guard" else self.message
         bos = getattr(self.tokenizer, "bos_token_id", None)
-        if bos is not None and ids and ids[0] == bos:
-            ids = ids[1:]
-        self.force_ids = [int(i) for i in ids]
+        ids: list = []
+        for part in (notice, self.end_tag, self.answer_tag):
+            if not part:
+                continue
+            enc = self.tokenizer.encode(part, encode_special_tokens=True)
+            piece = enc.view(-1).tolist() if hasattr(enc, "view") else list(enc)
+            # encode() may prepend BOS; drop it so only the intended text is forced.
+            if bos is not None and piece and piece[0] == bos:
+                piece = piece[1:]
+            ids.extend(int(i) for i in piece)
+        self.force_ids = ids
         self.force_pos = 0
 
     def _next_forced(self, device):
@@ -149,32 +192,38 @@ class ExLlamaV2ReasoningBudget:
         if self.loop_guard and self.count >= self._loop_next_check:
             self._loop_next_check = self.count + 32
             if self._detect_loop():
-                self._prepare_force()
+                self._prepare_force("guard")
                 if not self.force_ids:
                     self.spent = True
                     self.in_reasoning = False
                 return
         if self.count >= self.budget:
-            self._prepare_force()
+            self._prepare_force("cap")
             if not self.force_ids:
                 self.spent = True
                 self.in_reasoning = False
 
     def _detect_loop(self):
-        """True when the recent thought near-verbatim repeats a consecutive block
-        (a correction loop). Conservative: >=16-token period, >=loop_match token
-        equality between the two adjacent blocks. Legitimate reasoning revisits
-        topics with varied phrasing and does not repeat long blocks verbatim.
+        """True when the recent thought is a SUSTAINED near-verbatim loop.
+
+        Conservative: >=16-token period, >=loop_match token equality between EACH
+        pair of adjacent blocks, over `loop_repeat` (default 3) consecutive blocks.
+        Two blocks alone are not evidence of a loop -- reasoning legitimately
+        restates a rule, re-quotes a passage or retries a sentence once, and an
+        8-token anchor recurs by chance in structured thinking. Requiring the
+        repeat to persist across a third block is what separates a stuck model
+        from a model that said the same thing twice.
 
         Period-agnostic: the old fixed-period probe (32/64/128/256) missed any
         loop whose period fell between those values (a ~58-token sentence loop
         never aligned, so the guard never fired and the thought ran to the cap).
         Estimate the period from the most recent prior occurrence of a short
-        trailing anchor, then verify the two adjacent period-blocks match."""
+        trailing anchor, then verify the consecutive period-blocks match."""
         buf = self.loop_buf
         n = len(buf)
         min_p = 16
-        if n < 2 * min_p:
+        reps = self.loop_repeat
+        if n < reps * min_p:
             return False
         anchor = 8
         sig = buf[n - anchor:]
@@ -187,15 +236,19 @@ class ExLlamaV2ReasoningBudget:
         if found < 0:
             return False
         P = (n - anchor) - found
-        if P < min_p or n < 2 * P:
+        if P < min_p or n < reps * P:
             return False
-        a = buf[n - 2 * P: n - P]
-        b = buf[n - P: n]
-        eq = 0
-        for x, y in zip(a, b):
-            if x == y:
-                eq += 1
-        return eq >= self.loop_match * P
+        need = self.loop_match * P
+        for k in range(1, reps):
+            a = buf[n - (k + 1) * P: n - k * P]
+            b = buf[n - k * P: n - (k - 1) * P]
+            eq = 0
+            for x, y in zip(a, b):
+                if x == y:
+                    eq += 1
+            if eq < need:
+                return False
+        return True
 
     def observe(self, token):
         """Batch-driver observer: track the token and arm forcing at the cap, but

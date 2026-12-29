@@ -85,13 +85,21 @@ class ExLlamaV2Sampler:
 
         # Reasoning (thought-channel) budget. 0 = off, behaviour byte-identical.
         # When the model has spent `reasoning_budget_tokens` inside the thought
-        # channel, the closer tag + `reasoning_budget_message` are FORCED into the
-        # stream token-by-token and sampling resumes on the answer. The tags are
-        # supplied by the caller (they are model/template specific).
+        # channel (or the loop guard cuts a repeating thought short), a notice +
+        # the closer tag + the answer-channel opener are FORCED into the stream
+        # token-by-token and sampling resumes on the answer. The tags are supplied
+        # by the caller (they are model/template specific).
         reasoning_budget_tokens: int = 0
         reasoning_budget_message: str = ""
+        # Notice forced into the thought channel when the LOOP GUARD fires (empty
+        # -> the hook's built-in guard notice). The cap uses the message above.
+        reasoning_guard_message: str = ""
         reasoning_start_tag: str | None = None
         reasoning_end_tag: str | None = None
+        # Answer-channel opener forced after the closer, so the reply continues
+        # instead of the model ending the turn (Muse recipient channels). Empty
+        # for templates whose answer follows the closer directly.
+        reasoning_answer_tag: str = ""
         reasoning_suppress_header: str | None = None
         # True when the prompt already opened the thought channel (template
         # prefill / forced opener), so counting starts immediately.

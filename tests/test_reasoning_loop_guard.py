@@ -1,11 +1,13 @@
 """CPU tests for the reasoning-budget thought-loop guard + Muse self-channel fix.
 
 Run: python tests/test_reasoning_loop_guard.py  (needs torch; no GPU).
-Covers: loop guard forces on a near-verbatim repeating thought block; no false
-positive on varied reasoning; Muse " to=self" re-open keeps the budget armed
-(correction loop stays capped) while a transition to a non-self recipient ends
-thought; the plain budget cap still works; Gemma (no channel_tag) is guarded too;
-reasoning_loop_guard=False opts out.
+Covers: loop guard forces on a SUSTAINED near-verbatim repeating thought block
+(3 consecutive periods) and not on a single restatement; no false positive on
+varied reasoning; Muse " to=self" re-open keeps the budget armed (correction loop
+stays capped) while a transition to a non-self recipient ends thought; the plain
+budget cap still works; Gemma (no channel_tag) is guarded too;
+reasoning_loop_guard=False opts out; the forced sequence puts the notice INSIDE
+the thought channel and opens the answer channel afterwards.
 """
 import importlib.util
 import os
@@ -22,6 +24,11 @@ _mod = importlib.util.module_from_spec(_spec)
 sys.modules["reasoning_hooks"] = _mod  # dataclass resolution needs the module registered
 _spec.loader.exec_module(_mod)
 ExLlamaV2ReasoningBudget = _mod.ExLlamaV2ReasoningBudget
+DEFAULT_GUARD_MESSAGE = _mod.DEFAULT_GUARD_MESSAGE
+
+# Plain text (the forced notices) is char-encoded above this offset so the tests
+# can read the forced sequence back as text.
+_CHAR_BASE = 2000
 
 
 class MockTok:
@@ -30,6 +37,7 @@ class MockTok:
             1: "OPEN", 2: "CLOSE",
             3: " to=self<|message|>", 4: "<|eom|>", 5: " to=user<|message|>",
             6: "<|channel>thought\n", 7: "<channel|>",
+            8: "<|start|>assistant",
         }
         self.bos_token_id = None
 
@@ -41,6 +49,8 @@ class MockTok:
             i = int(i)
             if i in self.special:
                 out.append(self.special[i] if decode_special_tokens else "")
+            elif i >= _CHAR_BASE:
+                out.append(chr(i - _CHAR_BASE))
             else:
                 out.append(f"w{i} ")
         return "".join(out)
@@ -59,7 +69,7 @@ class MockTok:
             m = re.match(r"w(\d+) ", text[i:])
             if m:
                 ids.append(int(m.group(1))); i += len(m.group(0)); continue
-            i += 1
+            ids.append(_CHAR_BASE + ord(text[i])); i += 1
         return torch.tensor(ids, dtype=torch.long)
 
 
@@ -75,6 +85,9 @@ class Settings:
         self.reasoning_loop_guard = kw.get("loop_guard", True)
         self.reasoning_loop_min_tokens = kw.get("loop_min", 256)
         self.reasoning_loop_match = kw.get("loop_match", 0.9)
+        self.reasoning_loop_repeat = kw.get("loop_repeat", 3)
+        self.reasoning_guard_message = kw.get("guard_message", "")
+        self.reasoning_answer_tag = kw.get("answer_tag", "")
 
 
 def feed(b, tid):
@@ -83,7 +96,8 @@ def feed(b, tid):
 
 def muse(**kw):
     d = dict(start_tag=" to=self<|message|>", end_tag="<|eom|>",
-             channel_tag=" to=", self_channel=" to=self")
+             channel_tag=" to=", self_channel=" to=self",
+             answer_tag="<|start|>assistant to=user<|message|>")
     d.update(kw)
     return ExLlamaV2ReasoningBudget(MockTok(), Settings(**d))
 
@@ -102,6 +116,18 @@ def repeat_block(b, block, times):
     return last
 
 
+def collect_until_spent(b, block, times):
+    """Feed a repeating block, recording every ACCEPTED token (forced overrides
+    included) until the budget is spent -- i.e. the whole forced sequence."""
+    acc = []
+    for _ in range(times):
+        for tid in block:
+            acc.append(int(feed(b, tid).view(-1)[0]))
+            if b.spent:
+                return acc
+    return acc
+
+
 def main():
     fails = []
 
@@ -116,7 +142,7 @@ def main():
     # The forced closer is consumed during the feed, so the end state is `spent`
     # (thought ended) well before the 100000-token cap / the full 384 tokens.
     b = muse(budget=100000)
-    repeat_block(b, block, 12)  # 384 tokens, well past loop_min
+    repeat_block(b, block, 30)  # plenty of feeds to drain the forced sequence
     check("muse: loop guard terminates repeating thought early", b.spent and b.count < 384)
 
     # 2. No false positive on varied reasoning (distinct tokens).
@@ -150,7 +176,7 @@ def main():
 
     # 6. Gemma (no channel_tag) loop guard terminates repeating thought too.
     b = gemma(budget=100000)
-    repeat_block(b, block, 12)
+    repeat_block(b, block, 30)
     check("gemma: loop guard terminates repeating thought early", b.spent and b.count < 384)
 
     # 7. Gemma varied reasoning no false positive.
@@ -177,14 +203,77 @@ def main():
     # 90% equality over a 64-block should trip at some check; allow either result
     # but assert the detector itself behaves on clean input:
     b2 = muse(budget=100000)
-    b2.loop_buf = list(blk2) + list(blk2)
-    check("detector: exact 64-block repeat detected", b2._detect_loop())
+    b2.loop_buf = list(blk2) * 3
+    check("detector: sustained 64-block repeat (x3) detected", b2._detect_loop())
     b3 = muse(budget=100000)
     half = list(blk2)
     for k in range(0, 64, 2):  # 50% noise
         half[k] = 900 + k
-    b3.loop_buf = list(blk2) + half
+    b3.loop_buf = list(blk2) * 2 + half
     check("detector: 50%-match block NOT detected", not b3._detect_loop())
+
+    # 10. FALSE POSITIVE: a single restatement (two identical blocks) is NOT a
+    # loop. Reasoning legitimately quotes/retries a passage once; only a
+    # sustained repeat may cut the thought short.
+    b4 = muse(budget=100000)
+    b4.loop_buf = list(blk2) * 2
+    check("detector: one restatement (x2) NOT detected", not b4._detect_loop())
+    b5 = muse(budget=100000)
+    repeat_block(b5, blk2, 2)
+    for tid in range(300, 700):  # then varied reasoning
+        feed(b5, tid)
+    check("muse: restated block then varied reasoning does not force",
+          not b5.forcing and b5.in_reasoning and not b5.spent)
+
+    # 11. Forced sequence: notice INSIDE the thought channel, then the closer,
+    # then the answer-channel opener (so the reply continues instead of the
+    # model ending the turn on an abrupt close).
+    tok = MockTok()
+    b6 = muse(budget=100000)
+    acc = collect_until_spent(b6, block, 30)
+    closer = 4  # <|eom|>
+    check("muse: guard forced a closer", closer in acc)
+    if closer in acc:
+        ci = acc.index(closer)
+        before = tok.decode(acc[:ci], decode_special_tokens=True)
+        check("muse: guard notice is INSIDE the thought channel (before closer)",
+              before.endswith(DEFAULT_GUARD_MESSAGE))
+        check("muse: answer channel opened after the closer",
+              acc[ci + 1:] == tok.encode(
+                  "<|start|>assistant to=user<|message|>",
+                  encode_special_tokens=True).tolist())
+    check("muse: force reason is guard", b6.force_reason == "guard")
+
+    # 12. The CAP uses reasoning_budget_message (also inside the thought channel),
+    # not the guard notice.
+    b7 = muse(budget=50, loop_min=100000, message="w900 w901 ")
+    acc7 = collect_until_spent(b7, list(range(100, 161)), 1)
+    check("muse: cap force reason", b7.force_reason == "cap")
+    if 4 in acc7:
+        ci = acc7.index(4)
+        before = tok.decode(acc7[:ci], decode_special_tokens=True)
+        check("muse: cap message inside thought channel", before.endswith("w900 w901 "))
+        check("muse: cap also opens the answer channel",
+              acc7[ci + 1:] == [8, 5])
+
+    # 13. Gemma: no answer opener configured -> notice + closer only, and the
+    # notice still lands in the thought channel (not in the reply).
+    b8 = gemma(budget=100000)
+    acc8 = collect_until_spent(b8, block, 30)
+    check("gemma: guard forced a closer", 7 in acc8)
+    if 7 in acc8:
+        ci = acc8.index(7)
+        before = tok.decode(acc8[:ci], decode_special_tokens=True)
+        check("gemma: guard notice inside thought channel",
+              before.endswith(DEFAULT_GUARD_MESSAGE))
+        check("gemma: nothing forced after the closer", acc8[ci + 1:] == [])
+
+    # 14. Custom guard notice overrides the built-in one.
+    b9 = muse(budget=100000, guard_message="w910 w911 ")
+    acc9 = collect_until_spent(b9, block, 30)
+    if 4 in acc9:
+        before = tok.decode(acc9[:acc9.index(4)], decode_special_tokens=True)
+        check("muse: custom guard notice honoured", before.endswith("w910 w911 "))
 
     print()
     if fails:
