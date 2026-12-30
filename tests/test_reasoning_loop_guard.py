@@ -7,7 +7,9 @@ varied reasoning; Muse " to=self" re-open keeps the budget armed (correction loo
 stays capped) while a transition to a non-self recipient ends thought; the plain
 budget cap still works; Gemma (no channel_tag) is guarded too;
 reasoning_loop_guard=False opts out; the forced sequence puts the notice INSIDE
-the thought channel and opens the answer channel afterwards.
+the thought channel and opens the answer channel afterwards; a RE-OPENED thought
+channel after a natural/forced/transition close re-arms the budget with a fresh
+count (correction loops stay capped/guarded instead of running to max_new_tokens).
 """
 import importlib.util
 import os
@@ -274,6 +276,85 @@ def main():
     if 4 in acc9:
         before = tok.decode(acc9[:acc9.index(4)], decode_special_tokens=True)
         check("muse: custom guard notice honoured", before.endswith("w910 w911 "))
+
+    # 15. RE-ARM after a natural close: thought closes (<|eom|>), the answer
+    # runs, then the model RE-OPENS thought and loops -- the re-opened phase
+    # must be guarded again. A spent budget that stops observing lets it run
+    # uncapped to max_new_tokens (thinking stalls, no reply).
+    b10 = muse(budget=100000)
+    for tid in range(100, 140):
+        feed(b10, tid)
+    feed(b10, 4)  # natural close <|eom|>
+    check("muse: natural close spends", b10.spent and not b10.in_reasoning)
+    for tid in range(140, 160):  # answer text
+        feed(b10, tid)
+    check("muse: answer text does not re-arm", b10.spent and not b10.in_reasoning)
+    feed(b10, 8)  # <|start|>assistant
+    feed(b10, 3)  # " to=self<|message|>" re-open
+    check("muse: re-opened thought re-arms", b10.in_reasoning and not b10.spent)
+    check("muse: re-arm resets the count", b10.count == 0)
+    repeat_block(b10, block, 30)
+    check("muse: loop guard fires on the RE-OPENED thought",
+          b10.spent and b10.count < 384)
+    check("muse: re-open force reason is guard", b10.force_reason == "guard")
+
+    # 15b. Short thought: the opener is still inside the 32-token tail when the
+    # channel closes -- the spent watcher must NOT re-arm off the OLD opener.
+    b11 = muse(budget=100000, start_open=False)
+    feed(b11, 3)  # opener arms
+    for tid in range(100, 110):
+        feed(b11, tid)
+    feed(b11, 4)  # close while the opener is still in the tail window
+    check("muse: short-thought close spends", b11.spent)
+    for tid in range(110, 130):
+        feed(b11, tid)
+    check("muse: no false re-arm from the old opener in the tail",
+          b11.spent and not b11.in_reasoning)
+
+    # 16. RE-ARM after a FORCED close: guard fires, the force drains, the model
+    # re-opens thought and loops again -> guarded again (fresh count).
+    b12 = muse(budget=100000)
+    repeat_block(b12, block, 30)
+    check("muse: first loop forced", b12.spent and b12.force_reason == "guard")
+    feed(b12, 8)
+    feed(b12, 3)
+    check("muse: re-arm after forced close", b12.in_reasoning and not b12.spent)
+    repeat_block(b12, block, 30)
+    check("muse: second loop forced too", b12.spent and b12.count < 384)
+
+    # 17. CAP re-arm: a re-opened thought with varied tokens hits the fresh cap.
+    b13 = muse(budget=50, loop_min=100000)
+    for tid in range(100, 130):
+        feed(b13, tid)
+    feed(b13, 4)  # natural close below the cap
+    for tid in range(130, 140):
+        feed(b13, tid)
+    feed(b13, 3)  # re-open
+    for tid in range(140, 201):
+        feed(b13, tid)
+    check("muse: re-opened thought hits the fresh cap", b13.forcing or b13.spent)
+    check("muse: cap force reason after re-arm", b13.force_reason == "cap")
+
+    # 18. Gemma re-arm: close then re-open the thought channel -> guarded again.
+    b14 = gemma(budget=100000)
+    for tid in range(100, 130):
+        feed(b14, tid)
+    feed(b14, 7)  # <channel|>
+    check("gemma: close spends", b14.spent)
+    feed(b14, 6)  # <|channel>thought\n re-open
+    check("gemma: re-open re-arms", b14.in_reasoning and not b14.spent)
+    repeat_block(b14, block, 30)
+    check("gemma: re-opened loop guarded", b14.spent and b14.count < 384)
+
+    # 19. Transition close (to=user) then re-open thought -> re-armed.
+    b15 = muse(budget=100000)
+    for tid in range(100, 130):
+        feed(b15, tid)
+    feed(b15, 5)  # " to=user<|message|>" transition disarms
+    check("muse: transition spends", b15.spent)
+    feed(b15, 3)  # re-open thought
+    check("muse: re-arm after recipient transition",
+          b15.in_reasoning and not b15.spent)
 
     print()
     if fails:

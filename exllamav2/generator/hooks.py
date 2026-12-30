@@ -136,9 +136,37 @@ class ExLlamaV2ReasoningBudget:
         tid = self.force_ids[self.force_pos]
         self.force_pos += 1
         if self.force_pos >= len(self.force_ids):
-            self.spent = True
-            self.in_reasoning = False
+            self._spend()
         return torch.tensor([[tid]], dtype = torch.long, device = device)
+
+    def _spend(self):
+        """End this thought phase. Clear the tail so the re-open watcher
+        (_observe_spent) starts a fresh window: the OLD opener must not still
+        sit in it and re-arm the budget immediately after the close."""
+        self.spent = True
+        self.in_reasoning = False
+        self.tail = []
+
+    def _observe_spent(self, tid: int):
+        """Watch for a RE-OPENED thought channel after the budget was spent.
+
+        Muse correction loops close the thought (<|eom|> or a recipient
+        transition) and later re-open " to=self<|message|>". A spent budget
+        that stops observing lets the re-opened phase run uncapped and
+        unguarded to max_new_tokens -- thinking stalls with no reply. Re-arm
+        with a fresh count and loop state when the opener reappears."""
+        self.tail.append(tid)
+        if len(self.tail) > 32:
+            del self.tail[0]
+        if self.start_tag and self.start_tag in self.tokenizer.decode(
+                torch.tensor(self.tail, dtype=torch.long), decode_special_tokens=True):
+            self.spent = False
+            self.in_reasoning = True
+            self.count = 0
+            self.tail = [tid]
+            self.loop_buf = []
+            self._loop_next_check = self.loop_min
+            self.force_reason = ""
 
     def _observe(self, tid: int):
         """Track thought-channel tokens and ARM forcing at the cap (prepare the
@@ -166,9 +194,9 @@ class ExLlamaV2ReasoningBudget:
                 del self.loop_buf[0]
         window = self.tokenizer.decode(torch.tensor(self.tail, dtype=torch.long), decode_special_tokens=True)
         if self.end_tag in window:
-            # Model closed the channel itself -- the budget no longer applies.
-            self.in_reasoning = False
-            self.spent = True
+            # Model closed the channel itself -- this thought phase is done
+            # (a later re-open re-arms via _observe_spent).
+            self._spend()
             return
         if self.channel_tag and self.count > 1 and self.channel_tag in window:
             # Muse: a recipient channel header (" to=<recipient><|message|>").
@@ -180,8 +208,7 @@ class ExLlamaV2ReasoningBudget:
             recipients = re.findall(re.escape(self.channel_tag) + r"([A-Za-z_][A-Za-z0-9_]*)", window)
             self_rec = self.self_channel[len(self.channel_tag):] if self.self_channel else None
             if any(r != self_rec for r in recipients):
-                self.in_reasoning = False
-                self.spent = True
+                self._spend()
                 return
             if recipients:
                 # Self re-open: reset the frontier past the re-opened header so it
@@ -194,14 +221,12 @@ class ExLlamaV2ReasoningBudget:
             if self._detect_loop():
                 self._prepare_force("guard")
                 if not self.force_ids:
-                    self.spent = True
-                    self.in_reasoning = False
+                    self._spend()
                 return
         if self.count >= self.budget:
             self._prepare_force("cap")
             if not self.force_ids:
-                self.spent = True
-                self.in_reasoning = False
+                self._spend()
 
     def _detect_loop(self):
         """True when the recent thought is a SUSTAINED near-verbatim loop.
@@ -253,10 +278,16 @@ class ExLlamaV2ReasoningBudget:
     def observe(self, token):
         """Batch-driver observer: track the token and arm forcing at the cap, but
         do NOT consume forced ids -- the driver commits them one per round via
-        solo decode forwards. Returns nothing; query `forcing` afterwards."""
-        if not self.enabled or self.spent or self.force_pos < len(self.force_ids):
+        solo decode forwards. Returns nothing; query `forcing` afterwards.
+        After the budget is spent this keeps watching for a re-opened thought
+        channel (_observe_spent) so a correction loop stays capped/guarded."""
+        if not self.enabled or self.force_pos < len(self.force_ids):
             return
-        self._observe(int(token.view(-1)[0]) if hasattr(token, "view") else int(token))
+        tid = int(token.view(-1)[0]) if hasattr(token, "view") else int(token)
+        if self.spent:
+            self._observe_spent(tid)
+        else:
+            self._observe(tid)
 
     def apply(self, token: torch.Tensor) -> torch.Tensor:
         """Return the token to accept, overriding it while forcing the closer."""
@@ -265,10 +296,13 @@ class ExLlamaV2ReasoningBudget:
 
         if self.force_pos < len(self.force_ids):
             return self._next_forced(token.device)
+
+        tid = int(token.view(-1)[0])
         if self.spent:
+            self._observe_spent(tid)
             return token
 
-        self._observe(int(token.view(-1)[0]))
+        self._observe(tid)
         if self.force_pos < len(self.force_ids):
             return self._next_forced(token.device)
         return token

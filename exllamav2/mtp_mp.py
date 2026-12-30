@@ -1440,6 +1440,10 @@ class MTPMPBatchDriver:
                 # advanced past it.
                 row["pending"].append(bonus)
                 row["pending_top"].append(bonus_top)
+                # Observe it like begin_row's first bonus: it is the first token
+                # the budget sees after the forced close (spent watcher keeps
+                # its re-open window current; no count while in the answer).
+                b.observe(bonus)
 
     # -- round orchestration -----------------------------------------------
 
@@ -2050,7 +2054,10 @@ class MTPMPBatchDriver:
             # branch (closer/message committed one per round, KV exact). A dropped
             # bonus was never KV-committed; dropped drafts are rewound below.
             _b = row.get("budget")
-            if _b is not None and _b.enabled and not _b.spent and not _b.forcing:
+            # NB: no `not _b.spent` gate -- a spent budget keeps watching for a
+            # RE-OPENED thought channel (observe -> _observe_spent) so a Muse
+            # correction loop that re-opens to=self is capped/guarded again.
+            if _b is not None and _b.enabled and not _b.forcing:
                 _emit = d[:m_acc] + [bonus_id]
                 _cut = len(_emit)
                 _was_in = _b.in_reasoning
