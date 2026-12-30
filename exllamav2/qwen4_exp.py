@@ -40,6 +40,7 @@ from exllamav2.attn import ExLlamaV2Attention
 from exllamav2.moe_mlp import ExLlamaV2MoEMLP
 from exllamav2.ngram_embedding import ExLlamaV2NGramEmbedding
 from exllamav2.compat import safe_move_tensor
+from exllamav2.cache import gather_kv_fp16
 from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
 from exllamav2.tensor_p import BROADCAST_RS, BROADCAST_VC, BROADCAST_Q
 from exllamav2.architecture import RopeStyle
@@ -469,7 +470,8 @@ class ExLlamaV2QSAAttention(ExLlamaV2Attention):
             rv.write_kv(self.layer_idx, k[b:b + 1], v[b:b + 1], p, T)
             q_idx, all_keys = self._indexer_keys(x[b:b + 1], rv, p)
             sel_idx, sel_valid = self._select(q_idx, all_keys, p)
-            kc, vc = rv.gather_kv(self.layer_idx, 0, p + T)
+            pc = getattr(cache, "_rc", cache)
+            kc, vc = gather_kv_fp16(pc, slot, self.layer_idx, p + T, k.shape[2], self.head_dim)
             ab = self._sparse_attention(q[b:b + 1], kc, vc, sel_idx, sel_valid, self.scaling)
             aos.append(ab)
         return torch.cat(aos, dim=0)

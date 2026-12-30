@@ -164,12 +164,17 @@ class NemoChonkMTPDrafter:
         if self._int8_w or self._int4_w or self._q6_w:
             self._quantize_2d()           # key by id(GPU w) -- stable for the drafter's life
 
-        # Per-row own KV + indexer cache (fp16).
-        self.k_cache = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd),
-                                   dtype=torch.half, device=self.device)
-        self.v_cache = torch.zeros_like(self.k_cache)
-        self.idx_cache = torch.zeros((max_batch, self.max_seq_len, self.ihd),
-                                     dtype=torch.half, device=self.device)
+        # Per-row own KV + indexer cache (fp16). Allocate as NORMAL tensors (exit
+        # InferenceMode): the scheduler thread zeroes/writes them outside InferenceMode
+        # (reset_row / prefill / import_row at job admission). Inference tensors created
+        # under the loader's InferenceMode would raise "Inplace update to inference tensor
+        # outside InferenceMode" on the first reset_row.
+        with torch.inference_mode(False):
+            self.k_cache = torch.zeros((max_batch, self.max_seq_len, self.nkv, self.hd),
+                                       dtype=torch.half, device=self.device)
+            self.v_cache = torch.zeros_like(self.k_cache)
+            self.idx_cache = torch.zeros((max_batch, self.max_seq_len, self.ihd),
+                                         dtype=torch.half, device=self.device)
         self._draft_state = None  # last h_out per row (EAGLE recurrence)
 
     # ------------------------------------------------------------------ loading

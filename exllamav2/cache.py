@@ -311,6 +311,22 @@ def kvq_attn(q, kq, vq, ks, vs, o, po, pl, kv_len_dev, batch_size, q_len,
                        head_dim, _rm, window, _pt, pt_stride, max_seq_len)
 
 
+def gather_kv_fp16(cache, slot, layer, n, kv_heads, head_dim):
+    """Gather a slot's logical K/V prefix [0, n) from the paged pool as contiguous
+    fp16 (1, n, kv_heads, head_dim). fp16 sides gather directly; quantized sides
+    (int8/q6/int4) gather as (stripes, scales) and are dequantized via the verified
+    row-linear kernel (the gathered prefix is contiguous, so no page table is needed).
+    Used by the hybrid DSA/QSA paged forwards, whose attention math consumes fp16."""
+    k, v = cache.gather_kv(slot, layer, 0, n)
+    if not isinstance(k, tuple):
+        return k, v
+    dev = k[0].device
+    kd = torch.empty((1, n, kv_heads, head_dim), dtype=torch.half, device=dev)
+    vd = torch.empty_like(kd)
+    kvq_dequant(k[0], v[0], k[1], v[1], kd, vd, 0, n, kv_heads, head_dim)
+    return kd, vd
+
+
 class ExLlamaV2CacheBase:
 
     model = None

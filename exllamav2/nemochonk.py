@@ -53,7 +53,7 @@ from exllamav2.gdn import (
     _recurrent_scan_raw, _chunk_scan, _l2norm, _stage_put,
 )
 from exllamav2.tensor_p import BROADCAST_RS, BROADCAST_ID, BROADCAST_GDN_K, BROADCAST_GDN_V, BROADCAST_MOE_ID, BROADCAST_DSA_Q
-from exllamav2.cache import kvq_quant_new, kvq_dequant, kv_quant_pair
+from exllamav2.cache import kvq_quant_new, kvq_dequant, kv_quant_pair, gather_kv_fp16
 from exllamav2.weight_quant import resolve_moe_offload
 
 from typing import TYPE_CHECKING
@@ -837,11 +837,14 @@ class ExLlamaV2DSAAttention(ExLlamaV2Module):
         kvq_quant_new(k, v, kq, vq, ks, vs, pos, B, T, self.nkv, self.hd)
 
     def _read_kv(self, cache, kv_len):
-        # Paged pool: gather the slot's logical prefix [0, kv_len) into a fresh
-        # contiguous (1, kv_len, nkv, hd) fp16 tensor; the dense/sparse attention
-        # math then runs unchanged on the materialized prefix.
+        # Paged pool: gather the slot's logical prefix [0, kv_len) as contiguous
+        # fp16 (1, kv_len, nkv, hd); quantized primaries (int8/q6/int4) are gathered
+        # as stripes+scales and dequantized. The dense/sparse attention math then
+        # runs unchanged on the materialized fp16 prefix.
         if getattr(cache, "paged", False):
-            return cache.gather_kv(self.layer_idx, 0, kv_len)
+            pc = getattr(cache, "_rc", cache)
+            slot = getattr(cache, "_row", 0)
+            return gather_kv_fp16(pc, slot, self.layer_idx, kv_len, self.nkv, self.hd)
         ks = cache.key_states[self.layer_idx]
         vs = cache.value_states[self.layer_idx]
         if ks is not None:
