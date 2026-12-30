@@ -89,6 +89,13 @@ _PAGE = 128          # FlashInfer page size (fork-wide convention)
 # already holds ~21 GiB of a 24 GiB GPU.
 _CTX_CHUNK = 1024
 
+# Sparse selector funnel: under a sparse draft head the frequency subset perturbs the
+# unary ranking, so the true token can sit just outside the narrow selector_top_k window
+# the pairwise walk needs. Take this many unary candidates, let the pairwise score re-rank
+# them, then keep the best selector_top_k (greedy argmax / sampling distribution). Full
+# head keeps the exact top-k (byte-identical). EXL2_SPARSE_FUNNEL overrides; <= top_k disables.
+_SPARSE_FUNNEL = int(os.environ.get("EXL2_SPARSE_FUNNEL", "64"))
+
 # Peak fp16 size of one dequantized weight block in _mm/_dtp_mm (output
 # rows per iteration). Derived from K, not fixed at 2048 rows: a fixed
 # 2048-row block for the fc (K=32256) is a 128 MiB dequant output plus
@@ -1711,8 +1718,15 @@ class DFlashDrafter:
         """
         h_mask = hidden[0, 1:, :]                       # (W, H)
         lg = logits[0, 1:, :].float()                   # (W, vocab) or (W, columns)
-        unary, cand = torch.topk(lg, self.selector_top_k, dim = -1)   # (W, k)
-        if self.sparse is not None and self.sparse.active:
+        # Sparse funnel: the frequency subset perturbs the unary ranking, so the true
+        # token can fall just outside the narrow top-k window the pairwise walk needs.
+        # Take a WIDER unary funnel under sparse, let the pairwise score re-rank it, then
+        # keep the best selector_top_k. Full head keeps the exact top-k (byte-identical).
+        _sparse_on = self.sparse is not None and self.sparse.active
+        _k = self.selector_top_k
+        _nk = max(_k, _SPARSE_FUNNEL) if _sparse_on else _k
+        unary, cand = torch.topk(lg, _nk, dim = -1)               # (W, nk)
+        if _sparse_on:
             # Subset logits: topk indices are subset-local. Map to real vocab ids so
             # the codebook rows (and the emitted path / qinfo) stay aligned.
             cand = self.sparse.map_ids(cand)
@@ -1725,18 +1739,24 @@ class DFlashDrafter:
         qinfo = [] if sampling else None
         for t in range(window):
             gate = pred_cb[pred].float() * gate_h[t]    # (rank,)
-            succ = succ_cb[cand[t]].float()             # (k, rank)
-            scores = unary[t] + succ @ gate             # (k,)
+            succ = succ_cb[cand[t]].float()             # (nk, rank)
+            scores = unary[t] + succ @ gate             # (nk,)
+            if _nk > _k:
+                sel = torch.topk(scores, _k).indices    # pairwise-best k of the funnel
+                cand_t = cand[t].gather(0, sel)
+                scores = scores.gather(0, sel)
+            else:
+                cand_t = cand[t]
             if sampling:
                 q = torch.softmax(scores / draft_temp, dim = -1)
                 u = rng()
                 idx = int(torch.searchsorted(torch.cumsum(q, dim = -1),
                                              torch.tensor(u, dtype = q.dtype, device = q.device)).item())
                 idx = min(idx, q.numel() - 1)
-                tok = int(cand[t, idx])
-                qinfo.append((cand[t].cpu(), q.cpu(), float(q[idx])))
+                tok = int(cand_t[idx])
+                qinfo.append((cand_t.cpu(), q.cpu(), float(q[idx])))
             else:
-                tok = int(cand[t, int(scores.argmax())])
+                tok = int(cand_t[int(scores.argmax())])
             path[t] = tok
             pred = tok
         return path.view(1, window), qinfo
@@ -1751,10 +1771,12 @@ class DFlashDrafter:
         Returns (path (B, window) device, qinfos per row or None)."""
         B = hidden.shape[0]
         k = self.selector_top_k
+        _sparse_on = self.sparse is not None and self.sparse.active
+        _nk = max(k, _SPARSE_FUNNEL) if _sparse_on else k        # wider sparse funnel
         h_mask = hidden[:, 1:, :]                                # (B, W, H)
         lg = logits[:, 1:, :].float()                            # (B, W, V) or (B, W, columns)
-        unary, cand = torch.topk(lg, k, dim=-1)                  # (B, W, k)
-        if self.sparse is not None and self.sparse.active:
+        unary, cand = torch.topk(lg, _nk, dim=-1)                # (B, W, nk)
+        if _sparse_on:
             cand = self.sparse.map_ids(cand)                     # subset-local -> real ids
         gate_h = self._mm(h_mask.reshape(-1, hidden.shape[-1]),
                           self.sel_hidden_proj).float().view(B, window, -1)
@@ -1763,6 +1785,8 @@ class DFlashDrafter:
         pred = torch.tensor(anchors, dtype=torch.long, device=self.dev)
         path = torch.empty(B, window, dtype=torch.long, device=self.dev)
         rows_t = torch.arange(B, device=self.dev)
+        # Pairwise-best-k candidates per position (tok + qinfo). == cand when funnel == k.
+        cand_k = cand if _nk == k else torch.empty(B, window, k, dtype=torch.long, device=self.dev)
         sample_rows = [bi for bi in range(B)
                        if temps is not None and rngs is not None and temps[bi] > 0.0]
         if sample_rows:
@@ -1774,8 +1798,15 @@ class DFlashDrafter:
             idxs = torch.empty(B, window, dtype=torch.long, device=self.dev)
         for t in range(window):
             gate = pred_cb[pred].float() * gate_h[:, t]          # (B, rank)
-            succ = succ_cb[cand[:, t]].float()                   # (B, k, rank)
+            succ = succ_cb[cand[:, t]].float()                   # (B, nk, rank)
             scores = unary[:, t] + torch.bmm(succ, gate.unsqueeze(-1)).squeeze(-1)
+            if _nk > k:
+                sel = torch.topk(scores, k, dim=-1).indices      # (B, k) pairwise-best
+                cand_t = torch.gather(cand[:, t], 1, sel)        # (B, k)
+                scores = torch.gather(scores, 1, sel)            # (B, k)
+                cand_k[:, t] = cand_t
+            else:
+                cand_t = cand[:, t]
             if sample_rows:
                 q = torch.softmax(scores / temp_t.unsqueeze(-1), dim=-1)
                 u = torch.tensor([rngs[bi]() if bi in sample_rows else 0.0
@@ -1787,13 +1818,13 @@ class DFlashDrafter:
                 idxs[:, t] = idx
             else:
                 idx = scores.argmax(dim=-1)
-            tok = cand[rows_t, t, idx]
+            tok = cand_t[rows_t, idx]
             path[:, t] = tok
             pred = tok
         if not sample_rows:
             return path, None
         qc = qs.cpu()
-        cc = cand.cpu()
+        cc = cand_k.cpu()
         ic = idxs.cpu()
         qinfos = []
         for bi in range(B):
