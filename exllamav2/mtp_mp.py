@@ -447,11 +447,18 @@ class MTPMPDriver:
         """
         from exllamav2.ext import exllamav2_ext as ext_c
         vocab = logits_row.shape[-1]
-        exotic = (settings.mirostat or settings.xtc_probability > 0.0
-                  or settings.dry_multiplier > 0.0 or settings.token_bias is not None
-                  or settings.cfg_scale is not None or settings.temperature_last
-                  or settings.smoothing_factor > 0.0)
-        if exotic:
+        # Only modifiers that change the sampling PIPELINE itself (mirostat's
+        # adaptive feedback, XTC's post-softmax probability mask, temperature_last
+        # ordering, skew, CFG's two-row mix) need the full sampler. Pure logit-space
+        # transforms (repetition/frequency/presence penalty, token bias, DRY) are
+        # applied to lg below and then run through the same fast O(V) sample_probs
+        # scatter as the plain path -- the old route sent DRY/bias through
+        # sample(return_top_tokens=vocab), an O(V^2) extraction that crawled at
+        # ~0.5 tok/s and made DRY unusable under MTP/DFlash.
+        pipeline_exotic = (settings.mirostat or settings.xtc_probability > 0.0
+                           or settings.cfg_scale is not None or settings.temperature_last
+                           or getattr(settings, "skew", 0.0))
+        if pipeline_exotic:
             from exllamav2.generator.sampler import ExLlamaV2Sampler
             _, kt, kp, _, _ = ExLlamaV2Sampler.sample(
                 logits_row, settings, sequence_ids, 0.5, tokenizer,
@@ -477,6 +484,11 @@ class MTPMPDriver:
                 settings.token_frequency_penalty, settings.token_presence_penalty, lg)
         if ban_tokens:
             lg[:, :, ban_tokens] = -1e30
+        if settings.token_bias is not None:
+            ext_c.fast_fadd_cpu(lg, settings.token_bias)
+        if settings.dry_multiplier > 0.0:
+            from exllamav2.generator.sampler import ExLlamaV2Sampler
+            ExLlamaV2Sampler.apply_dry(settings, tokenizer, sequence_ids, lg)
         if allow_mask is not None:
             # Grammar/schema constraint for this row: a bool mask over the vocab.
             # Applied AFTER the penalty/bias passes so it always wins -- a filter
