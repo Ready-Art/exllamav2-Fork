@@ -54,6 +54,7 @@ from exllamav2.gdn import (
 )
 from exllamav2.tensor_p import BROADCAST_RS, BROADCAST_ID, BROADCAST_GDN_K, BROADCAST_GDN_V, BROADCAST_MOE_ID, BROADCAST_DSA_Q
 from exllamav2.cache import kvq_quant_new, kvq_dequant, kv_quant_pair
+from exllamav2.weight_quant import resolve_moe_offload
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -1025,7 +1026,15 @@ class ExLlamaV2NemoMoE(ExLlamaV2Module):
     """Latent MoE: down_proj -> 512 experts (clamped relu²) -> norm -> up_proj,
     plus a shared clamped-relu² FFN. Routing: sigmoid + bias, top-k, renorm*scale.
     Router AND down_proj read the normed shortcut (pre-attention block-entry
-    read); only the shared experts read the post-attention ffn-normed input."""
+    read); only the shared experts read the post-attention ffn-normed input.
+
+    CPU/RAM expert offload (opt-in EXL2_MOE_OFFLOAD / tabby model.moe_offload_experts,
+    same contract as moe_mlp): the LAST N experts of the layer live in pinned host
+    RAM ('all' = every expert, 0/'none' = off); one shared GPU staging slot per
+    projection is H2D-filled on demand by linear.forward when routing selects them.
+    Offload drops the fused q_nemo_moe decode kernel (it needs every expert
+    resident) -> the torch expert loop runs eager and TP graph capture is disabled.
+    Under TP each rank offloads its own SHARD of the last N experts."""
 
     name = "NemoMoE"
 
@@ -1045,6 +1054,7 @@ class ExLlamaV2NemoMoE(ExLlamaV2Module):
         self.is_tp = False
         self.tp_inter_a = 0
         self.tp_inter = self.inter
+        self.offload_experts = resolve_moe_offload(self.num_experts)
 
         fk = ffn_key
         self.gate = ExLlamaV2Linear(model, fk + ".gate", self.hidden_size, self.num_experts, False, pad32=False)
@@ -1070,15 +1080,40 @@ class ExLlamaV2NemoMoE(ExLlamaV2Module):
         return sum(m.numel() for m in self.submodules) + self.num_experts + self.latent + self.hidden_size
 
     def weight_footprint(self):
-        return sum(m.weight_footprint() for m in self.submodules) + \
-            self.num_experts * 4 + self.latent * 2 + self.hidden_size * 2
+        # Offloaded experts: GPU holds one shared staging slot per projection
+        # (the first offloaded expert's footprint); the rest lives in pinned RAM.
+        off = self.offload_experts
+        n_gpu = self.num_experts - off
+        fp = sum(m.weight_footprint() for m in
+                 (self.gate, self.down_proj, self.up_proj, self.shared_w1, self.shared_w2))
+        fp += sum(self.w1[e].weight_footprint() + self.w2[e].weight_footprint() for e in range(n_gpu))
+        if off:
+            fp += self.w1[n_gpu].weight_footprint() + self.w2[n_gpu].weight_footprint()
+        return fp + self.num_experts * 4 + self.latent * 2 + self.hidden_size * 2
 
     def set_device_idx(self, idx):
         super().set_device_idx(idx)
         for m in self.submodules:
             m.set_device_idx(idx)
 
+    def _mark_offload(self):
+        # Flag the last N experts BEFORE loading: linear.load builds each q_handle
+        # against a GPU staging slot (shared per projection across the offloaded
+        # experts) and keeps the quantized data in pinned host RAM.
+        off = self.offload_experts
+        if not off:
+            return
+        first_off = self.num_experts - off
+        shared = [{}, {}]
+        for e in range(self.num_experts):
+            is_off = e >= first_off
+            for wi, wl in enumerate((self.w1, self.w2)):
+                wl[e].offload = is_off
+                if is_off:
+                    wl[e]._offload_shared = shared[wi]
+
     def load(self, device_context=True):
+        self._mark_offload()
         for m in self.submodules:
             m.load()
         fk = self.ffn_key
@@ -1086,6 +1121,9 @@ class ExLlamaV2NemoMoE(ExLlamaV2Module):
         self.router_biases = t["router_biases"].float().to(self.device())
         self.routed_norm_w = t["routed_expert_norm.weight"].half().to(self.device())
         self.shortcut_norm_w = t["shortcut_moe_pre_norm.weight"].half().to(self.device())
+        if self.offload_experts:
+            print(f"[moe-offload] layer {self.layer_idx}: {self.offload_experts}/{self.num_experts} "
+                  f"experts in pinned RAM (shared GPU staging slot)", flush=True)
 
     def unload(self):
         for m in self.submodules:
@@ -1179,16 +1217,25 @@ class ExLlamaV2NemoMoE(ExLlamaV2Module):
         # rank 0 (latent out 768 < hidden 3072) and OOMed.
         self.shared_w1.tp_load_rank(rank, BROADCAST_MOE_ID)
         self.shared_w2.tp_load_rank_row(rank, BROADCAST_MOE_ID, BROADCAST_RS)
+        # Offload flags BEFORE the rank-local expert loads: each rank keeps its own
+        # SHARD of the last N experts in pinned RAM (~world× less RAM/PCIe than
+        # replicating the offload), staged through one shared slot per projection.
+        self._mark_offload()
         for e in range(self.num_experts):
             self.w1[e].tp_load_rank(rank, BROADCAST_MOE_ID)
             self.w2[e].tp_load_rank_row(rank, BROADCAST_MOE_ID, BROADCAST_RS)
+        if self.offload_experts:
+            print(f"[moe-offload] rank {rank} layer {self.layer_idx}: "
+                  f"{self.offload_experts}/{self.num_experts} expert SHARDS in pinned RAM", flush=True)
         # Graph-safe fused decode handle: fixed expert loop with routing-weight
         # early-exit (the torch.where loop below host-syncs per expert and cannot be
         # captured). Routing stays in torch (_route) for exact eager parity; the
         # kernel consumes the (rows, E) rw matrix. temp_dq shares the transient
         # scratch region (offset 0) exactly like the per-expert loaders above.
+        # Offload skips the fused handle: the kernel reads every expert's q_handle
+        # directly and cannot H2D-stage mid-loop -> the torch loop runs eager.
         self._fused = None
-        if self.w1[0].q_handle is not None and self.w2[0].q_handle is not None:
+        if not self.offload_experts and self.w1[0].q_handle is not None and self.w2[0].q_handle is not None:
             max_rows = 4
             cfg = self.model.config
             dev = self.model.get_device_context(rank)

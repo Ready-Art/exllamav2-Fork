@@ -1007,15 +1007,17 @@ per-request `ban_regex` override. Default off — no behaviour change when unset
 
 ### MoE expert CPU/RAM offload (opt-in, by expert count)
 
-`EXL2_MOE_OFFLOAD=N` (TabbyAPI: `model.moe_offload_experts: N`) keeps the **last N
-experts of every MoE layer in pinned host RAM**; `N >= num_experts` offloads them all.
-One GPU staging slot per projection is **shared** across the offloaded experts of a
-layer (all same-shape), H2D-filled on demand when routing selects a cold expert — so
-GPU holds one expert's data, not N. Small per-expert constants (permutations, scale
-metadata) stay GPU-resident; the `q_handle` is built against the staging slot once.
-Offload forces the per-expert torch loop (the fused `q_moe_mlp` kernel needs every
-expert resident): slower decode, much lower VRAM — the trade-off for fitting large MoE
-models on small cards. Default 0 = off.
+`EXL2_MOE_OFFLOAD` (TabbyAPI: `model.moe_offload_experts`) keeps the **last N experts
+of every MoE layer in pinned host RAM**. Selection: `0`/`none` = all resident (default),
+an integer `N` = offload the last N experts per layer, `all` (or `N >= num_experts`) =
+every expert. One GPU staging slot per projection is **shared** across the offloaded
+experts of a layer (all same-shape), H2D-filled on demand when routing selects a cold
+expert — so GPU holds one expert's data, not N. Small per-expert constants (permutations,
+scale metadata) stay GPU-resident; the `q_handle` is built against the staging slot once.
+Offload forces the per-expert torch loop (the fused `q_moe_mlp` / `q_nemo_moe` kernels
+need every expert resident): slower decode, much lower VRAM — the trade-off for fitting
+large MoE models on small cards. Applies to Qwen3/Qwen4-Exp MoE (`moe_mlp`), Gemma-4 MoE
+(`gemma4_moe`) and NemoChonk's latent MoE (`nemochonk.py`). Default 0 = off.
 
 **MP tensor-parallel:** MoE runs on the MP path with **replicated experts** (every rank
 holds the full MoE and runs it identically; the residual is gathered/sharded around the
@@ -1023,7 +1025,10 @@ block). Offload moves cold experts to pinned RAM on *each* rank. Resident expert
 graph-safe fused kernel (TP graphs stay on); offloaded MoE runs eager because its
 data-dependent routing + H2D staging cannot be baked into a replayed graph. Verified on a
 synthetic Qwen3MoE across 4 GPUs (N=0/4/8 greedy ids identical). Expert column/row TP
-*sharding* (less VRAM than replication) is future work.
+*sharding* (less VRAM than replication) is future work for the replicated families;
+**NemoChonk always shards its experts** (BROADCAST_MOE_ID over the expert intermediate),
+so its offload moves each rank's own SHARD of the last N experts to pinned RAM
+(~world× less RAM and PCIe traffic than replicated offload).
 
 **Multi-model MP:** the fused TP attention kernel only covers head_dim 256/512 without
 qk_norm; other families (Qwen3/Qwen3MoE with qk_norm, Llama head_dim 128, …) automatically
@@ -1059,7 +1064,7 @@ when disabled. Each is independent — enable any combination.
 | MTP drafter Q6/INT4 **weights** | `draft_model.mtp_weights: q6` \| `int4` | `EXL2_MTP_WEIGHTS=q6` \| `int4` | less draft weight traffic; A/B acceptance | **−~62% / −~72% drafter weights** |
 | MTP KV INT8 **primary** | `draft_model.mtp_int8_kv: true` | `EXL2_MTP_INT8_KV=1` | halved long-ctx draft KV read | **−~40% MTP shadow** |
 | EAGLE **own-KV** precision | `draft_model.mtp_kv_cache[_k\|_v]` | `EXL2_EAGLE_KV[_K\|_V]` | fp16/int8/q6/int4, per side | **−50…75% own KV** |
-| MoE expert offload | `model.moe_offload_experts: N` | `EXL2_MOE_OFFLOAD=N` | fit big MoE on small cards | experts → host RAM |
+| MoE expert offload | `model.moe_offload_experts: N` \| `all` | `EXL2_MOE_OFFLOAD=N` \| `all` | fit big MoE on small cards | experts → host RAM |
 | MoE expert TP sharding (experimental) | — | `EXL2_MOE_TP_SHARD=1` | split experts across ranks | ~world× less expert VRAM/RAM |
 
 Example `config.yml` (MP + MTP, all INT8 features on, MoE offload for a MoE model):
@@ -1236,7 +1241,7 @@ The same reference lives in
 | `EXL2_GDN_CUDA` | 1 | Fused GDN delta-scan CUDA kernel (hybrid backbones) |
 | `EXL2_GDN_KERNEL_MAX_T` | 64 | Max tokens per GDN kernel launch |
 | `EXL2_MOE_TP_SHARD` | 0 | MoE expert TP sharding (parity bug open — opt-in) |
-| `EXL2_MOE_OFFLOAD` | 0 (tabby `moe_offload_experts`) | Last-N-experts pinned-host offload |
+| `EXL2_MOE_OFFLOAD` | 0 (tabby `moe_offload_experts`) | Last-N-experts pinned-host offload (`none`/N/`all`) |
 
 **Prefill / prompt cache / scheduler (tabbyAPI side unless noted):**
 

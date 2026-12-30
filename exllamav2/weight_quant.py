@@ -40,6 +40,25 @@ def resolve_weight_mode(new_env: str, legacy_env: str) -> str:
     return "int8" if os.environ.get(legacy_env, "0") != "0" else "fp16"
 
 
+def resolve_moe_offload(num_experts: int) -> int:
+    """EXL2_MOE_OFFLOAD: how many experts per MoE layer live in pinned host RAM.
+    'none'/empty/0 -> 0 (all resident); 'all' -> num_experts; integer N ->
+    clamp(N, 0, num_experts). The LAST N experts of every layer are offloaded
+    (moe_mlp convention); one shared GPU staging slot per projection is
+    H2D-filled on demand when routing selects an offloaded expert."""
+    v = os.environ.get("EXL2_MOE_OFFLOAD", "").strip().lower()
+    if not v or v in ("none", "0", "off", "false"):
+        return 0
+    if v in ("all", "full"):
+        return num_experts
+    try:
+        n = int(v)
+    except ValueError:
+        print(f"[moe-offload] unrecognized EXL2_MOE_OFFLOAD={v!r}; staying resident", flush=True)
+        return 0
+    return max(0, min(n, num_experts))
+
+
 def resolve_sparse_weight_mode(fallback: str) -> str:
     """Sparse-head subset precision: EXL2_SPARSE_WEIGHTS (fp16/int8/int4/q6)
     overrides the drafter's weight mode; unset/empty follows the drafter

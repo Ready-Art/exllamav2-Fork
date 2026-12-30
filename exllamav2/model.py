@@ -809,8 +809,11 @@ class ExLlamaV2:
         # Replicated resident MoE uses the graph-safe fused kernel (TP graphs stay ON).
         # Offloaded OR sharded MoE runs the data-dependent torch routing loop (+ H2D
         # staging / per-expert collectives), which cannot be baked into a replayed graph
-        # -> disable capture for those cases.
-        if any(isinstance(m, ExLlamaV2MoEMLP) and (m.offload_experts > 0 or m._tp_shard)
+        # -> disable capture for those cases. NemoChonk wraps its MoE in a NemoBlock;
+        # offload there drops the fused q_nemo_moe decode kernel the same way.
+        if any((isinstance(m, ExLlamaV2MoEMLP) and (m.offload_experts > 0 or m._tp_shard)) or
+               (getattr(m, "_nemo_hybrid", False) and
+                getattr(getattr(m, "moe", None), "offload_experts", 0) > 0)
                for m in self.modules):
             self.tp_graph.disable("MoE offload/sharding: data-dependent routing is not graph-capturable")
         # Hybrid backbones: pure GDN (Qwen3.5/Qwen3.8) is graph-capturable now that

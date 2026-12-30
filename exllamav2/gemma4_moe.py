@@ -33,6 +33,7 @@ from exllamav2.linear import ExLlamaV2Linear
 from exllamav2.rmsnorm import ExLlamaV2RMSNorm
 from exllamav2.tensor_p import BROADCAST_RS, BROADCAST_ID
 from exllamav2.compat import safe_move_tensor
+from exllamav2.weight_quant import resolve_moe_offload
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -95,7 +96,7 @@ class ExLlamaV2Gemma4MoEBlock(ExLlamaV2Module):
 
         self.is_tp = False
         self._tp_shard = False
-        self.offload_experts = int(os.environ.get("EXL2_MOE_OFFLOAD", "0"))
+        self.offload_experts = resolve_moe_offload(self.num_experts)
         if self.offload_experts:
             first_off = self.num_experts - self.offload_experts
             shared = [{}, {}, {}]

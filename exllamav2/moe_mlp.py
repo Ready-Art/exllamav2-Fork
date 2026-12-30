@@ -9,6 +9,7 @@ from exllamav2.linear import ExLlamaV2Linear
 from exllamav2.lora import ExLlamaV2Lora
 from exllamav2.ext import exllamav2_ext as ext_c, none_tensor
 from exllamav2.tensor_p import BROADCAST_ID, BROADCAST_RS, BROADCAST_VC
+from exllamav2.weight_quant import resolve_moe_offload
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -66,10 +67,9 @@ class ExLlamaV2MoEMLP(ExLlamaV2Module):
         # CPU/RAM expert offload (opt-in EXL2_MOE_OFFLOAD / tabby model.moe_offload_experts):
         # the LAST N experts of every MoE layer live in pinned host RAM; one shared GPU
         # staging slot per layer is H2D-filled on demand when routing selects them.
-        # N >= num_experts offloads ALL experts. Forces the torch expert loop (the fused
-        # q_moe_mlp kernel needs every expert resident). Single-device load path only.
-        self.offload_experts = max(0, min(int(os.environ.get("EXL2_MOE_OFFLOAD", "0") or 0),
-                                          self.num_experts))
+        # 'all' (or N >= num_experts) offloads ALL experts, 'none'/0 disables. Forces the
+        # torch expert loop (the fused q_moe_mlp kernel needs every expert resident).
+        self.offload_experts = resolve_moe_offload(self.num_experts)
 
         # MP expert layout: "shard" splits each expert's FFN across ranks (column-parallel
         # w1/w3, row-parallel w2) like a dense MLP — ~world× less expert VRAM/RAM per rank
