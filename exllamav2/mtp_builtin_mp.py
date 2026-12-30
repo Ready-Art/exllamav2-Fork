@@ -56,6 +56,9 @@ class BuiltinMTPMPAdapter:
     def refresh_sparse_head(self):
         if hasattr(self.d, "refresh_sparse_head"):
             self.d.refresh_sparse_head()
+        if getattr(self.d, "_sparse_warmed", False):
+            self.d._sparse_warmed = False
+            self._sparse_warmed = True
 
     def gather_target(self, pg):
         return 0

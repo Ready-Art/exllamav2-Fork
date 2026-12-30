@@ -460,11 +460,16 @@ class Qwen35MTPDrafter:
     def observe_tokens(self, ids: torch.Tensor):
         if self.sparse is not None:
             self.sparse.observe(ids)
+            if self.sparse.warmed:
+                self.refresh_sparse_head()
 
     def refresh_sparse_head(self):
         """Job-boundary subset rebuild (driver begin/begin_row). A changed subset
-        invalidates captured draft graphs (the subset GEMM is baked into them)."""
-        if self.sparse is not None and self.sparse.rebuild():
+        invalidates captured draft graphs (the subset GEMM is baked into them).
+        Also fires on the cold-start warm-up swap (SparseHead.warmed)."""
+        if self.sparse is not None and (self.sparse.rebuild() or self.sparse.warmed):
+            self.sparse.warmed = False
+            self._sparse_warmed = True
             self._draft_graphs.clear()
 
     def _i8_attn_decode(self, q: torch.Tensor, kv_lens: list, row: int = None) -> torch.Tensor:

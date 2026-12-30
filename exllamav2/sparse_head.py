@@ -72,6 +72,10 @@ _REBUILD_MIN_CHANGE = float(os.environ.get("EXL2_SPARSE_REBUILD_MIN_CHANGE", "0.
 # avoids rapid enable/disable oscillation while letting the subset re-adapt to a shifted
 # workload (prompt-cache reuse / batch-slot mix).
 _REENABLE_TOKENS = int(os.environ.get("EXL2_SPARSE_REENABLE_TOKENS", "8192"))
+# Cold-start warm-up: new tokens within the first reply before forcing ONE subset
+# re-selection (the job-boundary rebuild only saw the prompt). EXL2_SPARSE_WARM_TOKENS
+# overrides; 0 disables the mid-reply warm-up (legacy wait-for-next-job behavior).
+_WARM_TOKENS = int(os.environ.get("EXL2_SPARSE_WARM_TOKENS", "256"))
 
 
 class SparseHead:
@@ -126,6 +130,16 @@ class SparseHead:
         self.window_count = 0
         self._windows_at_rebuild = 0
         self._observed_at_rebuild = 0
+        # Cold-start warm-up (shared by every sparse-head drafter): the first
+        # job-boundary rebuild only sees the prompt, so a short first prompt seeds a
+        # subset that misses the generation's vocabulary -- acceptance collapses on
+        # prompt #1 and recovers on #2 once the next job rebuilds with accumulated
+        # stats. Force ONE re-selection within the first reply once enough new tokens
+        # accumulate. `warmed` is a one-shot flag: the drafter drops captured draft
+        # graphs and the driver resets the acc-bypass so drafting resumes warm.
+        self._cold = True
+        self._warm_n = 0
+        self.warmed = False
         # Provider mode (distributed full head): defer the first rebuild to the
         # job-boundary refresh — the process group is wired after construction.
         if self.full is not None:
@@ -169,12 +183,25 @@ class SparseHead:
         if self._since_save >= _SAVE_EVERY:
             self._since_save = 0
             self._save()
+        # Cold-start warm-up: force ONE subset re-selection within the first reply so
+        # prompt #1 covers the generation's vocabulary instead of waiting for prompt #2.
+        # Only while active (a miss-gate-disabled head stays on the full head) and only
+        # once (_cold flips off after the swap). The forced rebuild bypasses the
+        # steady-state throttle/hysteresis; the caller drops graphs + resets acc-bypass.
+        if self._cold and self.active:
+            self._warm_n += int(flat.numel())
+            if self._warm_n >= _WARM_TOKENS:
+                self._warm_n = 0
+                if self.rebuild(force=True):
+                    self._cold = False
+                    self.warmed = True
 
     # ------------------------------------------------------------------ subset
 
-    def rebuild(self) -> bool:
+    def rebuild(self, force: bool = False) -> bool:
         """(Re)select the top-frequency columns. Returns True if the subset CHANGED
-        (callers must invalidate captured draft graphs then)."""
+        (callers must invalidate captured draft graphs then). ``force`` bypasses the
+        steady-state throttle/hysteresis for the one-time cold-start warm-up swap."""
         if self.columns <= 0 or self.observed < _MIN_OBSERVED:
             return False
         # Re-enable a miss-gate-disabled head after a cooldown, INDEPENDENT of subset
@@ -190,14 +217,14 @@ class SparseHead:
         # up to an OOM. Only re-select once enough NEW tokens accumulated to shift the
         # frequency ranking meaningfully; between rebuilds the subset (and the graphs
         # baked from it) stay valid. (Bypassed when re-enabling a disabled head.)
-        if not reenable and self._ids_cpu is not None and \
+        if not force and not reenable and self._ids_cpu is not None and \
                 (self.observed - self._observed_at_rebuild) < max(_MIN_OBSERVED, self.columns // 4):
             return False
         c = self.counts.clone()
         c[self.vocab_size:] = 0            # head padding rows are never real tokens
         c[0] = 0                           # pad id
         top = torch.topk(c, min(self.columns, c.shape[0])).indices.sort().values
-        if self._ids_cpu is not None and not reenable:
+        if self._ids_cpu is not None and not reenable and not force:
             if torch.equal(top, self._ids_cpu):
                 self._observed_at_rebuild = self.observed
                 return False
@@ -341,7 +368,7 @@ class SparseHead:
             return True
         return self.window_count % _PROBE_EVERY == 0
 
-    def probe(self, x: torch.Tensor):
+    def probe(self, x: torch.Tensor, full_logits: torch.Tensor | None = None):
         """Coverage probe: is the full-head argmax token IN the subset?
 
         The old gate compared full-vs-sparse ARGMAX equality, which conflates
@@ -352,16 +379,27 @@ class SparseHead:
         collapsing draft speed. Coverage misses are the real defect (the subset
         cannot draft the token at all); a catastrophic argmax divergence (>50%,
         far above any noise floor) still trips as a broken-subset guard.
+
+        ``full_logits``: precomputed full-head logits for ``x``. The TP DFlash
+        draft lockstep already allgathered them for this probe, so passing them
+        avoids a second collective head fanout mid-draft (which would desync the
+        workers). When omitted, the provider fn / resident full head is used.
         """
         if not self.active:
             return
-        # Prefer the provider's full-logits fn: it computes on the serving device
-        # with the serving (quantized) head. The raw fp16 `full` may be HOST-resident
-        # (EAGLE CPU quant-load), and x @ full.t() would be a GPUxCPU matmul.
-        if self.full_logits_fn is not None:
+        # Prefer precomputed full logits (TP lockstep), then the provider's
+        # full-logits fn (serving device, quantized head), then the resident full
+        # head. The raw fp16 `full` may be HOST-resident (EAGLE CPU quant-load),
+        # and x @ full.t() would be a GPUxCPU matmul.
+        if full_logits is not None:
+            full_id = full_logits.argmax(dim = -1)
+        elif self.full_logits_fn is not None:
             full_id = self.full_logits_fn(x).argmax(dim = -1)
-        else:
+        elif self.full is not None:
             full_id = (x @ self.full.t()).argmax(dim = -1)
+        else:
+            raise RuntimeError("sparse head probe needs full_logits, full_logits_fn, "
+                               "or a resident full head")
         sparse_id = self.argmax(x)
         self.probes += int(full_id.numel())
         self.misses += int((~torch.isin(full_id, self.ids)).sum())

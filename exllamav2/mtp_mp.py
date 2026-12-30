@@ -2199,6 +2199,20 @@ class MTPMPBatchDriver:
             self.drafter.observe_tokens(torch.tensor(
                 [t for r in rows + _force for t in self.rows[r]["pending"]],
                 dtype=torch.long))
+            # Cold-start sparse warm-up swapped the subset mid-reply: the acc-bypass
+            # may have latched on the cold subset's low acceptance. Reset it so drafting
+            # resumes with the warm subset now, instead of waiting for the 256-round
+            # probe (the "first prompt slow, second recovers" cold-start fix).
+            if getattr(self.drafter, "_sparse_warmed", False):
+                self.drafter._sparse_warmed = False
+                if self._bypass:
+                    self._bypass = False
+                    self._bypass_rounds = 0
+                    self._full_rounds = 0
+                    self._acc_ema = 0.0
+                    if _batch_log_on():
+                        print("[mtp-mp-batch] sparse warm-up: acc-bypass reset "
+                              "(subset warmed mid-reply)", flush=True)
         if self.mtp_rounds % 50 == 0 and _batch_log_on():
             r = self.mtp_rounds
             agree = (self.draft_agree_sum / self.draft_agree_n

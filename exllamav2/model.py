@@ -761,8 +761,9 @@ class ExLlamaV2:
         self.tp_context.set_rank(rank)
         # Sequence-parallel (hidden-sharded residual) mode. Must be decided BEFORE the
         # scratch sizing and module loads below: it changes o_proj's parallel layout and
-        # the post-norm weight sharding. MP rank-local path only; requires the per-layer
-        # geometry TP scheme (Gemma-4's forward_tp_old), which is the only validated one.
+        # the post-norm weight sharding. MP rank-local path only; uses forward_tp_old --
+        # either the per-layer-geometry head-sharded scheme (Gemma-4) or the replicated /
+        # kv_group attention branch (Muse-Glimmer), both of which gather/shard the residual.
         # Default ON (user directive 2026-11-20 after results.md A/B): the hidden-sharded
         # residual cuts prefill/long-context collective volume; EXL2_TP_SEQPAR=0 restores
         # the replicated-residual path (slightly faster pure short-ctx decode).
@@ -784,8 +785,10 @@ class ExLlamaV2:
         self.tp_context.p2p = P2PComm(rank, self.tp_context.num_devices,
                                       n_slots = 64 if max_batch <= 1 else 64 + 32 * max_batch)
         if self.tp_context.seqpar:
-            assert bool(getattr(self.config.arch.lm, "tp_per_layer_geometry", False)), \
-                "EXL2_TP_SEQPAR requires the per-layer-geometry TP path (Gemma-4)"
+            assert bool(getattr(self.config.arch.lm, "tp_per_layer_geometry", False)) or \
+                bool(getattr(self.config.arch.lm, "tp_kv_replicate", False)), \
+                "EXL2_TP_SEQPAR requires the per-layer-geometry (Gemma-4) or replicated-attention " \
+                "(kv_group, e.g. Muse-Glimmer) TP path"
             print(f"[TP] rank {rank}: sequence-parallel residual mode (default ON; "
                   f"EXL2_TP_SEQPAR=0 disables)", flush=True)
         # BUG 80: keep the CUDA-graph path. Graphs are worth 2.55x on decode in the

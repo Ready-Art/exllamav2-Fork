@@ -1522,7 +1522,13 @@ def _worker_dflash_tp_draft(ctx, row, anchor, pos, window):
         dist.broadcast(x, src=0, group=st["group"])
         x = _dtp_layers(st, x, pos, q_len)
         x = _rmsnorm(x, st["final_norm"], st["C"]["eps"])
-        _dtp_head(st, x)
+        # The master flags whether the head shard+AG runs this window: it is skipped
+        # when the master's local sparse-subset GEMM covers the draft and no coverage
+        # probe is due. Both sides must agree or the collective desyncs.
+        flag = torch.empty(1, dtype=torch.int32, device=dev)
+        dist.broadcast(flag, src=0, group=st["group"])
+        if flag.item():
+            _dtp_head(st, x)
     return None
 
 
@@ -1565,7 +1571,10 @@ def _worker_dflash_tp_draft_batch(ctx, rows, anchors, pos_list, window):
         dist.broadcast(x, src=0, group=st["group"])
         x = _dtp_layers_batch(st, x, rows, pos_list, q_len)
         x = _rmsnorm(x, st["final_norm"], st["C"]["eps"])
-        _dtp_head_batch(st, x)
+        flag = torch.empty(1, dtype=torch.int32, device=dev)
+        dist.broadcast(flag, src=0, group=st["group"])
+        if flag.item():
+            _dtp_head_batch(st, x)
     return None
 
 
@@ -2488,13 +2497,19 @@ def _worker_forward_state_row(ctx, row, input_ids, last_id_only, return_row_aux 
                       return_row_aux = return_row_aux,
                       cpu_logits = True, use_graphs = False)
     _cd.crumb("state-row:end", "row=%s qlen=%s" % (row, input_ids.shape[-1]))
+    if return_row_aux and isinstance(r, tuple) and len(r) == 3:
+        # DFlash aux: drop the batch dim so feed_context sees (rows, feat). Under
+        # seqpar prefill every rank holds a hidden shard -- workers pipe theirs so
+        # the parent joins them (mirrors _worker_forward_state); full-width steps
+        # (decode_repl) are rank-0-only (_aux_shard_or_none returns None).
+        logits, state, aux = r
+        aux = aux[0].detach().cpu() if aux is not None else None
+        if ctx["rank"] != 0:
+            return _aux_shard_or_none(model, aux)
+        return (logits, state, aux)
     if ctx["rank"] != 0:
         return None
     if isinstance(r, tuple):
-        # DFlash aux: drop the batch dim so feed_context sees (rows, feat), matching
-        # the scalar forward_state path (_worker_forward_state's aux[0]).
-        if return_row_aux and len(r) == 3 and r[2] is not None and r[2].dim() == 3:
-            r = (r[0], r[1], r[2][0])
         return r
     return (r, None)
 
@@ -4952,15 +4967,26 @@ class TPProcessGroup:
 
     @_fanout_drain
     def forward_state_row(self, row, input_ids, last_id_only = True, return_row_aux = False):
-        """Solo decode-shaped forward on one row returning (logits, last_state) — the
-        MTP heal / recommit path. Eager on every rank (no row-view graph captures).
-        return_row_aux (DFlash): also returns the per-row aux taps (3-tuple)."""
+        """Solo forward on one row returning (logits, last_state) — the MTP heal /
+        recommit path, also used for the DFlash prompt aux feed. Eager on every rank
+        (no row-view graph captures). return_row_aux (DFlash): also returns the
+        per-row aux taps (3-tuple) -- the ranks' seqpar shards joined along hidden
+        (prefill), or the master's full-width states (decode-shaped steps)."""
         for device, w in sorted(self.workers.items()):
             w.send("forward-state-row", (row, input_ids, last_id_only, return_row_aux))
-        out = _worker_forward_state_row(self.master_ctx, row, input_ids, last_id_only,
-                                        return_row_aux)
-        for device, w in sorted(self.workers.items()):
-            w.recv()
+        # BUG 114 same-stream contract: the seqpar gather_residual returns a shared
+        # cached collective buffer; run on the compute stream so it cannot race the
+        # workers (mirrors forward_state / forward_row_states).
+        with torch.cuda.stream(_compute_stream(self.master_ctx["device"])):
+            out = _worker_forward_state_row(self.master_ctx, row, input_ids, last_id_only,
+                                            return_row_aux)
+            torch.cuda.current_stream().synchronize()
+        worker_aux = [w.recv() for _, w in sorted(self.workers.items())]
+        if return_row_aux and out is not None:
+            logits, state, aux0 = out
+            aux = _join_aux(aux0, worker_aux, len(self.model._dflash_aux_taps),
+                            self.config.hidden_size)
+            return logits, state, aux
         return out
 
     @_fanout_drain

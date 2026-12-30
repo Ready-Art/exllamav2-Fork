@@ -905,13 +905,15 @@ class ExLlamaV2ArchParams:
             self.lm.expect_keys += expect_keys_gemma4
             self.lm.supports_tp = True
             self.lm.residual_stream_fp32 = True
-            # Replicated-residual rank-local MP flow (same as Qwen3.5 / Qwen4-Exp). With only
-            # 2 KV heads the attention block runs replicated on EVERY rank (full block local,
-            # no attention collectives; KV cache keeps the full head count). The explicit flag
-            # forces the replicated path in scratch_space_tp / tp_load_rank / cache narrowing
-            # unconditionally, matching Qwen4-Exp (the nkv<devs auto-detection misfires in the
-            # MP sizing pass). The MLP still shards normally.
-            self.lm.tp_no_seqpar = True
+            # Rank-local MP flow with head-group-replicated attention (EXL2_TP_KV_GROUP,
+            # the vLLM/Megatron layout): nkv=2 < world, so each rank owns ONE KV head +
+            # its Q shard (kv_group_splits) rather than the whole block. tp_kv_replicate
+            # forces that path in scratch_space_tp / tp_load_rank / cache narrowing (the
+            # nkv<devs auto-detection misfires in the MP sizing pass). The MLP shards
+            # normally. The residual is sequence-parallel (hidden-sharded) like Gemma-4:
+            # Muse has a single plain residual stream (no GDN / hyper-connections), so the
+            # forward_tp_old replicated-attention branch gathers/shards around the local
+            # attention block. EXL2_TP_SEQPAR=0 restores the replicated residual.
             self.lm.tp_kv_replicate = True
 
             # Centered (1+w) per-layer norms; plain (x*w) final norm and scaleless q/k norms.

@@ -1895,10 +1895,15 @@ class Gemma4AssistantDrafter:
         """Feed prompt/generated token ids into the sparse head's frequency stats."""
         if self.sparse is not None:
             self.sparse.observe(ids)
+            if self.sparse.warmed:
+                self.refresh_sparse_head()
 
     def refresh_sparse_head(self):
-        """Job-boundary subset rebuild; a changed subset invalidates the draft graph."""
-        if self.sparse is not None and self.sparse.rebuild():
+        """Job-boundary subset rebuild; a changed subset invalidates the draft graph.
+        Also fires on the cold-start warm-up swap (SparseHead.warmed)."""
+        if self.sparse is not None and (self.sparse.rebuild() or self.sparse.warmed):
+            self.sparse.warmed = False
+            self._sparse_warmed = True
             self.invalidate_draft_graph()
             print(f"[mtp-drafter] sparse draft head rebuilt: "
                   f"{self.sparse.subset.shape[0]} columns", flush = True)

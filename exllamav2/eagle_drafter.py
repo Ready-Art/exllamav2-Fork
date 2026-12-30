@@ -882,9 +882,13 @@ class EagleMistralDrafter:
     def observe_tokens(self, ids: torch.Tensor):
         if self.sparse is not None:
             self.sparse.observe(ids)
+            if self.sparse.warmed:
+                self.refresh_sparse_head()
 
     def refresh_sparse_head(self):
-        if self.sparse is not None and self.sparse.rebuild():
+        if self.sparse is not None and (self.sparse.rebuild() or self.sparse.warmed):
+            self.sparse.warmed = False
+            self._sparse_warmed = True
             self._draft_graphs.clear()
 
     # ------------------------------------------------------- hidden history ring

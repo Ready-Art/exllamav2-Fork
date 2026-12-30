@@ -395,9 +395,11 @@ class DFlashDrafter:
                 self.softcap = 0.0
             assert self.hidden_size % self.conv_group_size == 0, \
                 "DFlash2 hidden_size must be divisible by conv_group_size"
-            # The pairwise selector indexes the full vocabulary; a sparse head subset
-            # would misalign the codebooks. Force the full head for DFlash2.
-            self.sparse_head_columns = 0
+            # The pairwise selector indexes the codebooks by REAL token id. A sparse
+            # head restricts the unary top-k to the frequent-column subset; the walk
+            # remaps those subset-local indices back to real ids (sparse.map_ids)
+            # BEFORE indexing the codebooks, so predecessor/successor rows stay
+            # aligned. sparse_head_columns is honored (0 = full head, the default).
 
         assert self.hidden_size == self.tcfg.hidden_size, \
             "DFlash draft hidden size must match the target's"
@@ -1708,8 +1710,12 @@ class DFlashDrafter:
         hidden (1, q_len, H) post-norm; logits (1, q_len, vocab) transformed.
         """
         h_mask = hidden[0, 1:, :]                       # (W, H)
-        lg = logits[0, 1:, :].float()                   # (W, vocab)
+        lg = logits[0, 1:, :].float()                   # (W, vocab) or (W, columns)
         unary, cand = torch.topk(lg, self.selector_top_k, dim = -1)   # (W, k)
+        if self.sparse is not None and self.sparse.active:
+            # Subset logits: topk indices are subset-local. Map to real vocab ids so
+            # the codebook rows (and the emitted path / qinfo) stay aligned.
+            cand = self.sparse.map_ids(cand)
         gate_h = self._mm(h_mask, self.sel_hidden_proj).float()       # (W, rank)
         pred_cb = self.sel_pred_codebook
         succ_cb = self.sel_succ_codebook
@@ -1746,8 +1752,10 @@ class DFlashDrafter:
         B = hidden.shape[0]
         k = self.selector_top_k
         h_mask = hidden[:, 1:, :]                                # (B, W, H)
-        lg = logits[:, 1:, :].float()                            # (B, W, V)
+        lg = logits[:, 1:, :].float()                            # (B, W, V) or (B, W, columns)
         unary, cand = torch.topk(lg, k, dim=-1)                  # (B, W, k)
+        if self.sparse is not None and self.sparse.active:
+            cand = self.sparse.map_ids(cand)                     # subset-local -> real ids
         gate_h = self._mm(h_mask.reshape(-1, hidden.shape[-1]),
                           self.sel_hidden_proj).float().view(B, window, -1)
         pred_cb = self.sel_pred_codebook
@@ -1907,9 +1915,17 @@ class DFlashDrafter:
             self.sparse.probe(x[:, -1:, :])
         use_sparse = self.sparse is not None and self.sparse.active
         if use_sparse:
-            # Subset logits: softcap is monotonic (argmax-invariant) and the subset
-            # excludes padding rows, so neither post-processing step is needed.
+            # Subset logits over the frequent columns (padding rows excluded). For v1
+            # only the argmax matters, so the monotonic softcap/multiplier are skipped.
+            # DFlash2's unary scores SUM with the unscaled pairwise term, so apply the
+            # same config-driven transforms as the full-head branch to keep the balance
+            # (Muse-Glimmer runs RAW: multiplier 1.0 / softcap 0 -> no-op).
             logits = self.sparse.logits(x)            # (1, q_len, columns)
+            if self.is_dflash2:
+                if self.output_multiplier != 1.0:
+                    logits = logits * self.output_multiplier
+                if self.softcap:
+                    ext_c.softcap_(logits, float(self.softcap))
         else:
             logits = self._head_logits(x)             # (1, q_len, vocab)
             # Config-driven logits transforms before the selector walk: v1 DFlash
@@ -1942,12 +1958,17 @@ class DFlashDrafter:
         """Feed prompt/generated token ids into the sparse head's frequency stats."""
         if self.sparse is not None:
             self.sparse.observe(ids)
+            if self.sparse.warmed:
+                self.refresh_sparse_head()
 
     def refresh_sparse_head(self):
         """Job-boundary subset rebuild. A changed subset bakes a different
         head into the draft graph, so drop every captured graph (recaptured
-        lazily on the next round)."""
-        if self.sparse is not None and self.sparse.rebuild():
+        lazily on the next round). Also fires on the cold-start warm-up swap
+        (SparseHead.warmed) so the first prompt's graphs are dropped mid-reply."""
+        if self.sparse is not None and (self.sparse.rebuild() or self.sparse.warmed):
+            self.sparse.warmed = False
+            self._sparse_warmed = True
             self._dg_graphs.clear()
             self._dg_failed.clear()
             print(f"[dflash] sparse draft head rebuilt: "
@@ -2058,9 +2079,35 @@ class DFlashDrafter:
         # drop the borrowed head, re-alloc head-local KV, build the master TP state.
         _dflash_tp_install_master(self, shards[0], repl, cfg)
         self._tp_enabled = True
+        # The borrowed full head is gone (draft logits reuse the target vocab shards).
+        # Rebuild the sparse head in PROVIDER mode so no full copy lives on the master:
+        # subset rows are gathered from the ranks' vocab shards at the job-boundary
+        # rebuild (pg.draft_head_rows, same primitive EAGLE uses), and the coverage probe
+        # reuses the draft lockstep's head allgather (full_logits passed explicitly).
+        # full_logits_fn is a guard: a probe outside the lockstep would desync the
+        # workers, so it must never be called. Replacing self.sparse also drops the
+        # set_head-built copy's reference to the full head, freeing it.
+        if self.sparse_head_columns > 0:
+            from exllamav2.sparse_head import SparseHead, stats_key_for
+            from exllamav2.weight_quant import resolve_sparse_weight_mode
+            _smode = resolve_sparse_weight_mode(getattr(self, "_w_mode", "fp16"))
+            _skw = dict(int8=(_smode == "int8"), int4=(_smode == "int4"), q6=(_smode == "q6"))
+            _skey = stats_key_for(getattr(self.tcfg, "model_dir", "model"), self.vocab_size)
+
+            def _probe_guard(x):
+                raise RuntimeError("DFlash TP sparse probe must run in the draft lockstep "
+                                   "(pass full_logits from the head allgather)")
+
+            self.sparse = SparseHead(
+                None, self.sparse_head_columns, _skey, self.vocab_size, self.dev,
+                full_logits_fn=_probe_guard,
+                full_rows_fn=lambda ids: pg.draft_head_rows(ids),
+                **_skw)
         print(f"[dflash] TP-sharded drafter enabled (world={world}, "
               f"nq_loc={self._tp_nq_loc}, nkv_loc={self._tp_nkv_loc}, eager, "
-              f"head reuses target vocab shards)", flush=True)
+              f"head reuses target vocab shards"
+              f"{', sparse head ' + str(self.sparse_head_columns) + ' cols' if self.sparse_head_columns > 0 else ''})",
+              flush=True)
 
     def _tp_head_fn(self, out2):
         head = self.target.modules[self.target.head_layer_idx]
@@ -2121,9 +2168,25 @@ class DFlashDrafter:
                 _ev_layers[1].record()
                 _ev_head[0].record()
             x = _rmsnorm(x, st["final_norm"], self.rms_norm_eps)
-            logits = _dtp_head(st, x)
+            # Sparse draft head: the master alone runs the narrow subset GEMM; the
+            # workers skip the head shard+allgather unless the full head is needed
+            # (subset inactive) or a coverage probe is due. The flag keeps the NCCL
+            # lockstep in agreement (a worker that ran the AG while the master skipped
+            # it -- or vice versa -- would hang). The probe reuses THIS lockstep's
+            # gathered full logits, so it adds no extra collective.
+            _sp = self.sparse
+            _use_sparse = _sp is not None and _sp.active
+            _probe = _sp is not None and _sp.should_probe()
+            _need_head = (not _use_sparse) or _probe
+            _flag = torch.tensor([int(_need_head)], dtype=torch.int32, device=self.dev)
+            dist.broadcast(_flag, src=0, group=group)
+            full_logits = _dtp_head(st, x) if _need_head else None
             if _timing:
                 _ev_head[1].record()
+            if _probe:
+                _sp.probe(x[:, -1:, :], full_logits=full_logits[:, -1:, :])
+                _use_sparse = _sp.active   # the miss gate may have disabled the subset
+            logits = _sp.logits(x) if _use_sparse else full_logits
             if self.output_multiplier != 1.0:
                 logits = logits * self.output_multiplier
             if self.softcap:
@@ -2211,7 +2274,19 @@ class DFlashDrafter:
             dist.broadcast(x, src=0, group=group)
             x = _dtp_layers_batch(st, x, rows, pos_list, q_len)
             x = _rmsnorm(x, st["final_norm"], self.rms_norm_eps)
-            logits = _dtp_head_batch(st, x)
+            # Sparse head: master-local subset GEMM; workers skip the head shard+AG
+            # unless the full head is needed or a probe is due (flag keeps lockstep).
+            _sp = self.sparse
+            _use_sparse = _sp is not None and _sp.active
+            _probe = _sp is not None and _sp.should_probe()
+            _need_head = (not _use_sparse) or _probe
+            _flag = torch.tensor([int(_need_head)], dtype=torch.int32, device=self.dev)
+            dist.broadcast(_flag, src=0, group=group)
+            full_logits = _dtp_head_batch(st, x) if _need_head else None
+            if _probe:
+                _sp.probe(x[:, -1:, :], full_logits=full_logits[:, -1:, :])
+                _use_sparse = _sp.active
+            logits = _sp.logits(x) if _use_sparse else full_logits
             if self.output_multiplier != 1.0:
                 logits = logits * self.output_multiplier
             if self.softcap:
