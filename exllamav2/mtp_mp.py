@@ -887,7 +887,7 @@ def _accept_fast_eligible(st_, row_filters_):
 
 
 def _accept_precompute(vl, settings, tokenizer, seq, ban, d, W, allow_mask=None,
-                       ban_filters=None, top_k=0, qinfo=None):
+                       ban_filters=None, top_k=0, qinfo=None, ban_lift=None):
     """Dense target probs + CDFs for one row's whole verify window, for the
     penalty-free fast path (probs at row k then do not depend on which earlier
     drafts were accepted, so all W+1 rows can be computed up front -- and in
@@ -933,7 +933,11 @@ def _accept_precompute(vl, settings, tokenizer, seq, ban, d, W, allow_mask=None,
     clones = [f.state_clone() for f in ban_filters] if ban_filters else None
     for k in range(W + 1):
         lg.copy_(vl[k])
-        if ban:
+        # min_new_tokens ban lifts mid-window: it suppresses stop tokens only while
+        # new_tokens + k < min_new_tokens, i.e. for the first ban_lift verify positions
+        # (ban_lift = min_new_tokens - new_tokens). Applying it to the whole window
+        # would over-suppress EOS after the minimum is reached (upstream exl3 ffd18f5c).
+        if ban and (ban_lift is None or k < ban_lift):
             lg[ban] = -1e30
         if allow_mask is not None:
             lg[~allow_mask] = -1e30
@@ -1448,7 +1452,7 @@ class MTPMPBatchDriver:
     # -- round orchestration -----------------------------------------------
 
     def step_batch(self, active, settings_map, tokenizer, seq_ids_map, ban_map=None,
-                   filter_map=None, top_k_map=None):
+                   filter_map=None, top_k_map=None, ban_lift_map=None):
         """One scheduler step: run a shared verify round for the rows whose pending
         queue ran dry, then DRAIN every active row's decided tokens. Returns
         {row: [tokens]} (a burst of m_acc+1 per refreshed row).
@@ -1471,7 +1475,7 @@ class MTPMPBatchDriver:
         need = [r for r in active if not self.rows[r]["pending"]]
         if need:
             self._round(need, settings_map, tokenizer, seq_ids_map, ban_map, filter_map,
-                        top_k_map=top_k_map)
+                        top_k_map=top_k_map, ban_lift_map=ban_lift_map)
         out = {}
         out_top = {}
         for r in active:
@@ -1489,7 +1493,7 @@ class MTPMPBatchDriver:
         return out
 
     def _round(self, rows, settings_map, tokenizer, seq_ids_map, ban_map,
-               filter_map=None, top_k_map=None):
+               filter_map=None, top_k_map=None, ban_lift_map=None):
         pg = self.pg
         cache = pg.cache
         # Sticky adaptive W: persist the last evaluated window across rounds
@@ -1608,16 +1612,26 @@ class MTPMPBatchDriver:
         _temps = None
         _rngs = None
         _qinfos = None
-        if getattr(self.drafter, "is_dflash", False) and W > 0 \
-                and os.environ.get("EXL2_DFLASH_SAMPLE", "1") != "0":
+        _dflash_s = getattr(self.drafter, "is_dflash", False)
+        _sample_env = "EXL2_DFLASH_SAMPLE" if _dflash_s else "EXL2_MTP_SAMPLE"
+        _tscale_env = "EXL2_DFLASH_SPEC_TSCALE" if _dflash_s else "EXL2_MTP_SPEC_TSCALE"
+        _can_sample = _dflash_s or getattr(self.drafter, "supports_sampled_draft", False)
+        if _can_sample and W > 0 and os.environ.get(_sample_env, "1") != "0":
+            # Draft temperature scale (upstream exl3 measured T_draft = 0.5*T best on
+            # DFlash2; default 1.0 = temperature-matched, the shipped behavior). A/B knob.
+            _tscale = float(os.environ.get(_tscale_env, "1.0"))
             _tl = []
             _any = False
             for bi, r in enumerate(rows):
                 st_ = settings_map.get(r)
                 t_ = 0.0
+                # Rows with an active min_new_tokens EOS ban stay on greedy match-the-
+                # sample verification (the ban lifts mid-window; a sampled draft from
+                # the unmasked proposal would distort p -- upstream exl3 ffd18f5c).
                 if st_ is not None and st_.temperature > 0.0 and _accept_fast_eligible(
-                        st_, filter_map.get(r) if filter_map else None):
-                    t_ = float(st_.temperature)
+                        st_, filter_map.get(r) if filter_map else None) \
+                        and not (ban_map.get(r) if ban_map else None):
+                    t_ = float(st_.temperature) * _tscale
                     _any = True
                 _tl.append(t_)
             if _any:
@@ -1836,21 +1850,22 @@ class MTPMPBatchDriver:
             if seq_ is None:
                 seq_ = torch.zeros((1, 0), dtype=torch.long)
             ban_ = ban_map.get(r) if ban_map else None
+            bl_ = ban_lift_map.get(r) if ban_lift_map else None
             pre[bi] = (vlogits[bi], st_, seq_, ban_, draft[bi].tolist(), row_filters_,
                        (top_k_map or {}).get(r, 0),
-                       _qinfos[bi] if _qinfos is not None else None)
+                       _qinfos[bi] if _qinfos is not None else None, bl_)
         if len(pre) > 1:
             _pool = _get_accept_pool()
             _futs = {bi: _pool.submit(_accept_precompute, vl_, st_, tokenizer, seq_, ban_, d_, W,
-                                      None, bf_, k_, qi_)
-                     for bi, (vl_, st_, seq_, ban_, d_, bf_, k_, qi_) in pre.items()}
+                                      None, bf_, k_, qi_, bl_)
+                     for bi, (vl_, st_, seq_, ban_, d_, bf_, k_, qi_, bl_) in pre.items()}
             _tp = self._time.perf_counter()
             pre = {bi: f.result() for bi, f in _futs.items()}
             self.t_pre += self._time.perf_counter() - _tp
         elif len(pre) == 1:
-            bi_, (vl_, st_, seq_, ban_, d_, bf_, k_, qi_) = next(iter(pre.items()))
+            bi_, (vl_, st_, seq_, ban_, d_, bf_, k_, qi_, bl_) = next(iter(pre.items()))
             _tp = self._time.perf_counter()
-            pre = {bi_: _accept_precompute(vl_, st_, tokenizer, seq_, ban_, d_, W, None, bf_, k_, qi_)}
+            pre = {bi_: _accept_precompute(vl_, st_, tokenizer, seq_, ban_, d_, W, None, bf_, k_, qi_, bl_)}
             self.t_pre += self._time.perf_counter() - _tp
         for bi, r in enumerate(rows):
             row = self.rows[r]
@@ -1858,6 +1873,7 @@ class MTPMPBatchDriver:
             settings = settings_map.get(r)
             seq_ids = seq_ids_map.get(r)
             ban = ban_map.get(r) if ban_map else None
+            ban_lift_r = ban_lift_map.get(r) if ban_lift_map else None
             d = draft[bi].tolist()
             vl = vlogits[bi]                                    # (W+1, V)
             # Logprobs reporting (top_k_map rows only): the distribution each
@@ -2013,7 +2029,8 @@ class MTPMPBatchDriver:
                     # cache position) -- shadowing either corrupts the post-loop updates.
                     lg_row = vl[k:k + 1].unsqueeze(0)
                     allow = _mask_for(row_filters)
-                    probs = MTPMPDriver._dense_probs(lg_row, settings, tokenizer, seq, ban,
+                    ban_k = ban if ban_lift_r is None or k < ban_lift_r else None
+                    probs = MTPMPDriver._dense_probs(lg_row, settings, tokenizer, seq, ban_k,
                                                      allow_mask=allow)
                     dk = d[k]
                     if self._row_rand(r) < float(probs[dk]):
@@ -2036,8 +2053,9 @@ class MTPMPBatchDriver:
                     break
                 if bonus_id is None:
                     allow = _mask_for(row_filters)
+                    ban_W = ban if ban_lift_r is None or W < ban_lift_r else None
                     pW = MTPMPDriver._dense_probs(vl[W:W + 1].unsqueeze(0), settings,
-                                                  tokenizer, seq, ban, allow_mask=allow)
+                                                  tokenizer, seq, ban_W, allow_mask=allow)
                     bonus_id = MTPMPDriver._sample_from(pW, self._row_rand(r))
                     if K:
                         bonus_top = _topk_pair(pW, bonus_id, K)

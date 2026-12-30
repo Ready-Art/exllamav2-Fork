@@ -91,6 +91,26 @@ def _gelu_tanh(x: torch.Tensor) -> torch.Tensor:
     return F.gelu(x, approximate = "tanh")
 
 
+def _sample_topk(logits: torch.Tensor, temp: torch.Tensor, u: torch.Tensor, k: int):
+    """Top-k inverse-CDF draft sampling, shared by the eager + graph draft paths.
+
+    logits (B, V) raw head logits; temp (B,) draft temperature (>0; greedy rows pass
+    1 and ignore the sampled result); u (B,) uniform [0,1). Returns (rank, greedy,
+    cand, q): rank (B,) sampled top-k position, greedy (B,) argmax position, cand
+    (B, k) top-k column indices, q (B, k) the renormalized proposal probs. The draft
+    is drawn FROM q (top-k-truncated softmax), so the driver's generalized-q
+    rejection accept -- min(1, p/q), residual normalize(max(0, p - q)) -- is exact
+    for the target distribution (the same mechanism DFlash2 uses). All ops are
+    CUDA-graph-capturable; cq is monotonic so searchsorted is well-defined.
+    """
+    tv, ti = logits.topk(k, dim = -1)
+    q = torch.softmax(tv / temp.unsqueeze(-1), dim = -1)
+    cq = torch.cumsum(q, dim = -1)
+    rank = torch.searchsorted(cq, u.unsqueeze(-1)).squeeze(-1).clamp_(max = k - 1)
+    greedy = tv.argmax(dim = -1)
+    return rank, greedy, ti, q
+
+
 @dataclass
 class _DrafterLayer:
     layer_idx: int
@@ -143,6 +163,15 @@ class Gemma4AssistantDrafter:
         # copy. Full-head logits/rows fan out via the process group. The hot sparse
         # subset stays on the master; the draft graph is disabled (can't bake fanout).
         self._tp_head = os.environ.get("EXL2_MTP_TP", "0") != "0" and hasattr(target, "workers")
+        # Sampled draft + exact generalized-q rejection accept (the DFlash2 mechanism,
+        # EXL2_MTP_SAMPLE default ON): temp>0 eligible rows draft by SAMPLING from a
+        # top-k proposal q instead of greedy argmax; the driver accepts min(1, p/q),
+        # raising acceptance at sampling temps while keeping the emitted distribution
+        # exactly target. Greedy rows (temp 0 / penalties / stateful filters) stay
+        # byte-identical. EXL2_MTP_SAMPLE=0 restores the pure-greedy draft graph.
+        self.supports_sampled_draft = True
+        self._sample_k = max(2, int(os.environ.get("EXL2_MTP_SAMPLE_TOPK", "16")))
+        self._sample_graph = os.environ.get("EXL2_MTP_SAMPLE", "1") != "0"
 
         # Drafter geometry from its own config.json (fall back to the known defaults).
         self._read_config(draft_dir)
@@ -1127,15 +1156,22 @@ class Gemma4AssistantDrafter:
         return logits, next_state
 
     def draft_window_batch(self, base_tok: torch.Tensor, base_state: torch.Tensor,
-                           pos: list, window: int | None = None) -> torch.Tensor:
+                           pos: list, window: int | None = None,
+                           temps=None, rngs=None, return_qinfo=False):
         """
-        Batched greedy draft window: (B, window) CPU ids for the active rows.
+        Batched draft window: (B, window) CPU ids for the active rows.
 
         ``base_tok`` (B,1) is each row's last decided token (the pending bonus),
         ``base_state`` (B,1,backbone) the target pre-final-norm state of each row's last
         COMMITTED token (the mode-B seed, one position stale exactly as in the scalar
         path), and ``pos[b]`` the row's frontier query position. Call
         gather_target_batch(rows) first; the per-row K/V lengths are fixed for the round.
+
+        temps/rngs (per batch index, optional): temperature-matched SAMPLING for the
+        eligible rows (the DFlash2 mechanism). temps[bi] > 0 drafts by sampling from a
+        top-k proposal q; temps[bi] == 0 rows stay GREEDY even in a mixed batch. With
+        return_qinfo the return is (drafts, qinfo_list) where qinfo_list[bi] is the
+        row's [(cand (k,), qdist (k,), q_chosen)] (real vocab ids) or None (greedy).
         """
         # _b_rows is set by gather_target_batch regardless of shadow (no-shadow mode
         # has _b_st=None but still records rows + per-row lengths).
@@ -1172,7 +1208,9 @@ class Gemma4AssistantDrafter:
                     graph = None
                     use_sparse = False
             if graph is not None:
-                return self._draft_window_graph_batch(B, base_tok, base_state, pos, window)
+                return self._draft_window_graph_batch(B, base_tok, base_state, pos, window,
+                                                      temps=temps, rngs=rngs,
+                                                      return_qinfo=return_qinfo)
         # NORMAL tensors: the first call may run inside the loader's InferenceMode
         # (load-time batch warmup), but these wrappers/buffers persist and are mutated
         # in place by every later plan()/fill from the scheduler thread OUTSIDE it.
@@ -1186,16 +1224,42 @@ class Gemma4AssistantDrafter:
         state = base_state.to(self.dev, non_blocking = True).half()
         if state.dim() == 2:
             state = state.view(B, 1, -1)
+        sample_rows = [bi for bi in range(B)
+                       if temps is not None and rngs is not None and temps[bi] > 0.0]
+        sampling = bool(sample_rows)
+        temp_t = torch.tensor([temps[bi] if temps[bi] > 0.0 else 1.0 for bi in range(B)],
+                              dtype = torch.float32, device = self.dev) if sampling else None
+        mode_t = torch.tensor([bi in sample_rows for bi in range(B)],
+                              device = self.dev) if sampling else None
         ids = []
+        qcols = [[] for _ in range(B)] if return_qinfo else None
         for k in range(window):
             logits, state = self._step_batch(tok, state, self._b_pos[:B], first = (k == 0),
                                              use_sparse = use_sparse, probe = (probe and k == 0))
-            nxt = torch.argmax(logits, dim = -1)         # (B,1)
+            lg = logits.view(B, -1)
+            if sampling:
+                u = torch.tensor([rngs[bi]() if bi in sample_rows else 0.0 for bi in range(B)],
+                                 dtype = torch.float32, device = self.dev)
+                rank, greedy, cand, q = _sample_topk(lg, temp_t, u, self._sample_k)
+                idx = torch.where(mode_t, rank, greedy)
+                nxt = cand.gather(-1, idx.unsqueeze(-1))      # (B,1) subset column
+                if return_qinfo:
+                    for bi in sample_rows:
+                        r_ = int(rank[bi])
+                        c_ = self.sparse.ids[cand[bi]] if use_sparse else cand[bi]
+                        qcols[bi].append((c_.cpu(), q[bi].cpu(), float(q[bi, r_])))
+            else:
+                nxt = lg.argmax(dim = -1).unsqueeze(-1)       # (B,1)
             if use_sparse:
                 nxt = self.sparse.map_ids(nxt)
             ids.append(nxt)
             tok = nxt
-        return torch.cat(ids, dim = -1).cpu()            # (B, window)
+        drafts = torch.cat(ids, dim = -1).cpu()               # (B, window)
+        if return_qinfo:
+            qinfos = [qcols[bi] if bi in sample_rows and qcols[bi] else None
+                      for bi in range(B)]
+            return drafts, qinfos
+        return drafts
 
     def _b_ensure_pos(self, B: int, pos: list):
         """(Re)allocate + fill the eager batch path's device frontier positions.
@@ -1418,6 +1482,17 @@ class Gemma4AssistantDrafter:
                     "ids": torch.empty((B, W), dtype = torch.long, device = dev),
                     "pos": torch.zeros((B,), dtype = torch.int32, device = dev),
                 }
+                if self._sample_graph:
+                    # Sampled-draft buffers (persistent, pool-owned; refreshed per
+                    # replay outside the graph). s_mode selects sampled vs greedy per
+                    # row so a mixed batch shares one graph; greedy rows ignore q.
+                    kk = self._sample_k
+                    ent["s_mode"] = torch.zeros(B, dtype = torch.bool, device = dev)
+                    ent["s_temp"] = torch.ones(B, dtype = torch.float32, device = dev)
+                    ent["s_u"] = torch.zeros(B, W, dtype = torch.float32, device = dev)
+                    ent["s_qids"] = torch.zeros(B, W, kk, dtype = torch.long, device = dev)
+                    ent["s_qdist"] = torch.zeros(B, W, kk, dtype = torch.float32, device = dev)
+                    ent["s_qchosen"] = torch.zeros(B, W, dtype = torch.float32, device = dev)
                 if _dist:
                     ent["dist_q"] = [torch.zeros(B, L.num_q_heads, L.head_dim, dtype = torch.half, device = dev) for L in self.layers]
                     ent["dist_p"] = [torch.zeros(B, L.num_q_heads, L.head_dim, dtype = torch.half, device = dev) for L in self.layers]
@@ -1458,7 +1533,20 @@ class Gemma4AssistantDrafter:
                             x = self._block_graph_fi_batch(layer, x, ent)
                         x = _rmsnorm(x, self.final_norm, self.rms_norm_eps)
                         state = self._lin(x, self.post_projection)
-                        if sparse_at_capture:
+                        if self._sample_graph:
+                            lg = (self.sparse.logits(x) if sparse_at_capture
+                                  else self._lin(x, self.head)).view(B, -1)
+                            rank, greedy, cand, q = _sample_topk(
+                                lg, ent["s_temp"], ent["s_u"][:, k].contiguous(), self._sample_k)
+                            idx = torch.where(ent["s_mode"], rank, greedy)
+                            sub = cand.gather(-1, idx.unsqueeze(-1))      # (B,1)
+                            tok = self.sparse.ids[sub] if sparse_at_capture else sub
+                            ent["s_qids"][:, k].copy_(
+                                self.sparse.ids[cand] if sparse_at_capture else cand)
+                            ent["s_qdist"][:, k].copy_(q)
+                            ent["s_qchosen"][:, k].copy_(
+                                q.gather(-1, rank.unsqueeze(-1)).squeeze(-1))
+                        elif sparse_at_capture:
                             tok = self.sparse.ids[self.sparse.logits(x).argmax(dim = -1)]
                         else:
                             tok = self._lin(x, self.head).argmax(dim = -1)
@@ -1504,7 +1592,8 @@ class Gemma4AssistantDrafter:
             return None
 
     def _draft_window_graph_batch(self, B: int, base_tok, base_state, pos: list,
-                                  window: int) -> torch.Tensor:
+                                  window: int, temps=None, rngs=None,
+                                  return_qinfo=False):
         ent = self._b_graphs[B]
         self._graph_kv_plan_batch(B, self._b_full_lens, self._b_swa_lens)
         ent["pos"].copy_(torch.tensor(pos, dtype = torch.int32))
@@ -1518,6 +1607,20 @@ class Gemma4AssistantDrafter:
         if w.device != self.dev:
             w = w.to(self.dev, non_blocking = True)
         ent["state"].copy_(_rmsnorm(state, w, self.t_final_norm.variance_epsilon))
+        sample_rows = []
+        if self._sample_graph and "s_mode" in ent:
+            sample_rows = [bi for bi in range(B)
+                           if temps is not None and rngs is not None and temps[bi] > 0.0]
+            ent["s_mode"].copy_(torch.tensor([bi in sample_rows for bi in range(B)],
+                                             dtype = torch.bool))
+            ent["s_temp"].copy_(torch.tensor(
+                [temps[bi] if temps is not None and temps[bi] > 0.0 else 1.0
+                 for bi in range(B)], dtype = torch.float32))
+            u = torch.zeros(B, window, dtype = torch.float32)
+            for bi in sample_rows:
+                for t in range(window):
+                    u[bi, t] = rngs[bi]()
+            ent["s_u"][:, :window].copy_(u)
         if ent.get("dist"):
             _fl = [max(1, x) for x in self._b_full_lens]
             _sl = [max(1, x) for x in self._b_swa_lens]
@@ -1534,7 +1637,20 @@ class Gemma4AssistantDrafter:
             if ent.get("dist"):
                 self.target._drain_pending_replies()
             raise
-        return ent["ids"].cpu()                          # (B, window)
+        ids = ent["ids"].cpu()                           # (B, window)
+        if return_qinfo and self._sample_graph and "s_qids" in ent:
+            qids = ent["s_qids"].cpu()
+            qd = ent["s_qdist"].cpu()
+            qc = ent["s_qchosen"].cpu()
+            qinfos = []
+            for bi in range(B):
+                if bi in sample_rows:
+                    qinfos.append([(qids[bi, t], qd[bi, t], float(qc[bi, t]))
+                                   for t in range(window)])
+                else:
+                    qinfos.append(None)
+            return ids, qinfos
+        return ids
 
     # ------------------------------------------------------------------ draft graph (FI)
 
