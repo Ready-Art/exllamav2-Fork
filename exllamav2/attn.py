@@ -3618,9 +3618,26 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                 ao = self._attn_flash(1, n, qb, sk[:, :cb], sv[:, :cb],
                                       attn_params, cfg, causal=True)
             elif swa:
-                kg, vg = cache.gather_kv(r, i, wb, cb)
-                ao = attn_backend.smart_prefill(qb, kg, vg, sm_scale=self.scaling,
-                                                causal=True, window_left=swa - 1)
+                if quant:
+                    # INT8 SWA: gather_kv returns (stripes, scales) tuples at storage
+                    # precision, which the fp16 prefill kernels cannot consume (a tuple
+                    # has no .dim() -> single_prefill AttributeError). Read the packed
+                    # primary directly with the quantized kernel, ring-relative kv_len
+                    # (ca + n) and window=swa -- exactly the graph path's int8 SWA route
+                    # (_repl_paged_graph). fp16 SWA keeps the gather + smart_prefill path.
+                    kvl = torch.tensor([ca + n], dtype=torch.int32, device=dev)
+                    if n == 1:
+                        ao = self._attn_int8_decode(qb, dev, 1, kvl, i8pair, None,
+                                                    window=swa, page_table=pt_row,
+                                                    pt_stride=pts, max_seq_len=msl)
+                    else:
+                        ao = self._attn_int8_verify(qb, dev, 1, n, kvl, i8pair, None,
+                                                    window=swa, page_table=pt_row,
+                                                    pt_stride=pts, max_seq_len=msl)
+                else:
+                    kg, vg = cache.gather_kv(r, i, wb, cb)
+                    ao = attn_backend.smart_prefill(qb, kg, vg, sm_scale=self.scaling,
+                                                    causal=True, window_left=swa - 1)
             elif quant:
                 kvl = torch.tensor([cb], dtype=torch.int32, device=dev)
                 if n == 1:
