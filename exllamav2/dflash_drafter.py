@@ -1941,6 +1941,29 @@ class DFlashDrafter:
                 x = x + self._mm(F.silu(self._mm(y, layer.gate)) * self._mm(y, layer.up), layer.down)
 
         x = _rmsnorm(x, self.final_norm, self.rms_norm_eps)
+        # DEBUG (EXL2_DFLASH_SPARSE_DBG=1): compare sparse subset unary logits vs the
+        # full head on the SAME hidden state -- cosine on the subset columns, unary
+        # top-1 agreement, and full-top-1 coverage. Isolates subset-weight fidelity vs
+        # candidate coverage as the acceptance bottleneck.
+        if os.environ.get("EXL2_DFLASH_SPARSE_DBG") == "1" and self.is_dflash2 \
+                and self.sparse is not None and self.sparse.active \
+                and getattr(self, "_sdbg_n", 0) < 6:
+            self._sdbg_n = getattr(self, "_sdbg_n", 0) + 1
+            with torch.no_grad():
+                fl = self._head_logits(x).float()[0, 1:, :]      # (W, vocab)
+                sl = self.sparse.logits(x).float()[0, 1:, :]     # (W, columns)
+                ids = self.sparse.ids
+                fl_sub = fl[:, ids]
+                cos = torch.nn.functional.cosine_similarity(sl, fl_sub, dim=-1)
+                full_top = fl.argmax(dim=-1)
+                sp_top = ids[sl.argmax(dim=-1)]
+                cover = torch.isin(full_top, ids)
+                print(f"[sparse-dbg] mean_cos={cos.mean().item():.4f} "
+                      f"min_cos={cos.min().item():.4f} "
+                      f"unary_top1_match={(full_top == sp_top).float().mean().item():.3f} "
+                      f"full_top1_in_subset={cover.float().mean().item():.3f} "
+                      f"sl_absmax={sl.abs().max().item():.2f} "
+                      f"fl_absmax={fl.abs().max().item():.2f}", flush=True)
         # Sparse head probe (miss gate) on the last mask row's hidden state.
         if self.sparse is not None and self.sparse.should_probe():
             self.sparse.probe(x[:, -1:, :])

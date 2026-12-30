@@ -76,6 +76,12 @@ _REENABLE_TOKENS = int(os.environ.get("EXL2_SPARSE_REENABLE_TOKENS", "8192"))
 # re-selection (the job-boundary rebuild only saw the prompt). EXL2_SPARSE_WARM_TOKENS
 # overrides; 0 disables the mid-reply warm-up (legacy wait-for-next-job behavior).
 _WARM_TOKENS = int(os.environ.get("EXL2_SPARSE_WARM_TOKENS", "256"))
+# Adaptive refresh: after the cold-start swap, keep re-selecting the subset every this
+# many new tokens DURING generation so coverage tracks the evolving vocabulary. The
+# DFlash2 pairwise selector is coverage-limited (a target token absent from the subset
+# cannot be drafted at any funnel width), so a static prompt-seeded subset stays low-
+# acceptance on a long reply. EXL2_SPARSE_ADAPT_TOKENS overrides; 0 disables adaptation.
+_ADAPT_TOKENS = int(os.environ.get("EXL2_SPARSE_ADAPT_TOKENS", "1024"))
 
 
 class SparseHead:
@@ -183,14 +189,18 @@ class SparseHead:
         if self._since_save >= _SAVE_EVERY:
             self._since_save = 0
             self._save()
-        # Cold-start warm-up: force ONE subset re-selection within the first reply so
-        # prompt #1 covers the generation's vocabulary instead of waiting for prompt #2.
-        # Only while active (a miss-gate-disabled head stays on the full head) and only
-        # once (_cold flips off after the swap). The forced rebuild bypasses the
-        # steady-state throttle/hysteresis; the caller drops graphs + resets acc-bypass.
-        if self._cold and self.active:
+        # Adaptive subset refresh: the frequency subset must track the generation's
+        # evolving vocabulary. A prompt-only seed misses the reply's tokens (the DFlash2
+        # pairwise selector is coverage-limited -- an absent target token can't be drafted
+        # at any funnel width). Re-select once after _WARM_TOKENS (cold-start), then keep
+        # adapting every _ADAPT_TOKENS during generation. Only while active (a miss-gate-
+        # disabled head stays on the full head). rebuild(force=True) skips the steady-state
+        # throttle/hysteresis but still no-ops on an unchanged subset; the caller drops
+        # graphs + resets the acc-bypass when `warmed` fires.
+        if self.active:
             self._warm_n += int(flat.numel())
-            if self._warm_n >= _WARM_TOKENS:
+            _interval = _WARM_TOKENS if self._cold else _ADAPT_TOKENS
+            if _interval > 0 and self._warm_n >= _interval:
                 self._warm_n = 0
                 if self.rebuild(force=True):
                     self._cold = False
@@ -224,7 +234,7 @@ class SparseHead:
         c[self.vocab_size:] = 0            # head padding rows are never real tokens
         c[0] = 0                           # pad id
         top = torch.topk(c, min(self.columns, c.shape[0])).indices.sort().values
-        if self._ids_cpu is not None and not reenable and not force:
+        if self._ids_cpu is not None and not reenable:
             if torch.equal(top, self._ids_cpu):
                 self._observed_at_rebuild = self.observed
                 return False
@@ -236,11 +246,14 @@ class SparseHead:
             # We compare against the FIXED incumbent (not the previous candidate), so
             # small per-reply drift accumulates and trips the threshold within a few
             # replies -- no indefinite staleness -- and the miss-gate probe still
-            # catches any real coverage loss in the meantime.
-            overlap = torch.isin(top, self._ids_cpu).sum().item()
-            if (1.0 - overlap / top.numel()) < _REBUILD_MIN_CHANGE:
-                self._observed_at_rebuild = self.observed
-                return False
+            # catches any real coverage loss in the meantime. ``force`` (the in-reply
+            # adaptive refresh) skips hysteresis so coverage tracks the workload, but
+            # the torch.equal check above still avoids re-quantizing an unchanged subset.
+            if not force:
+                overlap = torch.isin(top, self._ids_cpu).sum().item()
+                if (1.0 - overlap / top.numel()) < _REBUILD_MIN_CHANGE:
+                    self._observed_at_rebuild = self.observed
+                    return False
         self._ids_cpu = top
         self._observed_at_rebuild = self.observed
         with torch.inference_mode(False):
