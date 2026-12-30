@@ -766,8 +766,12 @@ class ExLlamaV2:
         # kv_group attention branch (Muse-Glimmer), both of which gather/shard the residual.
         # Default ON (user directive 2026-11-20 after results.md A/B): the hidden-sharded
         # residual cuts prefill/long-context collective volume; EXL2_TP_SEQPAR=0 restores
-        # the replicated-residual path (slightly faster pure short-ctx decode).
-        self.tp_context.seqpar = os.environ.get("EXL2_TP_SEQPAR", "1") != "0"
+        # the replicated-residual path (faster pure short-ctx decode). Arch-specific
+        # default OFF (tp_seqpar_default_off, Muse-Glimmer): seqpar measured a LARGE
+        # gen-t/s regression there (user A/B 2026-12-30), so Muse keeps the replicated
+        # residual unless EXL2_TP_SEQPAR=1 opts in. An explicit env value always wins.
+        _seqpar_default = "0" if getattr(self.config.arch.lm, "tp_seqpar_default_off", False) else "1"
+        self.tp_context.seqpar = os.environ.get("EXL2_TP_SEQPAR", _seqpar_default) != "0"
         # Qwen4-Exp: the hyper-connection mix reads all hc_count streams, so the
         # residual must stay full-width on every rank (no hidden-sharded seqpar).
         if bool(getattr(self.config.arch.lm, "tp_no_seqpar", False)):
@@ -789,8 +793,12 @@ class ExLlamaV2:
                 bool(getattr(self.config.arch.lm, "tp_kv_replicate", False)), \
                 "EXL2_TP_SEQPAR requires the per-layer-geometry (Gemma-4) or replicated-attention " \
                 "(kv_group, e.g. Muse-Glimmer) TP path"
-            print(f"[TP] rank {rank}: sequence-parallel residual mode (default ON; "
+            print(f"[TP] rank {rank}: sequence-parallel residual mode "
+                  f"({'default ON' if _seqpar_default == '1' else 'EXL2_TP_SEQPAR=1 opt-in'}; "
                   f"EXL2_TP_SEQPAR=0 disables)", flush=True)
+        elif getattr(self.config.arch.lm, "tp_seqpar_default_off", False):
+            print(f"[TP] rank {rank}: replicated residual (seqpar default OFF on this arch; "
+                  f"EXL2_TP_SEQPAR=1 enables)", flush=True)
         # BUG 80: keep the CUDA-graph path. Graphs are worth 2.55x on decode in the
         # single-process path and are the largest single factor in the MP path too. Capture is
         # per-process and only touches the devices this process owns (TPContext.all_devices() is

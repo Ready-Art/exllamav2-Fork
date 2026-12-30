@@ -910,11 +910,13 @@ class ExLlamaV2ArchParams:
             # its Q shard (kv_group_splits) rather than the whole block. tp_kv_replicate
             # forces that path in scratch_space_tp / tp_load_rank / cache narrowing (the
             # nkv<devs auto-detection misfires in the MP sizing pass). The MLP shards
-            # normally. The residual is sequence-parallel (hidden-sharded) like Gemma-4:
-            # Muse has a single plain residual stream (no GDN / hyper-connections), so the
-            # forward_tp_old replicated-attention branch gathers/shards around the local
-            # attention block. EXL2_TP_SEQPAR=0 restores the replicated residual.
+            # normally. Muse has a single plain residual stream (no GDN / hyper-connections),
+            # so the seqpar gather/shard flow works (forward_tp_old replicated-attention
+            # branch), but seqpar is DEFAULT OFF on this arch: user A/B 2026-12-30 measured
+            # a LARGE gen-t/s regression vs the replicated residual. EXL2_TP_SEQPAR=1 opts
+            # back in (prefill collective-volume win); the replicated residual is the default.
             self.lm.tp_kv_replicate = True
+            self.lm.tp_seqpar_default_off = True
 
             # Centered (1+w) per-layer norms; plain (x*w) final norm and scaleless q/k norms.
             self.lm.norm_constant_bias = 1
