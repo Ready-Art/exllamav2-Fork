@@ -210,6 +210,19 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                 # collective; a divergent tap set would desync the graph state mode).
                 ctx["model"]._dflash_aux_taps = list(args[0])
                 conn.send(("ok", None))
+            elif cmd == "hot-reload":
+                # DEV: reload changed Python modules in this worker + re-bind the live
+                # worker model (weights/KV preserved), drop captured graphs. The master
+                # already reloaded its own modules; this keeps every rank's code in sync.
+                from exllamav2 import hot_reload as _hr
+                _reloaded = _hr.reload_modules(list(args[0]))
+                _cm = {}
+                for _name, (_old, _new) in _reloaded.items():
+                    for _cn, _c in _new.items():
+                        _cm[(_name, _cn)] = _c
+                _hr._walk(ctx["model"], _cm, set())
+                _hr.invalidate_graphs(ctx["model"], ctx.get("drafter"))
+                conn.send(("ok", list(_reloaded.keys())))
             elif cmd == "set-mm-embeddings":
                 # Multimodal (vision) indexed embeddings for the active jobs. Published
                 # on the model so EVERY prefill forward path picks them up via the
@@ -4988,6 +5001,17 @@ class TPProcessGroup:
                             self.config.hidden_size)
             return logits, state, aux
         return out
+
+    @_fanout_drain
+    def hot_reload(self, module_names):
+        """DEV: sync a master-side hot-reload to every TP worker (reload the named
+        modules + re-bind the worker model + drop graphs). The master reloaded its
+        own modules already (exllamav2.hot_reload.apply_reload); this keeps ranks in
+        sync. Workers are idle in the command loop between rounds, so this is safe."""
+        for device, w in sorted(self.workers.items()):
+            w.send("hot-reload", (list(module_names),))
+        for device, w in sorted(self.workers.items()):
+            w.recv()
 
     @_fanout_drain
     def set_mm_embeddings(self, indexed_embeddings):
