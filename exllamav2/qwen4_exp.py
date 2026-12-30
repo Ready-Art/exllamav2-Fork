@@ -454,6 +454,26 @@ class ExLlamaV2QSAAttention(ExLlamaV2Attention):
         return self._forward_sparse(hidden_states, cache, attn_params, past_len,
                                     intermediates, loras, **kwargs)
 
+    def _sparse_paged(self, q, k, v, x, cache, attn_params, past_len, B, T):
+        """Paged-pool QSA sparse forward (eager): per active row, scatter K/V +
+        raw indexer keys into the slot's pages, gather the logical prefix, and run
+        the verified block-selection + sparse attention on a batch-1 row view.
+        Host page-table work is not graph-capturable (paged-hybrid runs eager)."""
+        _rmap = getattr(attn_params, "batch_row_map", None)
+        _bsl = getattr(attn_params, "batch_seq_lens", None)
+        aos = []
+        for b in range(B):
+            slot = _rmap[b] if _rmap is not None else b
+            p = _bsl[b] if _bsl is not None else past_len
+            rv = cache.row_view(slot)
+            rv.write_kv(self.layer_idx, k[b:b + 1], v[b:b + 1], p, T)
+            q_idx, all_keys = self._indexer_keys(x[b:b + 1], rv, p)
+            sel_idx, sel_valid = self._select(q_idx, all_keys, p)
+            kc, vc = rv.gather_kv(self.layer_idx, 0, p + T)
+            ab = self._sparse_attention(q[b:b + 1], kc, vc, sel_idx, sel_valid, self.scaling)
+            aos.append(ab)
+        return torch.cat(aos, dim=0)
+
     def _forward_sparse(self, hidden_states, cache, attn_params, past_len,
                         intermediates, loras, **kwargs):
         cfg = self.model.config
@@ -482,17 +502,19 @@ class ExLlamaV2QSAAttention(ExLlamaV2Attention):
         ext_c.rope_(k, sin, cos, pl_rope, self.num_key_value_heads, self.head_dim,
                     none_tensor, self.archparams.rope_style == RopeStyle.NEOX)
 
-        if cache is not None:
-            cache.key_states[self.layer_idx][:, past_len:past_len + T].copy_(k)
-            cache.value_states[self.layer_idx][:, past_len:past_len + T].copy_(v)
-            k_all = cache.key_states[self.layer_idx][:, :past_len + T]
-            v_all = cache.value_states[self.layer_idx][:, :past_len + T]
+        if cache is not None and getattr(cache, "paged", False):
+            ao = self._sparse_paged(q, k, v, x, cache, attn_params, past_len, B, T)
         else:
-            k_all, v_all = k, v
-
-        q_idx, all_keys = self._indexer_keys(x, cache, past_len)
-        sel_idx, sel_valid = self._select(q_idx, all_keys, past_len)
-        ao = self._sparse_attention(q, k_all, v_all, sel_idx, sel_valid, self.scaling)
+            if cache is not None:
+                cache.key_states[self.layer_idx][:, past_len:past_len + T].copy_(k)
+                cache.value_states[self.layer_idx][:, past_len:past_len + T].copy_(v)
+                k_all = cache.key_states[self.layer_idx][:, :past_len + T]
+                v_all = cache.value_states[self.layer_idx][:, :past_len + T]
+            else:
+                k_all, v_all = k, v
+            q_idx, all_keys = self._indexer_keys(x, cache, past_len)
+            sel_idx, sel_valid = self._select(q_idx, all_keys, past_len)
+            ao = self._sparse_attention(q, k_all, v_all, sel_idx, sel_valid, self.scaling)
         ao = ao * torch.sigmoid(gate.float()).to(ao.dtype)
         ao = ao.view(B, T, self.num_attention_heads * self.head_dim)
         out = self.o_proj.forward(ao, loras = loras)
@@ -563,15 +585,17 @@ class ExLlamaV2QSAAttention(ExLlamaV2Attention):
         ext_c.rope_(k, sin, cos, past_len, nkv_l, self.head_dim, none_tensor,
                     self.archparams.rope_style == RopeStyle.NEOX)
 
-        cache.key_states[self.layer_idx][:, past_len:past_len + T].copy_(k)
-        cache.value_states[self.layer_idx][:, past_len:past_len + T].copy_(v)
-        k_all = cache.key_states[self.layer_idx][:, :past_len + T]
-        v_all = cache.value_states[self.layer_idx][:, :past_len + T]
-
-        # Indexer is replicated: identical selection on every rank.
-        q_idx, all_keys = self._indexer_keys(x, cache, past_len)
-        sel_idx, sel_valid = self._select(q_idx, all_keys, past_len)
-        ao = self._sparse_attention(q, k_all, v_all, sel_idx, sel_valid, self.scaling)
+        if getattr(cache, "paged", False):
+            ao = self._sparse_paged(q, k, v, x, cache, attn_params, past_len, B, T)
+        else:
+            cache.key_states[self.layer_idx][:, past_len:past_len + T].copy_(k)
+            cache.value_states[self.layer_idx][:, past_len:past_len + T].copy_(v)
+            k_all = cache.key_states[self.layer_idx][:, :past_len + T]
+            v_all = cache.value_states[self.layer_idx][:, :past_len + T]
+            # Indexer is replicated: identical selection on every rank.
+            q_idx, all_keys = self._indexer_keys(x, cache, past_len)
+            sel_idx, sel_valid = self._select(q_idx, all_keys, past_len)
+            ao = self._sparse_attention(q, k_all, v_all, sel_idx, sel_valid, self.scaling)
         ao = ao * torch.sigmoid(gate.float()).to(ao.dtype)
         ao = ao.view(B * T, nq_l * self.head_dim)
         partial = self.o_proj.forward(ao, loras = loras)

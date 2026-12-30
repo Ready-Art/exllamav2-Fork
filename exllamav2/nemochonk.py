@@ -815,6 +815,12 @@ class ExLlamaV2DSAAttention(ExLlamaV2Module):
         return ik
 
     def _write_kv(self, cache, k, v, past_len, B, T):
+        # Paged pool: cache is a batch-1 row view binding the slot; scatter k/v
+        # (1,T,nkv,hd) into the slot's pages (fp16 arena). Host page-table work ->
+        # eager only (the paged-hybrid path disables TP graph capture).
+        if getattr(cache, "paged", False):
+            cache.write_kv(self.layer_idx, k, v, past_len, T)
+            return
         # fp16 storage path (quantized storage handled separately). Direct slice
         # copy == kv_write numerics; graph-safe device-pos write is a perf follow-up.
         ks = cache.key_states[self.layer_idx]
@@ -831,6 +837,11 @@ class ExLlamaV2DSAAttention(ExLlamaV2Module):
         kvq_quant_new(k, v, kq, vq, ks, vs, pos, B, T, self.nkv, self.hd)
 
     def _read_kv(self, cache, kv_len):
+        # Paged pool: gather the slot's logical prefix [0, kv_len) into a fresh
+        # contiguous (1, kv_len, nkv, hd) fp16 tensor; the dense/sparse attention
+        # math then runs unchanged on the materialized prefix.
+        if getattr(cache, "paged", False):
+            return cache.gather_kv(self.layer_idx, 0, kv_len)
         ks = cache.key_states[self.layer_idx]
         vs = cache.value_states[self.layer_idx]
         if ks is not None:
@@ -949,6 +960,34 @@ class ExLlamaV2DSAAttention(ExLlamaV2Module):
                                 "q_input_norm.weight", "q_input_norm.bias"])
         self.index_w = {kk: vv.half().to(self.device()) for kk, vv in t.items()}
 
+    def _forward_paged(self, q, k, v, x, cache, attn_params, past_len, B, T):
+        """Unified paged-pool DSA forward (eager): per active row, write K/V +
+        indexer keys into the slot's pages and attend over the gathered prefix.
+        Reuses the verified single-row dense/sparse math (_attend_dense/_attend/
+        _indexer_select) on a batch-1 row view that binds the slot. Host page-table
+        gather/scatter is not graph-capturable, so the paged-hybrid path runs eager
+        (TP graph capture is disabled for it)."""
+        ik = self._indexer_keys(x)
+        _rmap = getattr(attn_params, "batch_row_map", None)
+        _bsl = getattr(attn_params, "batch_seq_lens", None)
+        aos = []
+        for b in range(B):
+            slot = _rmap[b] if _rmap is not None else b
+            p = _bsl[b] if _bsl is not None else past_len
+            rv = cache.row_view(slot)
+            self._write_kv(rv, k[b:b + 1], v[b:b + 1], p, 1, T)
+            rv.idx_k_states[self.layer_idx][:1, p:p + T] = ik[b:b + 1]
+            kc, vc = self._read_kv(rv, p + T)
+            self._cache = rv
+            if p + T <= self.topk:
+                ab = self._attend_dense(q[b:b + 1], kc, vc, p + T, p)
+            else:
+                sel = self._indexer_select(x[b:b + 1], ik[b:b + 1], p)
+                ab = self._attend(q[b:b + 1], kc, vc, sel, p)
+            aos.append(ab)
+        self._cache = cache
+        return torch.cat(aos, dim=0)
+
     def forward_tp_old(self, hidden_states, cache=None, attn_params=None, past_len=None,
                        intermediates=False, loras=None, **kwargs):
         ctx = self.model.tp_context
@@ -965,7 +1004,9 @@ class ExLlamaV2DSAAttention(ExLlamaV2Module):
             v = _fp8_fake_quant(v, 128)
         if past_len is None:
             past_len = 0 if cache is None else cache.current_seq_len
-        if cache is not None and T == 1:
+        if cache is not None and getattr(cache, "paged", False):
+            ao = self._forward_paged(q, k, v, x, cache, attn_params, past_len, B, T)
+        elif cache is not None and T == 1:
             ao = self._decode_fixed(q, k, v, x, cache, past_len, B)
         elif cache is not None:
             ik = self._indexer_keys(x)

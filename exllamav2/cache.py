@@ -2802,12 +2802,29 @@ def tp_rank_cache(
     cfg = model.config
 
     # Unified paged pool (EXL2_KV_POOL, opt-in): one shared page arena per rank
-    # instead of per-slot full-depth rows. Hybrid GDN / Qwen4-Exp backbones keep
-    # the row path (their recurrent state is not pooled yet).
-    if os.environ.get("EXL2_KV_POOL", "0") != "0" \
-            and not getattr(cfg, "hybrid_linear_attn", False) \
-            and not getattr(cfg.arch.lm, "hc_residual", False):
+    # instead of per-slot full-depth rows. Hybrid linear-attention backbones
+    # (NemoChonk / Qwen4-Exp) pool their full-attention DSA/QSA per-token KV; the
+    # GDN/GDP recurrent state + indexer keys + PLE conv stay per-slot
+    # (ExLlamaV2Cache_PagedHybrid). FP16 KV (the hybrid constraint).
+    if os.environ.get("EXL2_KV_POOL", "0") != "0":
         _idle = int(os.environ.get("EXL2_KV_POOL_IDLE", str(idle_lineages)))
+        if getattr(cfg, "hybrid_linear_attn", False) or getattr(cfg.arch.lm, "hc_residual", False):
+            _gdn_v_range = None
+            if getattr(cfg, "hybrid_linear_attn", False):
+                # Rank-local GDN/GDP state: only this rank's value-head shard.
+                from exllamav2.tensor_p import BROADCAST_GDN_V
+                va = vb = 0
+                for d, a, b in model.tp_context.get_split(BROADCAST_GDN_V):
+                    if d == rank:
+                        va, vb = a, b
+                        break
+                _gdn_v_range = (va, vb)
+            return ExLlamaV2Cache_PagedHybrid(
+                model, batch_size = batch_size, max_seq_len = max_seq_len,
+                pool_tokens = pool_tokens, idle_lineages = _idle,
+                fixed_device = rank, tp_context = model.tp_context, rank = rank,
+                gdn_v_range = _gdn_v_range,
+                nemo = getattr(cfg.arch.lm, "nemochonk", False))
         return ExLlamaV2Cache_Paged(
             model, batch_size = batch_size, max_seq_len = max_seq_len,
             pool_tokens = pool_tokens, idle_lineages = _idle,
@@ -4162,3 +4179,168 @@ class _PagedRowView(ExLlamaV2CacheBase):
     def reset(self):
         self._rc.seq_lens[self._row] = 0
         self._rc.window_begs[self._row] = 0
+
+
+class ExLlamaV2Cache_PagedHybrid(ExLlamaV2Cache_Paged):
+    """Unified paged KV pool for hybrid linear-attention backbones (NemoChonk,
+    Qwen3.8-Flash-Next / Qwen4-Exp). The full-attention DSA/QSA layers' per-token
+    K/V lives in the shared page arenas (inherited from ExLlamaV2Cache_Paged);
+    the GDN/GDP recurrent state, the indexer keys and the PLE conv state stay
+    PER-SLOT -- recurrent state is not per-token poolable (the original pool
+    design's "GDN stays per-slot" intent). Linear-attention layers report 0 kv
+    heads (config.get_layer_attn_geometry), so the base allocates no arena for
+    them. FP16 KV only for now (the hybrid constraint); int8-primary pooling is a
+    follow-up. The hybrid forwards consume the pool through the slot-indexed
+    write_kv/gather_kv (the row view binds the slot); recurrent state is addressed
+    on the full per-slot tensors via batch_row_map exactly like the row cache."""
+
+    def __init__(self, model, batch_size=1, max_seq_len=-1, pool_tokens=-1,
+                 idle_lineages=8, page_size=128, fixed_device=None,
+                 tp_context=None, rank=None, gdn_v_range=None, nemo=False):
+        self.gdn_v_range = gdn_v_range
+        self._nemo = nemo
+        super().__init__(model, batch_size, max_seq_len, pool_tokens,
+                         idle_lineages, page_size, fixed_device, tp_context, rank)
+        self._allocate_hybrid_state()
+
+    def _gdn_local_dims(self):
+        # Mirrors ExLlamaV2Cache_Hybrid._gdn_local_dims (GDN: 2k+v) and
+        # ExLlamaV2Cache_Nemo._gdn_local_dims (GDP Householder: k+k*hh+v*hh).
+        cfg = self.model.config
+        nk, nv = cfg.linear_num_key_heads, cfg.linear_num_value_heads
+        dk, dv = cfg.linear_key_head_dim, cfg.linear_value_head_dim
+        group = nv // nk
+        if self.gdn_v_range is not None:
+            a, b = self.gdn_v_range
+            nv = b - a
+            nk = nv // group
+        if self._nemo:
+            hh = cfg.nemo_householder
+            conv_dim = nk * dk + nk * dk * hh + nv * dv * hh
+        else:
+            conv_dim = 2 * nk * dk + nv * dv
+        return nk, nv, dk, dv, conv_dim
+
+    def _ple_layer_idx(self):
+        ids = getattr(self.model.config, "ple_layer_ids", None) or []
+        return ids[0] - 1 if ids else None
+
+    def _allocate_hybrid_state(self):
+        cfg = self.model.config
+        dev = self.fixed_device if self.fixed_device is not None else 0
+        nk, nv, dk, dv, conv_dim = self._gdn_local_dims()
+        K = cfg.linear_conv_kernel_dim
+        self.gdn_conv_states = [None] * self.num_hidden_layers
+        self.gdn_ssm_states = [None] * self.num_hidden_layers
+        self.gdn_conv_backup = [None] * self.num_hidden_layers
+        self.gdn_ssm_backup = [None] * self.num_hidden_layers
+        self.gdn_backup_pos = {}
+        self.gdn_staging = False
+        self.gdn_stage_start = -1
+        self.gdn_stage_len = 0
+        self.gdn_stage = {}
+        self.idx_k_states = [None] * self.num_hidden_layers
+        self.ple_conv_state = None
+        self.ple_backup_conv = None
+        self.ple_backup_pos = -1
+        self.ple_prev2 = None
+        self.ple_stage = None
+        self._ple_ids = None
+        # Normal tensors (exit InferenceMode): the scheduler zeroes recurrent state
+        # in-place on reset/rewind from outside model.forward's InferenceMode scope.
+        with torch.inference_mode(False):
+            for i in range(self.num_hidden_layers):
+                lt = cfg.layer_types[i]
+                if lt == "linear_attention":
+                    self.gdn_conv_states[i] = torch.zeros((self.batch_size, conv_dim, K - 1), dtype=torch.half, device=dev)
+                    self.gdn_ssm_states[i] = torch.zeros((self.batch_size, nv, dk, dv), dtype=torch.float32, device=dev)
+                    self.gdn_conv_backup[i] = torch.zeros((self.batch_size, conv_dim, K - 1), dtype=torch.half, device=dev)
+                    self.gdn_ssm_backup[i] = torch.zeros((self.batch_size, nv, dk, dv), dtype=torch.float32, device=dev)
+                elif lt == "full_attention":
+                    self.idx_k_states[i] = torch.zeros((self.batch_size, self.max_seq_len, cfg.indexer_head_dim), dtype=torch.half, device=dev)
+            pl = self._ple_layer_idx()
+            if pl is not None:
+                H = cfg.hidden_size * cfg.hc_count
+                sl = (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size
+                self.ple_conv_state = torch.zeros((self.batch_size, H, sl), dtype=torch.half, device=dev)
+                self.ple_backup_conv = torch.zeros_like(self.ple_conv_state)
+                eos = cfg.eos_token_id
+                self.ple_prev2 = torch.full((self.batch_size, 2), eos if isinstance(eos, int) else eos[0], dtype=torch.long)
+
+    def _hybrid_tensors(self):
+        out = []
+        for lst in (self.gdn_conv_states, self.gdn_ssm_states,
+                    self.gdn_conv_backup, self.gdn_ssm_backup):
+            out += [t for t in lst if t is not None]
+        out += [t for t in self.idx_k_states if t is not None]
+        for t in (self.ple_conv_state, self.ple_backup_conv):
+            if t is not None:
+                out.append(t)
+        return out
+
+    def all_tensors(self):
+        return super().all_tensors() + self._hybrid_tensors()
+
+    def footprint(self):
+        return super().footprint() + sum(t.numel() * t.element_size() for t in self._hybrid_tensors())
+
+    def reset(self):
+        super().reset()
+        self.gdn_backup_pos = {}
+        self.gdn_staging = False
+        self.gdn_stage_start = -1
+        self.gdn_stage_len = 0
+        self.gdn_stage = {}
+        self.ple_backup_pos = -1
+        self.ple_stage = None
+        self._ple_ids = None
+        with torch.inference_mode(False):
+            for t in self._hybrid_tensors():
+                t.zero_()
+        if self.ple_prev2 is not None:
+            eos = self.model.config.eos_token_id
+            self.ple_prev2.fill_(eos if isinstance(eos, int) else eos[0])
+
+    def row_view(self, row: int):
+        v = self._row_views.get(row)
+        if v is None:
+            v = self._row_views[row] = _PagedHybridRowView(self, row)
+        return v
+
+
+class _PagedHybridRowView(_PagedRowView):
+    """One slot of a paged-hybrid cache as a batch-1 cache. Binds the slot-indexed
+    paged K/V helpers (write_kv/gather_kv) to this row and narrows the per-slot
+    indexer keys + recurrent state, so the hybrid DSA/QSA per-row eager loop runs
+    unchanged against the pool."""
+
+    @property
+    def idx_k_states(self):
+        return [t[self._row:self._row + 1] if t is not None else None
+                for t in self._rc.idx_k_states]
+
+    @property
+    def gdn_conv_states(self):
+        return [t[self._row:self._row + 1] if t is not None else None
+                for t in self._rc.gdn_conv_states]
+
+    @property
+    def gdn_ssm_states(self):
+        return [t[self._row:self._row + 1] if t is not None else None
+                for t in self._rc.gdn_ssm_states]
+
+    @property
+    def gdn_conv_backup(self):
+        return [t[self._row:self._row + 1] if t is not None else None
+                for t in self._rc.gdn_conv_backup]
+
+    @property
+    def gdn_ssm_backup(self):
+        return [t[self._row:self._row + 1] if t is not None else None
+                for t in self._rc.gdn_ssm_backup]
+
+    def write_kv(self, layer, k, v, pos, q_len):
+        return self._rc.write_kv(self._row, layer, k, v, pos, q_len)
+
+    def gather_kv(self, layer, start, n):
+        return self._rc.gather_kv(self._row, layer, start, n)

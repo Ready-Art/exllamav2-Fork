@@ -824,6 +824,11 @@ class ExLlamaV2:
             from exllamav2.qwen4_exp import ExLlamaV2HyperConnection, ExLlamaV2PLELayer
             if any(isinstance(m, (ExLlamaV2HyperConnection, ExLlamaV2PLELayer)) for m in self.modules):
                 self.tp_graph.disable("Hybrid backbone with hyper-connections/PLE: eager (stash/n-gram lookup not capturable)")
+            elif os.environ.get("EXL2_KV_POOL", "0") != "0":
+                # Paged-hybrid DSA/QSA read/write K/V through host page tables
+                # (write_kv/gather_kv) -- not graph-capturable. The row-path hybrid
+                # keeps its fused kernels + graphs (EXL2_KV_POOL off, unchanged).
+                self.tp_graph.disable("Hybrid backbone on the paged KV pool: DSA/QSA page gather/scatter is eager")
         if getattr(self.config.arch.lm, "gemma4_moe_block", False):
             self.tp_graph.disable("Gemma-4 MoE block: data-dependent torch routing is not graph-capturable")
 

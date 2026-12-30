@@ -1046,6 +1046,38 @@ parity gap (prefill logits cos ~0.83 vs single-device, present in replicated MP 
 still open, so sharded Qwen3 output is not yet verified coherent — keep it opt-in until
 that attention bug is fixed (see `newplan.md`). Gemma-4 (the tested family) is unaffected.
 
+### Unified paged KV pool (opt-in, MP)
+
+`EXL2_KV_POOL=1` (TabbyAPI: `model.unified_kv_cache: true`) replaces the static
+per-slot full-depth K/V rows with one **vLLM-style shared page arena** per rank:
+slots take only the pages they need, freed capacity holds salt-tagged idle
+lineages, and every page carries the tenant identity (`cache_salt` + LoRA) so
+there are no cross-tenant reads or dedup. MP tensor-parallel only; default off
+(legacy row-per-slot cache). `EXL2_KV_POOL_IDLE` sets the retained idle-lineage
+count per rank.
+
+**Hybrid backbones (NemoChonk, Qwen3.8-Flash-Next / Qwen4-Exp):** supported via
+`ExLlamaV2Cache_PagedHybrid`. Only the **full-attention DSA/QSA layers' per-token
+K/V** is pooled; the **GDN/GDP recurrent state, the indexer raw-key history and
+the PLE conv state stay per-slot** (recurrent state is not per-token poolable —
+the original "GDN stays per-slot" design). Linear-attention layers report 0 KV
+heads, so they get no arena. The DSA/QSA forwards read/write the pool through the
+slot-indexed `write_kv`/`gather_kv` (a row view binds the slot); the GDN/GDP scan
+addresses the full per-slot recurrent tensors via `batch_row_map` exactly as on
+the row cache. **FP16 KV only** for pooled hybrids (the hybrid constraint);
+int8-primary pooling is a follow-up. Because the DSA/QSA page gather/scatter is
+host page-table work, **TP graph capture is disabled** for a hybrid on the pool
+(it runs eager); the row-path hybrid keeps its fused kernels + graphs unchanged.
+SWA hybrids (e.g. Muse-Glimmer) are not yet pooled.
+
+**Prompt-cache parity:** the cold tiers (RAM + disk + V2 split store) carry the
+hybrid per-slot state too — the row-path pack/restore/clone now includes the
+indexer raw-key history (`ik` blocks; previously dropped, which made a cold
+restore score top-k against zero keys), and the paged-path pack/restore carries
+the recurrent state + indexer keys alongside the gathered K/V. Without this a
+restored NemoChonk/Qwen4-Exp lineage would attend the wrong tokens once
+`kv_len > budget`.
+
 ### Quantization & offload — quick configuration
 
 All INT8/offload features are **opt-in, default off**; the fp16 paths are byte-identical
@@ -1242,6 +1274,8 @@ The same reference lives in
 | `EXL2_GDN_KERNEL_MAX_T` | 64 | Max tokens per GDN kernel launch |
 | `EXL2_MOE_TP_SHARD` | 0 | MoE expert TP sharding (parity bug open — opt-in) |
 | `EXL2_MOE_OFFLOAD` | 0 (tabby `moe_offload_experts`) | Last-N-experts pinned-host offload (`none`/N/`all`) |
+| `EXL2_KV_POOL` | 0 (tabby `unified_kv_cache`) | Unified paged KV pool (vLLM-style shared page arena, salt-isolated lineages); MP-only. Supports hybrid backbones (NemoChonk / Qwen4-Exp, FP16) — see below |
+| `EXL2_KV_POOL_IDLE` | 2 | Idle lineages retained per rank in the paged pool |
 
 **Prefill / prompt cache / scheduler (tabbyAPI side unless noted):**
 

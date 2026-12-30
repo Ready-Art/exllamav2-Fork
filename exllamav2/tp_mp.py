@@ -596,6 +596,10 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                         for t in pair:
                             if t is not None:
                                 t[dst, :rows].copy_(t[src, :rows])
+                    # Indexer raw-key history travels with the cloned prefix too.
+                    for l, t in enumerate(getattr(cache, "idx_k_states", []) or []):
+                        if t is not None:
+                            t[dst, :p].copy_(t[src, :p])
                 cache.seq_lens[dst] = p
                 cache.window_begs[dst] = wb
                 if getattr(cache, "gdn_conv_states", None):
@@ -1916,6 +1920,14 @@ def _pack_row_offload(ctx, row, pos, wb):
             continue
         blocks.append((l, 1, t.shape[1] * t.shape[2], t.shape[3], "gs"))
         total += 4 * t.shape[1] * t.shape[2] * t.shape[3]
+    # DSA/QSA indexer keys (NemoChonk / Qwen4-Exp): the per-token raw-key history
+    # is lineage state too -- without it a cold restore scores top-k against zero
+    # keys and sparse attention attends the wrong tokens once kv_len > budget.
+    for l, t in enumerate(getattr(cache, "idx_k_states", []) or []):
+        if t is None or pos <= 0:
+            continue
+        blocks.append((l, pos, 1, t.shape[2], "ik"))
+        total += 2 * pos * t.shape[2]
     # Transient PAGEABLE staging, freed once the caller clones the returned view.
     # NOT pinned: page-locked host RAM is unswappable, so on a near-full shared box
     # the kernel cannot reclaim it and OOM-kills a rank mid-offload instead (2026-12-06
@@ -1934,6 +1946,8 @@ def _pack_row_offload(ctx, row, pos, wb):
             srcs = (cache.gdn_conv_states[l][row].view(torch.uint8),)
         elif kind == "gs":
             srcs = (cache.gdn_ssm_states[l][row].reshape(-1).view(torch.uint8),)
+        elif kind == "ik":
+            srcs = (cache.idx_k_states[l][row, :rows].view(torch.uint8),)
         else:
             srcs = (cache.key_states[l][row, :rows].view(torch.uint8),
                     cache.value_states[l][row, :rows].view(torch.uint8))
@@ -1988,7 +2002,23 @@ def _pack_row_offload_paged(cache, row, pos, wb):
             stag[o:o + gu.numel()].view(gu.shape).copy_(gu, non_blocking=True)
             o += gu.numel()
     torch.cuda.synchronize()
-    return stag[:total], (pos, wb, blocks)
+    # Hybrid per-slot state (GDN/GDP recurrent + indexer keys) is not in the page
+    # arenas -- carry it alongside the KV so a cold restore reconstructs the
+    # lineage's recurrent state and sparse-attention key history. None for
+    # non-hybrid paged models (meta stays a 3-tuple there).
+    hybrid = None
+    if getattr(cache, "gdn_conv_states", None) is not None:
+        hybrid = {"gdn_conv": {}, "gdn_ssm": {}, "idx_k": {}}
+        for l, t in enumerate(cache.gdn_conv_states):
+            if t is not None:
+                hybrid["gdn_conv"][l] = t[row].detach().cpu()
+        for l, t in enumerate(getattr(cache, "gdn_ssm_states", []) or []):
+            if t is not None:
+                hybrid["gdn_ssm"][l] = t[row].detach().cpu()
+        for l, t in enumerate(getattr(cache, "idx_k_states", []) or []):
+            if t is not None and pos > 0:
+                hybrid["idx_k"][l] = t[row, :pos].detach().cpu()
+    return stag[:total], (pos, wb, blocks, hybrid)
 
 
 def _restore_row_offload_paged(cache, row, flat, meta, p, wb, entry_id=None):
@@ -2019,6 +2049,21 @@ def _restore_row_offload_paged(cache, row, flat, meta, p, wb, entry_id=None):
                          .view(1, take, *t.shape[2:]))
                     pc._scatter_range(t, table, 0, take, g)
                 o += count * row_bytes
+        # Hybrid per-slot state: recurrent state is the prefix state AT pos0 (a
+        # truncated restore cannot rewind it -- full-position restores only);
+        # indexer keys are a per-token prefix [0, p).
+        hybrid = meta[3] if len(meta) > 3 else None
+        if hybrid is not None:
+            assert p == meta[0], "hybrid paged restore requires the full bundle position"
+            for l, t in hybrid["gdn_conv"].items():
+                pc.gdn_conv_states[l][row].copy_(t, non_blocking=True)
+                pc.gdn_backup_pos[l] = -1
+            for l, t in hybrid["gdn_ssm"].items():
+                pc.gdn_ssm_states[l][row].copy_(t, non_blocking=True)
+            for l, t in hybrid["idx_k"].items():
+                take = min(p, t.shape[0])
+                if take > 0:
+                    pc.idx_k_states[l][row, :take].copy_(t[:take], non_blocking=True)
         torch.cuda.synchronize()
     pc.seq_lens[row] = p
     pc.window_begs[row] = wb
@@ -2085,6 +2130,15 @@ def _restore_row_offload(cache, row, flat, meta, p, wb, entry_id=None):
                 nb = 4 * kh * hd
                 t = flat[o:o + nb].view(torch.float32).view(kh, hd); o += nb
                 cache.gdn_ssm_states[l][row].view(kh, hd).copy_(t, non_blocking = True)
+                continue
+            if kind == "ik":
+                # Indexer raw-key history (kh=1, hd=ihd): per-token prefix, so a
+                # truncated restore takes [0, p) like a full-attention layer.
+                nb = 2 * rows * kh * hd
+                t = flat[o:o + nb].view(torch.half).view(rows, kh * hd); o += nb
+                take = min(p, rows)
+                if take > 0:
+                    cache.idx_k_states[l][row, :take].copy_(t[:take], non_blocking = True)
                 continue
             kc, vc = cache.key_states[l], cache.value_states[l]
             take = min(p - wb, rows) if kc.shape[1] == ring else min(p, rows)
@@ -5188,6 +5242,10 @@ class TPProcessGroup:
                 for t in pair:
                     if t is not None:
                         t[dst, :rows].copy_(t[src, :rows])
+            # Indexer raw-key history travels with the cloned prefix too.
+            for l, t in enumerate(getattr(mc, "idx_k_states", []) or []):
+                if t is not None:
+                    t[dst, :p].copy_(t[src, :p])
         mc.seq_lens[dst] = p
         mc.window_begs[dst] = wb
         # LoRA identity travels with the cloned lineage (§13).
