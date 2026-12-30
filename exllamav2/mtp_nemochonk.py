@@ -448,7 +448,9 @@ class NemoChonkMTPDrafter:
         if self.fp8_indexer:
             iq = _fp8_fake_quant(iq, self.ihd)
         allk = self.idx_cache[row:row + 1, :kv_len]
-        scores = torch.einsum("bthd,bsd->bths", iq.float(), allk.float())
+        # Per-head ReLU before the weighted sum (reference indexer scoring;
+        # matches nemochonk.py _indexer_select / exl3 DSAIndexer).
+        scores = torch.einsum("bthd,bsd->bths", iq.float(), allk.float()).clamp_min(0.0)
         scores = (scores * iw.float().unsqueeze(-1)).sum(2) * self.weights_scale
         qpos = past_len + torch.arange(T, device=x.device)
         kpos = torch.arange(kv_len, device=x.device)
@@ -495,8 +497,10 @@ class NemoChonkMTPDrafter:
         x = ffn_in.view(-1, H)
         sc = shortcut.view(-1, H)
         latent = self._lin(sc, w[p + "routed_expert_down_proj.weight"])
-        # Router stays fp32 (routing precision); gate is small.
-        logits = F.linear(x.float(), w[p + "gate.weight"].float())
+        # Router stays fp32 (routing precision); gate is small. It reads the
+        # NORMED SHORTCUT (same input as down_proj), not the post-attention ffn
+        # read — reference routed_prologue / exl3 alt_residual_channel.
+        logits = F.linear(sc.float(), w[p + "gate.weight"].float())
         scores = torch.sigmoid(logits)
         keys = scores + w[p + "router_biases"]
         _, sel = torch.topk(keys, self.topk, dim=-1)

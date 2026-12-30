@@ -15,13 +15,16 @@ Reference math transcribed from the Mistral vLLM fork
     conv4 causal+silu over q+k*3+v*3 channels; mamba2 silu output gate; per-channel
     grouped RMSNorm (o_norm). Reuses gdn.py scans + staging/rewind protocol.
   * DSA-MQA mixer (8 blocks): NoPE MQA (16 q / 1 kv, hd 256) + DSA indexer
-    (4 heads hd128, LayerNorm q/k, fp8 ue8m0 fake-quant, top-2048 token selection).
+    (4 heads hd128, LayerNorm q/k, fp8 ue8m0 fake-quant, top-2048 token selection;
+    scores = sum_h w_h * relu(q_h . k) / sqrt(ihd*inh) — per-head ReLU BEFORE the
+    weighted sum, matching exl3 DSAIndexer / DeepGEMM mqa_logits).
     KV stored with fp8 ue8m0 per-128 fake-quant (model semantics) on top of the
     fork's KV storage precision (fp16/int8/q6/int4).
   * Latent MoE (28 blocks): sigmoid routing + router bias, top-10, renorm*routed_scale;
-    shortcut read at block entry -> down_proj(3072->768) -> 512 experts
-    (768->4096->768, clamped squared-ReLU) -> RMSNorm(768) -> up_proj(768->3072);
-    shared clamped-relu² FFN (3072->4096->3072) on the FFN-normed read.
+    shortcut read at block entry -> router + down_proj(3072->768) BOTH on the
+    normed shortcut -> 512 experts (768->4096->768, clamped squared-ReLU) ->
+    RMSNorm(768) -> up_proj(768->3072); shared clamped-relu² FFN
+    (3072->4096->3072) on the FFN-normed read.
   * Dense FFN (4 blocks): clamped squared-ReLU 3072->12288->3072.
 
 One ExLlamaV2NemoBlock per block (mixer + optional FFN + all wide-residual
@@ -700,7 +703,10 @@ class ExLlamaV2DSAAttention(ExLlamaV2Module):
         kv_len = past_len + T
         cache = self._cache
         allk = cache.idx_k_states[self.layer_idx][:B, :kv_len]  # (B,S,ihd)
-        scores = torch.einsum("bthd,bsd->bths", iq.float(), allk.float())
+        # Reference scoring: sum_h w_h * relu(q_h . k) — the per-head ReLU comes
+        # BEFORE the weighted sum (exl3 DSAIndexer / DeepGEMM mqa_logits). Without
+        # it, negative dots outweigh positive ones and top-k picks wrong tokens.
+        scores = torch.einsum("bthd,bsd->bths", iq.float(), allk.float()).clamp_min(0.0)
         scores = (scores * iw.float().unsqueeze(-1)).sum(dim=2) * self.weights_scale
         qpos = past_len + torch.arange(T, device=x.device)
         kpos = torch.arange(kv_len, device=x.device)
@@ -883,7 +889,8 @@ class ExLlamaV2DSAAttention(ExLlamaV2Module):
         if self.fp8_indexer:
             iq = _fp8_fake_quant(iq, self.ihd)
         allk = cache.idx_k_states[li][:B]
-        scores = torch.einsum("bthd,bsd->bths", iq.float(), allk.float())
+        # Per-head ReLU before the weighted sum — same scoring as _indexer_select.
+        scores = torch.einsum("bthd,bsd->bths", iq.float(), allk.float()).clamp_min(0.0)
         scores = (scores * iw.float().unsqueeze(-1)).sum(dim=2) * self.weights_scale
         kpos = torch.arange(allk.shape[1], device=x.device)
         scores = scores.masked_fill(kpos[None, None, :] > pos64.view(B, 1, 1), float("-inf"))
@@ -1016,7 +1023,9 @@ class ExLlamaV2DSAAttention(ExLlamaV2Module):
 
 class ExLlamaV2NemoMoE(ExLlamaV2Module):
     """Latent MoE: down_proj -> 512 experts (clamped relu²) -> norm -> up_proj,
-    plus a shared clamped-relu² FFN. Routing: sigmoid + bias, top-k, renorm*scale."""
+    plus a shared clamped-relu² FFN. Routing: sigmoid + bias, top-k, renorm*scale.
+    Router AND down_proj read the normed shortcut (pre-attention block-entry
+    read); only the shared experts read the post-attention ffn-normed input."""
 
     name = "NemoMoE"
 
@@ -1118,7 +1127,10 @@ class ExLlamaV2NemoMoE(ExLlamaV2Module):
         x = hidden_states.view(-1, H)
         sc = shortcut.view(-1, H)
         latent = self.down_proj.forward(sc, loras=loras)
-        sel, rw = self._route(x)
+        # The router reads the NORMED SHORTCUT (pre-attention), same input as
+        # down_proj — not the post-attention ffn read (exl3 alt_residual_channel /
+        # vLLM routed_prologue: "The router reads the normed shortcut").
+        sel, rw = self._route(sc)
         out = torch.zeros((x.shape[0], self.latent), dtype=x.dtype, device=x.device)
         expert_mask = F.one_hot(sel, num_classes=self.num_experts).permute(2, 1, 0)
         pre_down = {}
@@ -1203,7 +1215,7 @@ class ExLlamaV2NemoMoE(ExLlamaV2Module):
         x = hidden_states.view(-1, H)
         sc = shortcut.view(-1, H)
         latent = self.down_proj.forward(sc, loras=loras)  # replicated
-        sel, rw = self._route(x)
+        sel, rw = self._route(sc)  # router reads the normed shortcut (see forward)
         rows = x.shape[0]
         if getattr(self, "_fused", None) is not None and rows <= 4 \
                 and not intermediates and loras is None:
