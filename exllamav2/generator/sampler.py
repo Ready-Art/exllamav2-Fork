@@ -217,12 +217,85 @@ class ExLlamaV2Sampler:
 
 
     @staticmethod
+    def _dry_in_thought(settings, tokenizer, sequence_ids) -> bool:
+        """True when the sequence currently ends inside an open thought channel.
+
+        Incremental: only tokens not yet processed are fed through a 32-token
+        special-token-decode window (the same phase logic as the reasoning-budget
+        observer), so the per-call cost is O(new tokens), not O(context). State
+        lives on settings (_dry_phase_*). A re-open of the thought recipient stays
+        thought; a transition to a non-self recipient or the end tag closes it.
+        """
+        start = getattr(settings, "reasoning_start_tag", None)
+        if not start:
+            return False
+        end = getattr(settings, "reasoning_end_tag", None)
+        chan = getattr(settings, "reasoning_channel_tag", None)
+        selfch = getattr(settings, "reasoning_self_channel", None)
+        self_rec = selfch[len(chan):] if (selfch and chan) else None
+
+        seq = sequence_ids[0].tolist() if hasattr(sequence_ids[0], "tolist") \
+            else list(sequence_ids[0])
+        done = getattr(settings, "_dry_phase_len", 0)
+        tail = getattr(settings, "_dry_phase_tail", None)
+        if tail is None:
+            tail = []
+            settings._dry_phase_tail = tail
+        in_thought = getattr(settings, "_dry_phase_in", False)
+        # A rewind (speculative accept dropped tokens) invalidates the frontier.
+        if done > len(seq):
+            done = 0
+            tail.clear()
+            in_thought = False
+
+        for tid in seq[done:]:
+            tail.append(tid)
+            if len(tail) > 32:
+                del tail[0]
+            if not in_thought:
+                if start in tokenizer.decode(
+                        torch.tensor(tail, dtype=torch.long), decode_special_tokens=True):
+                    in_thought = True
+                    tail.clear()
+                    tail.append(tid)
+                continue
+            window = tokenizer.decode(
+                torch.tensor(tail, dtype=torch.long), decode_special_tokens=True)
+            if end and end in window:
+                in_thought = False
+                tail.clear()
+                continue
+            if chan:
+                recipients = re.findall(re.escape(chan) + r"([A-Za-z_][A-Za-z0-9_]*)", window)
+                if any(r != self_rec for r in recipients):
+                    in_thought = False
+                    tail.clear()
+                    continue
+                if recipients:
+                    tail.clear()
+                    tail.append(tid)
+
+        settings._dry_phase_len = len(seq)
+        settings._dry_phase_in = in_thought
+        return in_thought
+
+
+    @staticmethod
     def apply_dry(
         settings: ExLlamaV2Sampler.Settings,
         tokenizer: ExLlamaV2Tokenizer,
         sequence_ids: torch.Tensor,
         logits: torch.Tensor
     ):
+        # DRY must never penalize the model's private reasoning channel — only the
+        # answer (same rule as stop strings / bans). Repetition penalties applied to
+        # thought tokens suppress/derail thinking several replies in. Track the
+        # thought-vs-answer phase incrementally over the tokens DRY has not yet seen
+        # (mirrors ExLlamaV2ReasoningBudget's 32-token special-token-decode window)
+        # and skip the penalty entirely while inside an open thought channel.
+        if ExLlamaV2Sampler._dry_in_thought(settings, tokenizer, sequence_ids):
+            return
+
         if settings.ngram_trie is None:
             settings.ngram_trie = NgramNode(0, {})
             settings.ngram_index = 0
