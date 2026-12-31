@@ -45,7 +45,10 @@ and quantized target KV. `mtp_tp: true` shards the drafter's vocab head across r
 
 The **whole-window draft CUDA graph** (`mtp_draft_graph` / `EXL2_MTP_DRAFT_GRAPH`, default on)
 captures all W steps + head + argmax with on-device chaining; per round only the base
-token/state and KV lengths are refreshed. Covers scalar B=1 and batch.
+token/state and KV lengths are refreshed. Covers scalar B=1 and batch. With distributed
+cross-attention (the default) the graphed attention reads each rank's **native** KV shard —
+kvq split-KV for the full layer, a graph-mode FlashInfer wrap for the SWA ring — so **fp16 and
+quantized KV both graph, with no gathered shadow**.
 
 ### Built-in MTP
 

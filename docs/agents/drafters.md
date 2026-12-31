@@ -60,7 +60,8 @@ sampler/streaming layer (see generator-and-sampling.md).
   device kv_len); int8 FULL uses int8_decode/kvq; fp16 SWA uses a graph-mode FI
   wrap over the local ring. Eager fan-out mirrors the graph math.
 - IPC mode (`draft_cross_attn_ipc*`): int8-primary peer KV mapped on master;
-  fp16 no-shadow stays eager. Shadow mode: gathered 4-D `_mtp_kv` shadows.
+  fp16 cannot use IPC (int8-only) — fp16 uses dist mode. Shadow mode: gathered
+  4-D `_mtp_kv` shadows (assistant dist mode allocates NO shadow: `_mtp_kv=None`).
 - The drafter is LoRA-free (target LoRA does not apply to draft weights).
 
 ## Draft CUDA graphs

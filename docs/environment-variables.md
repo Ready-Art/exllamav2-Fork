@@ -22,7 +22,7 @@ Feature flags default to the shipped behavior — change only for A/B or debuggi
 | `EXL2_TP_ROW_REPL_DOWN` | 0 | fp16 down row-path (off — VRAM-prohibitive; DOWN_RS covers down) |
 | `EXL2_TP_FUSE_AGNR` | auto | Allgather+norm-stat fusion threshold mode |
 | `EXL2_TP_FUSE_AGNR_KV` | 8192 | Row threshold for the KV allgather+norm fusion |
-| `EXL2_TP_GRAPH_KV_ENVELOPE` | 2048 | Graph-replay KV envelope; steps outside it trigger recapture |
+| `EXL2_TP_GRAPH_KV_ENVELOPE` | 512 | Graph-replay KV envelope; steps outside it trigger recapture |
 | `EXL2_TP_GRAPHS` | via tabby `tp_graphs` | TP whole-step CUDA graphs |
 | `EXL2_X25_SHARE` | 1 | EXL2.5: shared AWQ+Hadamard input transform applied once per block instead of per GEMM |
 | `EXL2_PREFILL_AGV` | 1 | Lossless uneven-width allgatherv for eager prefill; 0 = padded allgather |
