@@ -2023,7 +2023,8 @@ def _pack_row_offload_paged(cache, row, pos, wb):
     # Hybrid per-slot state (GDN/GDP recurrent + indexer keys) is not in the page
     # arenas -- carry it alongside the KV so a cold restore reconstructs the
     # lineage's recurrent state and sparse-attention key history. None for
-    # non-hybrid paged models (meta stays a 3-tuple there).
+    # non-hybrid paged models; the meta is ALWAYS a 4-tuple (pos, wb, blocks,
+    # hybrid) and the restore dispatcher slices it (fixed 3-unpacks crash).
     hybrid = None
     if getattr(cache, "gdn_conv_states", None) is not None:
         hybrid = {"gdn_conv": {}, "gdn_ssm": {}, "idx_k": {}}
@@ -2099,10 +2100,13 @@ def _restore_row_offload(cache, row, flat, meta, p, wb, entry_id=None):
     and the SWA ring prefix [0, p - wb), then adopts the bookkeeping. At
     batch_size 1 the scalar current_seq_len / window_beg fields are synced too
     (the verified single-sequence path reads those, not the row lists)."""
-    pos0, wb0, blocks = meta
+    pos0, wb0, blocks = meta[:3]
     assert wb <= p <= pos0, f"restore_row_offload: bad position {p} (wb {wb}, pos0 {pos0})"
     if blocks and blocks[0][4] == "pg":
-        # Paged-pool bundle: scatter through the slot's page tables.
+        # Paged-pool bundle: scatter through the slot's page tables. Paged meta is
+        # a 4-tuple (pos, wb, blocks, hybrid) even for non-hybrid models (hybrid
+        # None) -- slice, don't fixed-unpack, or every paged cold restore raises
+        # "too many values to unpack (expected 3)".
         return _restore_row_offload_paged(cache, row, flat, meta, p, wb,
                                           entry_id=entry_id)
     ring = getattr(cache, "kv_state_size", 0)
