@@ -1412,12 +1412,12 @@ class Gemma4AssistantDrafter:
         if ent is not None:
             return ent
         _ipc = self._ipc_graph_ok()
-        # Dist graph FULL layer uses int8_decode (needs INT8-primary KV); fp16 KV falls back
-        # to eager dist (the _cross_attn path), so gate the graph on int8_primary.
+        # Dist graph: int8 FULL layers use int8_decode, fp16 FULL layers the kvq
+        # split-KV flash-decode (graph-safe device kv_len + fill-targeted splits).
+        # Both read native per-rank KV -- no gathered shadow or int8_primary needed.
         _dist = (os.environ.get("EXL2_MTP_DIST_XATTN", "1") != "0"
-                 and hasattr(self.target, "draft_cross_attn_dist_graph")
-                 and getattr(getattr(self.target, "cache", None), "int8_primary", False))
-        if B in self._b_graph_failed or (not _ipc and self._b_st is None):
+                 and hasattr(self.target, "draft_cross_attn_dist_graph"))
+        if B in self._b_graph_failed or (not _ipc and not _dist and self._b_st is None):
             return None
         _capture_sent = False
         try:
@@ -1434,6 +1434,13 @@ class Gemma4AssistantDrafter:
                 # live in persistent device buffers replanned outside the graph.
                 st = None
                 i8p = True
+                kf = vf = ks = vs = None
+                self._bg_pages = None
+            elif self._b_st is None:
+                # fp16 dist, no gathered shadow: the dist cross-attn reads native
+                # per-rank KV (kvq FULL + FI SWA wrap); no shadow pages/wrappers.
+                st = None
+                i8p = False
                 kf = vf = ks = vs = None
                 self._bg_pages = None
             else:
@@ -1475,8 +1482,8 @@ class Gemma4AssistantDrafter:
                     "graph": None,
                     "ipc": _ipc and not _dist,
                     "dist": _dist,
-                    "full": None if (i8p or _ipc) else mk_entry(kf.shape[1] // page),
-                    "swa": None if _ipc else mk_entry(ks.shape[1] // page),
+                    "full": None if (i8p or _ipc or kf is None) else mk_entry(kf.shape[1] // page),
+                    "swa": None if (_ipc or ks is None) else mk_entry(ks.shape[1] // page),
                     "state": torch.empty((B, 1, H), dtype = torch.half, device = dev),
                     "id_in": torch.empty((B, 1), dtype = torch.long, device = dev),
                     "ids": torch.empty((B, W), dtype = torch.long, device = dev),
@@ -1814,7 +1821,11 @@ class Gemma4AssistantDrafter:
         if self._draft_graph is not None or self._graph_failed:
             return
         _ipc = self._ipc_graph_ok()
-        if not _ipc and self._kf_base is None and not self._int8_kv:
+        # Dist graph serves fp16 too (kvq split-KV FULL + FI SWA wrap over native
+        # per-rank KV); no gathered shadow / int8_primary requirement.
+        _dist = (os.environ.get("EXL2_MTP_DIST_XATTN", "1") != "0"
+                 and hasattr(self.target, "draft_cross_attn_dist_graph"))
+        if not _ipc and not _dist and self._kf_base is None and not self._int8_kv:
             return
         _capture_sent = False
         try:
@@ -1825,9 +1836,6 @@ class Gemma4AssistantDrafter:
             W = self.num_draft_tokens
             page = 128
             self._ensure_gpu_embed()
-            _dist = (os.environ.get("EXL2_MTP_DIST_XATTN", "1") != "0"
-                     and hasattr(self.target, "draft_cross_attn_dist_graph")
-                     and getattr(getattr(self.target, "cache", None), "int8_primary", False))
             self._g_dist = _dist
             self._g_ipc = _ipc and not _dist
             _dist_specs = [(self.t_last_full if L.is_full else self.t_last_swa,
@@ -1840,7 +1848,7 @@ class Gemma4AssistantDrafter:
             else:
                 kf, vf = self._kf_base, self._vf_base
                 ks, vs = self._ks_base, self._vs_base
-            if not _ipc and ((kf is not None and kf.shape[0] % page) or ks.shape[0] % page):
+            if not _ipc and ((kf is not None and kf.shape[0] % page) or (ks is not None and ks.shape[0] % page)):
                 raise RuntimeError(f"shadow depth not page-aligned")
             self._g_kf_pages = kf.view(-1, page, kf.shape[1], kf.shape[2]) if kf is not None else None
             self._g_vf_pages = vf.view(-1, page, vf.shape[1], vf.shape[2]) if vf is not None else None
@@ -1868,7 +1876,7 @@ class Gemma4AssistantDrafter:
 
             with torch.inference_mode(False):
                 self._g_full = mk_entry(kf.shape[0] // page) if (not _ipc and kf is not None) else None
-                self._g_swa = mk_entry(ks.shape[0] // page) if not _ipc else None
+                self._g_swa = mk_entry(ks.shape[0] // page) if (not _ipc and ks is not None) else None
                 self._g_state = torch.empty((1, 1, H), dtype = torch.half, device = dev)
                 self._g_id_in = torch.empty((1, 1), dtype = torch.long, device = dev)
                 self._g_ids = torch.empty((1, W), dtype = torch.long, device = dev)

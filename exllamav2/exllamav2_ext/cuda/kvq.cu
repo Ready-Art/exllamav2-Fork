@@ -629,8 +629,10 @@ kvq_attn_gqa_kernel
             typename KVQVal<BITS>::type kr[DPL], vr[DPL];
             kvq_load_dims<BITS, DPL>(kr, &sk[buf][u * RB], d0);
             kvq_load_dims<BITS, DPL>(vr, &sv[buf][u * RB], d0);
-            const float skf = __half2float(ssk[buf][u * ng + gidx]);
-            const float svf = __half2float(ssv[buf][u * ng + gidx]);
+            // fp16 KV carries no scales (skbase/ssvbase null -> zero-filled smem);
+            // the unit scale keeps the raw half values, matching kvq_attn_kernel.
+            const float skf = (BITS == 16) ? 1.0f : __half2float(ssk[buf][u * ng + gidx]);
+            const float svf = (BITS == 16) ? 1.0f : __half2float(ssv[buf][u * ng + gidx]);
             float s = 0.0f;
             #pragma unroll
             for (int i = 0; i < DPL; i++)
@@ -835,12 +837,14 @@ void kvq_attn_cuda
     const dim3 grid((total + KVQ_WARPS_PER_CTA - 1) / KVQ_WARPS_PER_CTA, 1, 1);
     const int bits = k_bits * 16 + v_bits;
 
-    // GQA smem-tiled decode: symmetric int4/q6/int8, q_len=1, whole query
+    // GQA smem-tiled decode: symmetric int4/q6/int8/fp16, q_len=1, whole query
     // groups (G 2/4/8). Loads KV once per CTA instead of G times through L2.
-    // Mixed precision / other G keep the warp kernel below.
+    // Mixed precision / other G keep the warp kernel below. fp16 (BITS=16) is
+    // the graph-safe flash-decode replacement for the FI num_splits=1 decode
+    // wrapper (BUG 125 pins FI's dynamic split-KV grid at capture time).
     if (q_len == 1 && k_bits == v_bits && k_group == v_group
             && (k_group == 0 || k_group >= 32)
-            && (k_bits == 4 || k_bits == 6 || k_bits == 8)
+            && (k_bits == 4 || k_bits == 6 || k_bits == 8 || k_bits == 16)
             && (head_dim == 512 || head_dim == 256 || head_dim == 128))
     {
         const int G = num_qo_heads / num_kv_heads;
@@ -861,19 +865,22 @@ void kvq_attn_cuda
             {
                 if (k_bits == 4) KVQ_GQA_G(512, 4);
                 else if (k_bits == 6) KVQ_GQA_G(512, 6);
-                else KVQ_GQA_G(512, 8);
+                else if (k_bits == 8) KVQ_GQA_G(512, 8);
+                else KVQ_GQA_G(512, 16);
             }
             else if (head_dim == 256)
             {
                 if (k_bits == 4) KVQ_GQA_G(256, 4);
                 else if (k_bits == 6) KVQ_GQA_G(256, 6);
-                else KVQ_GQA_G(256, 8);
+                else if (k_bits == 8) KVQ_GQA_G(256, 8);
+                else KVQ_GQA_G(256, 16);
             }
             else
             {
                 if (k_bits == 4) KVQ_GQA_G(128, 4);
                 else if (k_bits == 6) KVQ_GQA_G(128, 6);
-                else KVQ_GQA_G(128, 8);
+                else if (k_bits == 8) KVQ_GQA_G(128, 8);
+                else KVQ_GQA_G(128, 16);
             }
             #undef KVQ_GQA_G
             #undef KVQ_GQA_CALL

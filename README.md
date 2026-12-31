@@ -1268,6 +1268,7 @@ The same reference lives in
 | `EXL2_FI_GUARD` | 0 | FlashInfer buffer-integrity guard (only active at kv > 20000 when enabled) |
 | `EXL2_FI_SPLITKV` | 1 | Split-KV in FI verify; 0 restores the `disable_split_kv` stopgap |
 | `EXL2_FI_DECODE_SPLITKV` | 0 | 1 restores dynamic split-KV in FI decode (A/B) |
+| `EXL2_KV_FP16_KVQ` | 1 | FP16 full-layer decode/verify via kvq split-KV flash-decoding (fill-targeted splits, graph-safe); 0 restores the FI wrappers (`num_splits=1` decode, slow at long context) |
 | `EXL2_PREFILL_CUDNN` | 1 | cuDNN FI prefill backend; 0 disables |
 | `EXL2_PREFILL_HD512_CUDA` | 1 | Experimental hd512 wmma prefill kernel; 0 = fa2 |
 | `EXL2_GDN_CUDA` | 1 | Fused GDN delta-scan CUDA kernel (hybrid backbones) |

@@ -2491,6 +2491,57 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                                     window = _win,
                                     page_table = _pt_a, pt_stride = _pts_a, max_seq_len = _msl_a
                                 )
+                        elif (not self.sliding_window
+                                and os.environ.get("EXL2_KV_FP16_KVQ", "1") != "0"):
+                            # FP16 PRIMARY flash-decode/verify: the kvq split-KV kernels
+                            # with fill-targeted splits (same contract as the quantized
+                            # branch above). The FI graph-mode DECODE wrapper is pinned to
+                            # num_splits=1 (BUG 125: its dynamic split-KV grid goes stale on
+                            # replay), so at long context one CTA per query head streams the
+                            # whole prefix at ~65 GB/s -- the fp16-only long-ctx slowdown.
+                            # kvq reads device-side kv_len with a split count static in the
+                            # cache depth -> graph-safe at any length, near-peak bandwidth.
+                            # Decode (q_len=1) takes the GQA smem-tiled kernel (KV loaded
+                            # once per kv-head group); verify (q_len>1) the warp kernel.
+                            # EXL2_KV_FP16_KVQ=0 restores the FI wrappers for A/B.
+                            _pl = _ctx.get_past_len_tp(_ctx.geometry_key_active)
+                            if _pl is not None and _pl[idx].numel() >= batch_size:
+                                _src = _pl[idx][:batch_size]
+                            else:
+                                _src = None
+                            if _src is None:
+                                if torch.is_tensor(_write_pos):
+                                    _src = (_write_pos[:batch_size]
+                                            if _write_pos.numel() >= batch_size
+                                            else _write_pos.expand(batch_size))
+                                else:
+                                    _src = torch.full((batch_size,), int(_write_pos),
+                                                      dtype = torch.int32, device = dev)
+                            _kvl_bufs = _ctx.__dict__.setdefault("_int8_kvl", {})
+                            _kvl = _kvl_bufs.get((dev, idx, batch_size, q_len))
+                            if _kvl is None:
+                                _kvl = torch.zeros(batch_size, dtype = torch.int32, device = dev)
+                                _kvl_bufs[(dev, idx, batch_size, q_len)] = _kvl
+                            torch.add(_src, q_len, out = _kvl)
+                            _rm = self.model.tp_context.row_map_tp.get(
+                                dev, self.model.tp_context.row_map
+                            )
+                            _pt_a = _pt_w if _paged_w else None
+                            _pts_a = _pts_w if _paged_w else 0
+                            _msl_a = _msl_w if _paged_w else 0
+                            _fp16pair = (k_cache[idx], v_cache[idx], None, None)
+                            if q_len == 1:
+                                attn_output = self._attn_int8_decode(
+                                    q[idx], dev, batch_size, _kvl, _fp16pair, _rm,
+                                    window = 0,
+                                    page_table = _pt_a, pt_stride = _pts_a, max_seq_len = _msl_a
+                                )
+                            else:
+                                attn_output = self._attn_int8_verify(
+                                    q[idx], dev, batch_size, q_len, _kvl, _fp16pair, _rm,
+                                    window = 0,
+                                    page_table = _pt_a, pt_stride = _pts_a, max_seq_len = _msl_a
+                                )
                         elif (_fi_hd and q_len == 1
                                 and (_fi_key + (batch_size,)) in _ctx.fi_decode):
                             # Graph-safe hd512 decode: the paged wrapper was planned for

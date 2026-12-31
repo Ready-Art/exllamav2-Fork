@@ -1183,31 +1183,33 @@ def _worker_draft_xattn_dist(ctx, q, layer_idx, kv_lens, window_left, row_map,
                                        window=max(0, window_left))
                     out[bb2, a * g:b * g] = o[0]
                 else:
+                    # fp16: kvq split-KV flash-decode over the native shard -- no page
+                    # gather + ragged single_decode (the ~65 GB/s small-q wall at long
+                    # context). Same kernel family as the graph path; fill-targeted
+                    # splits sized to the query-row count. SWA rings clamp via window.
+                    k = cache.key_states[layer_idx]
+                    v = cache.value_states[layer_idx]
+                    _sms = ctx.get("_xattn_sms")
+                    if _sms is None:
+                        _sms = torch.cuda.get_device_properties(dev).multi_processor_count
+                        ctx["_xattn_sms"] = _sms
+                    splits = max(8, min((2 * _sms * 8 * 4) // max(1, nq_loc * Bq),
+                                        max(1, depth // 64), 2048))
+                    o = torch.empty(1, nq_loc, hd, device=dev, dtype=torch.half)
+                    po = torch.empty(1, splits, nq_loc, hd, device=dev, dtype=torch.float32)
+                    pl = torch.empty(1, splits, nq_loc, 2, device=dev, dtype=torch.float32)
+                    kvl = torch.tensor([kl], dtype=torch.int32, device=dev)
                     if _paged:
-                        _pg = cache.page_size
-                        _np = (kl + _pg - 1) // _pg
-                        _ids = _pt_buf[r, :_np].long()
-                        k = cache.key_states[layer_idx][_ids].reshape(-1, kvh_local, hd)[:kl]
-                        v = cache.value_states[layer_idx][_ids].reshape(-1, kvh_local, hd)[:kl]
+                        _kv_attn_slice(q_loc[bb2:bb2 + 1], k, v, None, None,
+                                       o, po, pl, kvl, 1, nq_loc, kvh_local, splits, hd,
+                                       None, window=max(0, window_left),
+                                       page_table=_pt_buf[r:r + 1],
+                                       pt_stride=_pt_buf.shape[1], max_seq_len=depth)
                     else:
-                        k = cache.key_states[layer_idx][r, :kl]
-                        v = cache.value_states[layer_idx][r, :kl]
-                    if attn_backend.has_flashinfer:
-                        import flashinfer
-                        o = flashinfer.single_decode_with_kv_cache(
-                            q_loc[bb2], k, v, kv_layout="NHD", pos_encoding_mode="NONE",
-                            window_left=window_left, sm_scale=1.0)
-                    else:
-                        nqv, hdv = q_loc[bb2].shape
-                        gg = nqv // kvh_local
-                        qg = q_loc[bb2].view(kvh_local, gg, hdv).float()
-                        kf = k.permute(1, 0, 2).float(); vf = v.permute(1, 0, 2).float()
-                        sc = torch.bmm(qg, kf.transpose(-1, -2))
-                        S = k.shape[0]
-                        if 0 <= window_left < S - 1:
-                            sc[:, :, :S - (window_left + 1)] = float("-inf")
-                        o = torch.bmm(torch.softmax(sc, dim=-1), vf).reshape(nqv, hdv).to(q_loc.dtype)
-                    out[bb2, a * g:b * g] = o
+                        _kv_attn_slice(q_loc[bb2:bb2 + 1], k[r:r + 1], v[r:r + 1],
+                                       None, None, o, po, pl, kvl, 1, nq_loc, kvh_local,
+                                       splits, hd, None, window=max(0, window_left))
+                    out[bb2, a * g:b * g] = o[0]
     if _nccl:
         dist.all_reduce(out, op=dist.ReduceOp.SUM, group=ctx["draft_group"])
     return out
@@ -1281,6 +1283,22 @@ def _worker_draft_xattn_graph(ctx, mode, specs, full_lens, swa_lens, row_map, W,
                 ent["depth"] = _depth
                 ent["splits"] = max(8, min(256, _depth // 512))
                 ent["kv"] = (ki, vi, ks, vs)
+            elif kvh_local > 0 and is_full:
+                # fp16 FULL: kvq split-KV flash-decode (graph-safe device kv_len +
+                # fill-targeted splits static in depth) -- same step path as int8;
+                # _kv_attn_slice dispatches fp16 to the kvq GQA kernel. Replaces the
+                # num_splits=1 FI decode wrapper (BUG 125) that capped long-ctx bandwidth.
+                k = cache.key_states[source_li]; v = cache.value_states[source_li]
+                _depth = ent["arena_depth"] if _paged else k.shape[1]
+                ent["depth"] = _depth
+                _sms = ctx.get("_xattn_sms")
+                if _sms is None:
+                    _sms = torch.cuda.get_device_properties(dev).multi_processor_count
+                    ctx["_xattn_sms"] = _sms
+                ent["splits"] = max(8, min((2 * _sms * 8 * 4) // max(1, nq_loc * B),
+                                           max(1, _depth // 64), 2048))
+                ent["kv"] = (k, v, None, None)
+                ent["kvq"] = True
             elif kvh_local > 0:
                 k = cache.key_states[source_li]; v = cache.value_states[source_li]
                 if _paged:
@@ -1314,7 +1332,7 @@ def _worker_draft_xattn_graph(ctx, mode, specs, full_lens, swa_lens, row_map, W,
                     if e["kvh_local"] > 0:
                         a, b, g, nq_loc, hd = e["a"], e["b"], e["g"], e["nq_loc"], e["hd"]
                         q_loc = qb[:, a * g:b * g, :].contiguous()
-                        if e["i8"]:
+                        if e["i8"] or e.get("kvq"):
                             ki, vi, ks, vs = e["kv"]
                             splits = e["splits"]
                             o = torch.empty(B, nq_loc, hd, device=dev, dtype=torch.half)
@@ -1356,7 +1374,7 @@ def _worker_draft_xattn_graph(ctx, mode, specs, full_lens, swa_lens, row_map, W,
     st["rmap"].copy_(torch.tensor(row_map[:B], dtype=torch.int32))
     page = 128
     for e in st["attn_setup"]:
-        if e["kvh_local"] > 0 and not e["i8"]:
+        if e["kvh_local"] > 0 and not e["i8"] and not e.get("kvq"):
             npr = e["npages_row"]
             _paged = e.get("paged", False)
             indptr = [0]; indices = []; lpl = []
@@ -3911,11 +3929,50 @@ class TPProcessGroup:
                                    B, nq_loc, kvh_local, splits, hd, rmap,
                                    window=max(0, window_left))
                 p_buf[:, a * g:b * g] = o
-            else:
+            elif cache.is_swa_layer[layer_idx]:
                 # fp16 SWA: graph-mode FI paged wrapper over the LOCAL ring (master rank 0).
                 ent = self._dist_swa_wrap.get((layer_idx, B))
                 out = ent["wrap"].run(q_loc.view(B, nq_loc, hd), (ent["kpages"], ent["vpages"]))
                 p_buf[:, a * g:b * g] = out.view(B, nq_loc, hd)
+            else:
+                # fp16 FULL: kvq split-KV flash-decode over the local shard (graph-safe:
+                # device kv_len + fill-targeted splits static in the arena depth). The FI
+                # decode wrapper's num_splits=1 pin (BUG 125) streams the whole prefix in
+                # one CTA per head at long context -- the fp16-only drafter slowdown.
+                k = cache.key_states[layer_idx]
+                v = cache.value_states[layer_idx]
+                if _paged:
+                    _pt_buf = cache.pt_full_dev
+                    depth = cache._arena_depth("full")
+                else:
+                    depth = k.shape[1]
+                _sms = getattr(self, "_xattn_sms", None)
+                if _sms is None:
+                    _sms = torch.cuda.get_device_properties(dev).multi_processor_count
+                    self._xattn_sms = _sms
+                splits = max(8, min((2 * _sms * 8 * 4) // max(1, nq_loc * B),
+                                    max(1, depth // 64), 2048))
+                o = torch.empty(B, nq_loc, hd, device=dev, dtype=torch.half)
+                po = torch.empty(B, splits, nq_loc, hd, device=dev, dtype=torch.float32)
+                pl = torch.empty(B, splits, nq_loc, 2, device=dev, dtype=torch.float32)
+                if _paged:
+                    _key = ("distg", layer_idx, B)
+                    if not hasattr(self, "_xattn_pt_buf"):
+                        self._xattn_pt_buf = {}
+                    _ptb = self._xattn_pt_buf.get(_key)
+                    if _ptb is None:
+                        _ptb = torch.empty(B, _pt_buf.shape[1], dtype=torch.int32, device=dev)
+                        self._xattn_pt_buf[_key] = _ptb
+                    torch.index_select(_pt_buf, 0, rmap, out=_ptb)
+                    _kv_attn_slice(q_loc, k, v, None, None, o, po, pl, kvl,
+                                   B, nq_loc, kvh_local, splits, hd, None,
+                                   window=0,
+                                   page_table=_ptb, pt_stride=_ptb.shape[1], max_seq_len=depth)
+                else:
+                    _kv_attn_slice(q_loc, k, v, None, None, o, po, pl, kvl,
+                                   B, nq_loc, kvh_local, splits, hd, rmap,
+                                   window=0)
+                p_buf[:, a * g:b * g] = o
         dist.all_reduce(p_buf, op=dist.ReduceOp.SUM, group=self.master_ctx["draft_group"])
         return p_buf
 
