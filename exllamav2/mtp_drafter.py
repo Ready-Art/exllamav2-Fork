@@ -893,10 +893,12 @@ class Gemma4AssistantDrafter:
         # mtp_tp when the sparse head is active. The fanout is only used at rebuild/probe
         # (host-side, outside the graph). Full-head-under-TP stays eager.
         _head_graphable = (not self._tp_head) or (self.sparse is not None and self.sparse.active)
-        if ((self._kf_base is not None or self._int8_kv or _ipc)
+        _dist_ok = (os.environ.get("EXL2_MTP_DIST_XATTN", "1") != "0"
+                    and hasattr(self.target, "draft_cross_attn_dist_graph"))
+        if ((self._kf_base is not None or self._int8_kv or _ipc or _dist_ok)
                 and not self._graph_failed and not return_logits
                 and _head_graphable
-                and (getattr(self.target, "_mtp_kv", None) is not None or _ipc)
+                and (getattr(self.target, "_mtp_kv", None) is not None or _ipc or _dist_ok)
                 and window == self.num_draft_tokens
                 and os.environ.get("EXL2_MTP_DRAFT_GRAPH", "1") == "1"):
             self._ensure_draft_graph()
@@ -1183,9 +1185,13 @@ class Gemma4AssistantDrafter:
         use_sparse = self.sparse is not None and self.sparse.active
         probe = use_sparse and self.sparse.should_probe()
         graph = None
+        # Dist cross-attn reads native per-rank KV (kvq FULL + FI SWA wrap) -- no
+        # gathered shadow or int8_primary needed, so fp16 dist is graph-eligible too.
+        _dist_ok = (os.environ.get("EXL2_MTP_DIST_XATTN", "1") != "0"
+                    and hasattr(self.target, "draft_cross_attn_dist_graph"))
         if (window == self.num_draft_tokens and B not in self._b_graph_failed
                 and (not self._tp_head or use_sparse)
-                and (self._b_st is not None or self._ipc_graph_ok())
+                and (self._b_st is not None or self._ipc_graph_ok() or _dist_ok)
                 and os.environ.get("EXL2_MTP_DRAFT_GRAPH", "1") == "1"):
             graph = self._ensure_draft_graph_batch(B)
             if graph is not None and probe:
