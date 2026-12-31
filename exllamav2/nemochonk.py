@@ -53,7 +53,7 @@ from exllamav2.gdn import (
     _recurrent_scan_raw, _chunk_scan, _l2norm, _stage_put,
 )
 from exllamav2.tensor_p import BROADCAST_RS, BROADCAST_ID, BROADCAST_GDN_K, BROADCAST_GDN_V, BROADCAST_MOE_ID, BROADCAST_DSA_Q
-from exllamav2.cache import kvq_quant_new, kvq_dequant, kv_quant_pair, gather_kv_fp16
+from exllamav2.cache import kvq_quant_new, kvq_dequant, kv_quant_pair, gather_kv_fp16, gather_kv_positions_fp16
 from exllamav2.weight_quant import resolve_moe_offload
 
 from typing import TYPE_CHECKING
@@ -964,29 +964,48 @@ class ExLlamaV2DSAAttention(ExLlamaV2Module):
         self.index_w = {kk: vv.half().to(self.device()) for kk, vv in t.items()}
 
     def _forward_paged(self, q, k, v, x, cache, attn_params, past_len, B, T):
-        """Unified paged-pool DSA forward (eager): per active row, write K/V +
-        indexer keys into the slot's pages and attend over the gathered prefix.
-        Reuses the verified single-row dense/sparse math (_attend_dense/_attend/
-        _indexer_select) on a batch-1 row view that binds the slot. Host page-table
-        gather/scatter is not graph-capturable, so the paged-hybrid path runs eager
-        (TP graph capture is disabled for it)."""
+        """Unified paged-pool DSA forward: per active row, write K/V + indexer keys
+        into the slot's pages, score the indexer over the per-slot key history, and
+        gather ONLY the selected top-k positions (sparse) or the short dense prefix
+        through the DEVICE page table -- O(topk) instead of materializing the whole
+        O(kv_len) prefix every token. Reuses the verified indexer scoring (_indexer_
+        select) and the _attend/_attend_dense attention math on the gathered window.
+        The KV write is eager (host page-table scatter); the gather is device-page-
+        table based."""
         ik = self._indexer_keys(x)
         _rmap = getattr(attn_params, "batch_row_map", None)
         _bsl = getattr(attn_params, "batch_seq_lens", None)
+        pc = getattr(cache, "_rc", cache)
+        li = self.layer_idx
+        g = self.tp_nq // self.nkv
         aos = []
         for b in range(B):
             slot = _rmap[b] if _rmap is not None else b
             p = _bsl[b] if _bsl is not None else past_len
             rv = cache.row_view(slot)
             self._write_kv(rv, k[b:b + 1], v[b:b + 1], p, 1, T)
-            rv.idx_k_states[self.layer_idx][:1, p:p + T] = ik[b:b + 1]
-            kc, vc = self._read_kv(rv, p + T)
+            rv.idx_k_states[li][:1, p:p + T] = ik[b:b + 1]
             self._cache = rv
-            if p + T <= self.topk:
-                ab = self._attend_dense(q[b:b + 1], kc, vc, p + T, p)
+            kv_len = p + T
+            qb = q[b:b + 1]
+            if kv_len <= self.topk:
+                pos = torch.arange(kv_len, device=x.device)
+                kc, vc = gather_kv_positions_fp16(pc, slot, li, pos, self.nkv, self.hd)
+                ab = self._attend_dense(qb, kc, vc, kv_len, p)
             else:
-                sel = self._indexer_select(x[b:b + 1], ik[b:b + 1], p)
-                ab = self._attend(q[b:b + 1], kc, vc, sel, p)
+                sel = self._indexer_select(x[b:b + 1], ik[b:b + 1], p)  # (1,T,S)
+                S = sel.shape[-1]
+                kc, vc = gather_kv_positions_fp16(pc, slot, li, sel.reshape(-1), self.nkv, self.hd)
+                kg = kc.view(1, T, S, self.nkv, self.hd)
+                vg = vc.view(1, T, S, self.nkv, self.hd)
+                kf = kg.float().repeat_interleave(g, dim=3)
+                vf = vg.float().repeat_interleave(g, dim=3)
+                aw = torch.einsum("btqh,btsqh->btqs", qb.float(), kf) * self.scaling
+                qpos = p + torch.arange(T, device=x.device)
+                valid = sel <= qpos.view(1, T, 1)
+                aw = aw.masked_fill(~valid.unsqueeze(2), float("-inf"))
+                aw = torch.softmax(aw, dim=-1)
+                ab = torch.einsum("btqs,btsqh->btqh", aw, vf).to(q.dtype)
             aos.append(ab)
         self._cache = cache
         return torch.cat(aos, dim=0)

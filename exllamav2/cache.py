@@ -327,6 +327,41 @@ def gather_kv_fp16(cache, slot, layer, n, kv_heads, head_dim):
     return kd, vd
 
 
+def gather_kv_positions_fp16(cache, slot, layer, positions, kv_heads, head_dim):
+    """Gather K/V at ARBITRARY logical positions (1-D device long tensor) through the
+    slot's DEVICE page table -> contiguous fp16 (1, S, kv_heads, head_dim). O(S) page-
+    aware top-k gather for the hybrid DSA sparse attention (vs O(kv_len) full-prefix
+    materialization). Quantized sides gather stripes+scales at the same physical rows
+    and dequantize via the verified row-linear kernel. Graph-safe: device page table +
+    device positions, no host sync."""
+    pc = getattr(cache, "_rc", cache)
+    group = pc.group_of(layer)
+    pt = pc._pt_dev_row(slot, group)[0]            # (stride,) device physical page ids
+    page = pc.page_size
+    pos = positions.reshape(-1).to(torch.long)     # (S,)
+    phys = pt[pos // page] * page + (pos % page)   # (S,) arena row indices
+    kq, vq, ks, vs = pc.kv_i8[layer]
+    gathered = []
+    for q, s in ((kq, ks), (vq, vs)):
+        g = q.view(-1, *q.shape[2:]).index_select(0, phys)
+        if s is not None:
+            gs = s.view(-1, *s.shape[2:]).index_select(0, phys)
+            gathered.append((g, gs))
+        else:
+            gathered.append(g)
+    k, v = gathered
+    S = pos.numel()
+    if not isinstance(k, tuple):
+        return k.view(1, S, kv_heads, head_dim), v.view(1, S, kv_heads, head_dim)
+    dev = k[0].device
+    kd = torch.empty((1, S, kv_heads, head_dim), dtype=torch.half, device=dev)
+    vd = torch.empty_like(kd)
+    kvq_dequant(k[0].view(1, S, kv_heads, -1), v[0].view(1, S, kv_heads, -1),
+                k[1].view(1, S, kv_heads, -1), v[1].view(1, S, kv_heads, -1),
+                kd, vd, 0, S, kv_heads, head_dim)
+    return kd, vd
+
+
 class ExLlamaV2CacheBase:
 
     model = None
