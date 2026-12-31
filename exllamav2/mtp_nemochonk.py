@@ -670,7 +670,11 @@ class NemoChonkMTPDrafter:
         rows = list(range(B))
         drafts = torch.zeros((B, num_tokens), dtype=torch.long, device=self.device)
         kv_save = [self.kv_lens[r] for r in rows]
-        toks = base_tok.clone().to(self.device)
+        # The driver passes base_tok as (B,1); _step expects (B,) (its embedding then
+        # yields (B,H), matching the (B,H) hidden -- a (1,1) slice would embed to 3-D
+        # (1,1,H) and crash cat([ne, nh]) with "got 3 and 2"). Flatten to match _step's
+        # contract, like the scalar draft_window's base_tok.view(1).
+        toks = base_tok.reshape(B).clone().to(self.device)
         hs = self._target_hidden(base_state.view(B, 1, -1)).view(B, self.hidden_size)
         pasts = list(pos)
         for _ in range(num_tokens):
