@@ -1158,27 +1158,27 @@ class MTPMPBatchDriver:
             for f in filters:
                 f.feed(bonus)
         # Reasoning budget (batch path): per-row observer + forcing queue, the
-        # scalar streaming path's hook applied at the batch accept point. Built-in
-        # drafters keep recurrent state that cannot rewind for forced tokens --
-        # skip there (same notice as the scalar path).
+        # scalar streaming path's hook applied at the batch accept point. The
+        # SCALAR path skips built-in MTP (its resync raises across a forced
+        # deviation), but the BATCH path handles it: truncation rewinds the target
+        # GDN/GDP recurrent state from the verify staging (mtp_set_seq_lens ->
+        # gdn_rewind_to_rows, the same restore every normal verify uses), and each
+        # forced token is committed via a solo forward_state_row that ADVANCES the
+        # recurrent state (no rewind) + the drafter's own KV (commit). Built-in
+        # drafters (NemoChonk DSA+MoE, Qwen3.5) have no recurrent state of their own
+        # -- only KV, which commit/rewind_row handle -- so the budget works here.
         budget = None
         if settings is not None and int(getattr(settings, "reasoning_budget_tokens", 0) or 0) > 0:
-            if getattr(self.drafter, "is_builtin", False):
-                if not getattr(self, "_budget_builtin_noted", False):
-                    self._budget_builtin_noted = True
-                    print("[reasoning-budget] ignored: built-in MTP cannot rewind "
-                          "the recurrent state for forced tokens", flush=True)
-            else:
-                budget = ExLlamaV2ReasoningBudget(tokenizer, settings)
-                if not budget.enabled:
-                    budget = None
-                elif bonus is not None:
-                    # The bonus is the row's FIRST emitted token; the accept-walk
-                    # observer only sees tokens from round 1 onward. Feed it now so
-                    # a multi-token reasoning opener (Muse " to=self<|message|>")
-                    # whose first piece lands here is still detected -- otherwise
-                    # in_reasoning never arms and the thought phase runs unbounded.
-                    budget.observe(bonus)
+            budget = ExLlamaV2ReasoningBudget(tokenizer, settings)
+            if not budget.enabled:
+                budget = None
+            elif bonus is not None:
+                # The bonus is the row's FIRST emitted token; the accept-walk
+                # observer only sees tokens from round 1 onward. Feed it now so
+                # a multi-token reasoning opener (Muse " to=self<|message|>")
+                # whose first piece lands here is still detected -- otherwise
+                # in_reasoning never arms and the thought phase runs unbounded.
+                budget.observe(bonus)
         self.rows[r] = {
             "tokens": tokens,
             "pending": [bonus],
@@ -1424,6 +1424,15 @@ class MTPMPBatchDriver:
             else:
                 bl, st = pg.forward_state_row(
                     r, torch.tensor([[tid]], dtype=torch.long), last_id_only=True)
+                # Built-in drafter owns a per-row KV cache: advance it over the
+                # forced token with the target's verified state, else it desyncs
+                # from the target across the forced deviation and drafts garbage
+                # when the row resumes MTP. Indexed by cache slot r (matches
+                # rewind_row / DFlash feed_context_row). commit advances kv_lens[r].
+                if hasattr(self.drafter, "commit"):
+                    self.drafter._row = r
+                    self.drafter.commit(torch.tensor([[tid]], dtype=torch.long),
+                                        st.float().cpu(), p)
             bl = bl.float().cpu()
             st = st.float().cpu()
             row["pending"] = [tid]
