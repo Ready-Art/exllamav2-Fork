@@ -33,7 +33,8 @@ Caveats that affect usage:
 | **Gemma-4 assistant (MTP)** | `draft_mode: mtp` + `draft_model_name: gemma-4-31B-it-assistant` | 4-layer cross-attention drafter reading the target's live KV |
 | **Built-in MTP** | `draft_mode: mtp`, **no** `draft_model_name` | checkpoint ships an `mtp.*` module (Qwen3.8-27B, Flash-Next, NemoChonk) |
 | **DFlash / DFlash2** | `draft_mode: dflash` (auto-detected under `mtp`) | block-diffusion: a whole block in one parallel pass |
-| **EAGLE** | `draft_mode: eagle` + EAGLE checkpoint | EAGLE-1 feature recurrence, own KV |
+| **EAGLE** | `draft_mode: eagle` + EAGLE-1 checkpoint | EAGLE-1 feature recurrence, own KV |
+| **EAGLE-3** | `draft_mode: eagle` + EAGLE-3 checkpoint (auto-detected) | single-final-hidden EAGLE-3, own KV; based on `nvidia/Llama-3.3-70B-Instruct-Eagle3` |
 
 ### Gemma-4 assistant
 
@@ -92,6 +93,34 @@ outliers, so a single per-head scale over 128 dims collapses drafts); q6/int4 us
 Diagnostics (all default off): `EXL2_EAGLE_VERIFY` (load-time verify warmup),
 `EXL2_EAGLE_DEBUG_TOKENS` (per-round draft-vs-target comparison), `EXL2_EAGLE_TORCH_ATTN`
 (torch-reference attention A/B), `EXL2_EAGLE_HEAD_CHECK` (periodic top-5 + KV RMS dump).
+
+### EAGLE-3
+
+**This EAGLE-3 implementation is based on
+[`nvidia/Llama-3.3-70B-Instruct-Eagle3`](https://huggingface.co/nvidia/Llama-3.3-70B-Instruct-Eagle3)**
+(the NVIDIA TensorRT Model Optimizer EAGLE-3 head for Llama-3.3-70B-Instruct), and is validated
+for that base model **and its finetunes** — specifically the
+`L3.3-70B-Animus-V18.0` Llama-3.3-70B finetune. It is auto-detected from the checkpoint's
+`config.json` (`LlamaForCausalLMEagle3` / `eagle_config`) under the same `draft_mode: eagle`.
+
+This is the **single-final-hidden** EAGLE-3 variant (`eagle3_layers_to_capture: [-1]`): the
+target pipes its final **post-norm** hidden exactly like EAGLE-1, so it rides the same MP/TP
+state plumbing (no multi-layer aux taps). Inside the drafter the `fc` (3H→H) fuses that hidden
+**repeated 3×**; the `midlayer` norms the embed and fused halves separately (`input_layernorm` /
+`hidden_norm`), q/k/v read 2H, and the residual is the un-normed fused hidden. Recurrence is on
+the drafter's **pre-norm** output (fc is applied only to the target hidden, not the recurrence).
+The draft `lm_head` is the drafter's **own** (full 128256 vocab here, so no `d2t` remap); the
+target's embed is reused. Weights load from `model.safetensors` (`fc`, `midlayer.*`, `norm`,
+`lm_head`; F32→fp16).
+
+Same weight/KV precision options as EAGLE-1 (`mtp_weights: int8|q6|int4`, quantized **on CPU**;
+own-KV `mtp_kv_cache`). The whole-window draft graph and `EXL2_EAGLE_TP` weight sharding are
+currently gated off for EAGLE-3 (it drafts via the eager batched chain, master-only); the
+3H→H recurrence transition does not fit the fixed-width captured state buffer.
+
+> Acceptance note: the NVIDIA head was trained on **base** Llama-3.3-70B-Instruct. On a finetune
+> (e.g. Animus, which adds Qwen3-style CoT) acceptance can be lower than on the base — expected
+> transfer behaviour, not a fault. Verification keeps the emitted distribution exact regardless.
 
 ## Drafter weight & KV precision
 

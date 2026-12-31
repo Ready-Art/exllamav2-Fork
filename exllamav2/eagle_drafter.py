@@ -361,18 +361,50 @@ class EagleMistralDrafter:
         self._int8_w = self._w_mode != "fp16"
         self._load_device = torch.device("cpu") if self._int8_w else self.device
 
-        # ---- checkpoint geometry (params.json) + cross-check vs the target
-        with open(os.path.join(draft_dir, "params.json"), encoding="utf8") as f:
-            self.params = json.load(f)
-        p = self.params
-        assert p["dim"] == self.hidden_size, "EAGLE dim != target hidden_size"
-        assert p["n_heads"] == self.nq and p["n_kv_heads"] == self.nkv, \
-            "EAGLE head counts != target"
-        assert p["head_dim"] == self.hd, "EAGLE head_dim != target"
-        assert p["vocab_size"] == self.cfg.vocab_size, "EAGLE vocab != target"
-        self.num_layers = int(p["n_layers"])
-        self.intermediate = int(p["hidden_dim"])
-        self.eps = float(p.get("norm_eps", self.eps))
+        # ---- checkpoint geometry + cross-check vs the target. Two formats:
+        #   EAGLE-1  Mistral-native: params.json + consolidated.safetensors.
+        #   EAGLE-3  config.json + model.safetensors (e.g. NVIDIA LlamaForCausalLMEagle3).
+        # EAGLE-3 here is the SINGLE-final-hidden variant (eagle3_layers_to_capture=[-1]):
+        # the target pipes its final POST-norm hidden exactly like EAGLE-1, and the
+        # drafter's fc (3H->H) consumes it repeated 3x. No multi-layer aux taps needed.
+        self.eagle3 = False
+        self.params = None
+        self.draft_vocab_size = self.cfg.vocab_size
+        self.d2t = None
+        _e3 = None
+        _e3_cfg_path = os.path.join(draft_dir, "config.json")
+        if os.path.exists(_e3_cfg_path):
+            with open(_e3_cfg_path, encoding="utf8") as f:
+                _e3c = json.load(f)
+            if "Eagle3" in (_e3c.get("architectures") or [""])[0] or "eagle_config" in _e3c:
+                _e3 = _e3c
+        if _e3 is not None:
+            self.eagle3 = True
+            self.e3_cfg = _e3
+            assert _e3["hidden_size"] == self.hidden_size, "EAGLE-3 hidden != target"
+            assert _e3["num_attention_heads"] == self.nq and \
+                _e3["num_key_value_heads"] == self.nkv, "EAGLE-3 head counts != target"
+            assert int(_e3.get("head_dim", self.hd)) == self.hd, "EAGLE-3 head_dim != target"
+            assert _e3["vocab_size"] == self.cfg.vocab_size, "EAGLE-3 vocab != target"
+            self.num_layers = int(_e3["num_hidden_layers"])
+            self.intermediate = int(_e3["intermediate_size"])
+            self.eps = float(_e3.get("rms_norm_eps", self.eps))
+            self.draft_vocab_size = int(_e3.get("draft_vocab_size", self.cfg.vocab_size))
+        else:
+            with open(os.path.join(draft_dir, "params.json"), encoding="utf8") as f:
+                self.params = json.load(f)
+            p = self.params
+            assert p["dim"] == self.hidden_size, "EAGLE dim != target hidden_size"
+            assert p["n_heads"] == self.nq and p["n_kv_heads"] == self.nkv, \
+                "EAGLE head counts != target"
+            assert p["head_dim"] == self.hd, "EAGLE head_dim != target"
+            assert p["vocab_size"] == self.cfg.vocab_size, "EAGLE vocab != target"
+            self.num_layers = int(p["n_layers"])
+            self.intermediate = int(p["hidden_dim"])
+            self.eps = float(p.get("norm_eps", self.eps))
+        # Hidden-history ring width: EAGLE-3 stores the target hidden REPEATED 3x (the
+        # fc input) so _fc_in can dispatch target (3H -> fc) vs recurrence (H -> pass).
+        self._hist_width = self.hidden_size * (3 if self.eagle3 else 1)
 
         # ---- weights (fp8 -> fp16 dequant at load; norms bf16 -> fp16)
         self.layers: list[dict] = []
@@ -400,11 +432,14 @@ class EagleMistralDrafter:
             st = STFile.open(fn, keymap=self.cfg.arch.keymap)
             self.target_norm_w = st.get_tensor(tn_key, device=self.device).half()
 
-        # ---- shared embed / head (same schemes as the built-in MTP drafter)
-        self._tp_head = os.environ.get("EXL2_MTP_TP", "0") != "0"
+        # ---- shared embed / head (same schemes as the built-in MTP drafter).
+        # EAGLE-3 reuses the target embed but has its OWN draft lm_head (loaded in
+        # _load_weights_eagle3 into _full_head) -- never the target head, no TP head.
+        self._tp_head = os.environ.get("EXL2_MTP_TP", "0") != "0" and not self.eagle3
         self._pg = None
         self._full_embed = None
-        self._full_head = None
+        if not self.eagle3:
+            self._full_head = None
         emb_mod = self.model.modules[0]
         if getattr(emb_mod, "_tp_vocab_shard", None) is not None:
             key = _key(getattr(self.cfg.arch.lm, "embed_key", "embed_tokens"))
@@ -413,7 +448,7 @@ class EagleMistralDrafter:
                 st = STFile.open(fn, keymap=self.cfg.arch.keymap)
                 self._full_embed = st.get_tensor(key, device=self._load_device).half()
         head = self.model.modules[self.model.head_layer_idx]
-        if getattr(head, "_tp_vocab_parallel", False) and not self._tp_head:
+        if getattr(head, "_tp_vocab_parallel", False) and not self._tp_head and not self.eagle3:
             key = _key("lm_head")
             fn = self.cfg.tensor_file_map.get(key)
             if fn is not None:
@@ -473,9 +508,11 @@ class EagleMistralDrafter:
         self._embed8 = None
         self._embeds = None
 
-        # ---- sparse draft head (opt-in; verification keeps the target full head)
+        # ---- sparse draft head (opt-in; verification keeps the target full head).
+        # EAGLE-3 drafts through its OWN lm_head (not the target's), so the target-head
+        # sparse subset does not apply -- keep the full draft head.
         self.sparse = None
-        if sparse_head_columns > 0:
+        if sparse_head_columns > 0 and not self.eagle3:
             from exllamav2.sparse_head import SparseHead, stats_key_for
             from exllamav2.weight_quant import resolve_sparse_weight_mode
             _smode = resolve_sparse_weight_mode(self._w_mode)
@@ -568,7 +605,11 @@ class EagleMistralDrafter:
 
         # Whole-window draft CUDA graph (EXL2_MTP_DRAFT_GRAPH, default on like the
         # built-in drafter; capture failure falls back to the eager batched chain).
-        self._draft_graph_enabled = os.environ.get("EXL2_MTP_DRAFT_GRAPH", "1") != "0"
+        # EAGLE-3's first step consumes a 3H target hidden then recurrences on H -- the
+        # unrolled fixed-width state buffer does not fit that transition, so use the
+        # eager batched chain (correct; graph capture is a follow-up perf item).
+        self._draft_graph_enabled = os.environ.get("EXL2_MTP_DRAFT_GRAPH", "1") != "0" \
+            and not self.eagle3
         self._draft_graphs = {}
         self._draft_graph_failed = set()
 
@@ -585,6 +626,9 @@ class EagleMistralDrafter:
     # ------------------------------------------------------------------ load
 
     def _load_weights(self):
+        if self.eagle3:
+            self._load_weights_eagle3()
+            return
         st = STFile.open(os.path.join(self.draft_dir, "consolidated.safetensors"))
 
         def deq(key: str) -> torch.Tensor:
@@ -612,15 +656,57 @@ class EagleMistralDrafter:
                 "ffn_norm": st.get_tensor(f"{pre}.ffn_norm.weight", device=self._load_device).half(),
             })
 
+    def _load_weights_eagle3(self):
+        """EAGLE-3 — based on nvidia/Llama-3.3-70B-Instruct-Eagle3 (the NVIDIA TensorRT
+        Model Optimizer EAGLE-3 head for Llama-3.3-70B-Instruct), validated for that base
+        and its finetunes (e.g. L3.3-70B-Animus-V18.0). LlamaForCausalLMEagle3 / SafeAILab
+        cnets format: a single model.safetensors with `fc`, `midlayer.*`, `norm`, `lm_head`.
+        Weights are F32 (lm_head BF16) -> fp16. NO embed_tokens (the target's embed is
+        reused) and the draft lm_head is the drafter's OWN (full vocab here, no d2t remap).
+        Single-final-hidden variant: fc fuses the target's final post-norm hidden repeated
+        3x; recurrence is on the drafter's pre-norm output (fc skipped)."""
+        st = STFile.open(os.path.join(self.draft_dir, "model.safetensors"))
+
+        def g(key: str) -> torch.Tensor:
+            return st.get_tensor(key, device=self._load_device).half().contiguous()
+
+        self.fc_w = g("fc.weight")
+        self.norm_w = g("norm.weight")
+        pre = "midlayer" if "midlayer.self_attn.q_proj.weight" in st.get_dict() else "layers.0"
+        self.layers.append({
+            "q": g(f"{pre}.self_attn.q_proj.weight"),
+            "k": g(f"{pre}.self_attn.k_proj.weight"),
+            "v": g(f"{pre}.self_attn.v_proj.weight"),
+            "o": g(f"{pre}.self_attn.o_proj.weight"),
+            "w1": g(f"{pre}.mlp.gate_proj.weight"),
+            "w2": g(f"{pre}.mlp.down_proj.weight"),
+            "w3": g(f"{pre}.mlp.up_proj.weight"),
+            "input_norm": g(f"{pre}.input_layernorm.weight"),
+            "hidden_norm": g(f"{pre}.hidden_norm.weight"),
+            "ffn_norm": g(f"{pre}.post_attention_layernorm.weight"),
+        })
+        # Own draft head (full vocab for this checkpoint). Kept as _full_head so the
+        # existing head / quant paths serve it; NOT the target's lm_head.
+        self._full_head = g("lm_head.weight")
+        # Optional draft->target vocab remap (absent when draft_vocab == target vocab).
+        if "d2t" in st.get_dict():
+            self.d2t = st.get_tensor("d2t", device=self.device).long()
+        print(f"[eagle3] loaded {self.draft_dir}: fc {tuple(self.fc_w.shape)}, "
+              f"draft_vocab={self.draft_vocab_size}, layers={self.num_layers}", flush=True)
+
     def _build_rope(self):
         from exllamav2 import rope
-        # The drafter's rope is the TARGET's rope (yarn on Mistral Medium 3.5).
-        # params.json carries the same yarn block; prefer the parsed target config
-        # (bit-matched to transformers) and cross-check the factor.
-        py = self.params.get("yarn")
+        # The drafter's rope is the TARGET's rope (yarn on Mistral Medium 3.5, llama3
+        # on Llama-3.3). params.json carries the same yarn block; prefer the parsed
+        # target config (bit-matched to transformers) and cross-check the factor.
+        py = self.params.get("yarn") if self.params else None
         if py is not None and self.cfg.alt_rope_method == "yarn":
             assert float(py["factor"]) == float(self.cfg.yarn_rope_factor), \
                 "EAGLE yarn factor != target config"
+        if self.eagle3:
+            _rt = float(self.e3_cfg.get("rope_theta", self.cfg.rotary_embedding_base))
+            assert _rt == float(self.cfg.rotary_embedding_base), \
+                "EAGLE-3 rope_theta != target"
         inv_freq, sf = rope.get_rope_params(self.device, self.cfg, self.cfg.rotary_embedding_base)
         t = torch.arange(self.max_seq_len, device=self.device, dtype=torch.float32)
         freqs = torch.einsum("i,j->ij", t, inv_freq)
@@ -789,8 +875,9 @@ class EagleMistralDrafter:
             # fp16 norms were loaded on CPU in INT8 mode -> move to the GPU.
             self.norm_w = self.norm_w.to(self.device)
             for L in self.layers:
-                L["attention_norm"] = L["attention_norm"].to(self.device)
-                L["ffn_norm"] = L["ffn_norm"].to(self.device)
+                for nk in ("attention_norm", "ffn_norm", "input_norm", "hidden_norm"):
+                    if nk in L and L[nk] is not None:
+                        L[nk] = L[nk].to(self.device)
         torch.set_num_threads(_prev_threads)
         # Drop the fp16 originals (_lin resolves them through the per-group _w8k).
         self.fc_w = None
@@ -877,6 +964,10 @@ class EagleMistralDrafter:
         sp = self.sparse
         if sp is not None and sp.active:
             tok = sp.map_ids(tok)
+        # EAGLE-3 with a reduced draft vocab remaps draft ids -> target ids via d2t
+        # (absent / identity when draft_vocab == target vocab, as for this checkpoint).
+        if self.eagle3 and self.d2t is not None:
+            tok = tok + self.d2t[tok]
         return tok
 
     def observe_tokens(self, ids: torch.Tensor):
@@ -897,7 +988,7 @@ class EagleMistralDrafter:
         if self._hist is None:
             with torch.inference_mode(False):
                 self._hist = torch.empty(
-                    (self.max_batch, self.max_seq_len, self.hidden_size),
+                    (self.max_batch, self.max_seq_len, self._hist_width),
                     dtype=torch.half, device="cpu", pin_memory=True)
 
     def _hist_store(self, row: int, start: int, h: torch.Tensor):
@@ -1167,14 +1258,22 @@ class EagleMistralDrafter:
     # -------------------------------------------------------------- layer fwd
 
     def _layer(self, l: int, x: torch.Tensor, slot: int) -> torch.Tensor:
-        """One Mistral decoder layer over (1, T, H), own KV at pair slots
-        [slot, slot+T). RoPE at the slot positions (EAGLE shifted convention)."""
+        """One decoder layer over (1, T, H) [EAGLE-1] or (1, T, 2H) [EAGLE-3 midlayer],
+        own KV at pair slots [slot, slot+T). RoPE at the slot positions (EAGLE shifted)."""
         B, T, _ = x.shape
         assert B == 1
         L = self.layers[l]
-        residual = x
         self._ldbg(f"L{l}.in", x)
-        xn = _rms_norm(x, L["attention_norm"], self.eps)
+        if self.eagle3:
+            # EAGLE-3 midlayer: x = cat([embed, fc_fused]) (2H). Norm each half
+            # separately; the residual is the UN-normed fused hidden; q/k/v read 2H.
+            emb, fused = x.split(self.hidden_size, dim=-1)
+            residual = fused
+            xn = torch.cat([_rms_norm(emb, L["input_norm"], self.eps),
+                            _rms_norm(fused, L["hidden_norm"], self.eps)], dim=-1)
+        else:
+            residual = x
+            xn = _rms_norm(x, L["attention_norm"], self.eps)
         q = self._lin(xn, L["q"], key=f"{l}.q").view(B, T, self.nq, self.hd)
         k = self._lin(xn, L["k"], key=f"{l}.k").view(B, T, self.nkv, self.hd)
         v = self._lin(xn, L["v"], key=f"{l}.v").view(B, T, self.nkv, self.hd)
@@ -1217,12 +1316,18 @@ class EagleMistralDrafter:
         return out
 
     def _layer_batch_decode(self, l: int, x: torch.Tensor, slots: list) -> torch.Tensor:
-        """Batched single-token layer: x (B, 1, H), per-row pair slots."""
+        """Batched single-token layer: x (B,1,H) [EAGLE-1] / (B,1,2H) [EAGLE-3]."""
         B = x.shape[0]
         L = self.layers[l]
-        residual = x
         self._ldbg(f"L{l}.in", x)
-        xn = _rms_norm(x, L["attention_norm"], self.eps)
+        if self.eagle3:
+            emb, fused = x.split(self.hidden_size, dim=-1)
+            residual = fused
+            xn = torch.cat([_rms_norm(emb, L["input_norm"], self.eps),
+                            _rms_norm(fused, L["hidden_norm"], self.eps)], dim=-1)
+        else:
+            residual = x
+            xn = _rms_norm(x, L["attention_norm"], self.eps)
         self._ldbg(f"L{l}.attn_norm", xn)
         q = self._lin(xn, L["q"], key=f"{l}.q").view(B, 1, self.nq, self.hd)
         k = self._lin(xn, L["k"], key=f"{l}.k").view(B, 1, self.nkv, self.hd)
@@ -1271,8 +1376,15 @@ class EagleMistralDrafter:
 
     def _target_hidden(self, h: torch.Tensor) -> torch.Tensor:
         if self.target_norm_w is not None and os.environ.get("EXL2_MTP_TARGET_NORM", "1") != "0":
-            return _rms_norm(h, self.target_norm_w, self.eps).half()
-        return h.half()
+            hn = _rms_norm(h, self.target_norm_w, self.eps).half()
+        else:
+            hn = h.half()
+        if self.eagle3:
+            # EAGLE-3 (single-final-hidden variant): the fc is 3H->H and consumes the
+            # target's final POST-norm hidden repeated 3x. Mark it 3H so _fc_in applies
+            # fc; the drafter's own recurrence hidden stays H (fc skipped).
+            hn = hn.repeat(1, 1, 3)
+        return hn
 
     # ---- per-stage localization debug (EXL2_EAGLE_LAYER_DEBUG=1). Prints rms /
     # sum / absmax + the top-3 outlier channels at EVERY drafter stage so the
@@ -1300,6 +1412,16 @@ class EagleMistralDrafter:
         emb = self._embed(tok)
         self._ldbg("fc.emb", emb)
         self._ldbg("fc.h", h)
+        if self.eagle3:
+            # EAGLE-3: fc fuses the (3x-repeated) target hidden ALONE (3H->H); the
+            # embed is concatenated AFTER fc and normed separately inside the midlayer.
+            # Recurrence hidden is already H (the drafter's pre-norm output) -> no fc.
+            if h.shape[-1] == 3 * self.hidden_size:
+                fused = self._lin(h, self.fc_w, key="fc")
+            else:
+                fused = h
+            self._ldbg("fc.out", fused)
+            return torch.cat([emb, fused], dim=-1)
         out = self._lin(torch.cat([emb, h], dim=-1), self.fc_w, key="fc")
         self._ldbg("fc.out", out)
         return out
@@ -1316,7 +1438,8 @@ class EagleMistralDrafter:
         self._ldbg("norm_out", out)
         logits = self._draft_logits(out)
         self._ldbg_logits("logits", logits)
-        return logits, out
+        # EAGLE-3 recurrences on the PRE-norm hidden (x); EAGLE-1 on post-norm (out).
+        return logits, (x if self.eagle3 else out)
 
     def _step_batch(self, tok: torch.Tensor, h: torch.Tensor, slots: list):
         if _LAYER_DBG:
@@ -1328,7 +1451,7 @@ class EagleMistralDrafter:
         self._ldbg("norm_out", out)
         logits = self._draft_logits(out)
         self._ldbg_logits("logits", logits)
-        return logits, out
+        return logits, (x if self.eagle3 else out)
 
     # ---------------------------------------------------- streaming interface
 
@@ -1443,7 +1566,8 @@ class EagleMistralDrafter:
         kv_save = self.kv_len
         tok = base_tok.to(self.device)
         h = self._target_hidden(base_state.to(self.device))
-        if os.environ.get("EXL2_EAGLE_HEAD_CHECK", "0") != "0" and not getattr(self, "_head_checked", False):
+        if os.environ.get("EXL2_EAGLE_HEAD_CHECK", "0") != "0" and not self.eagle3 \
+                and not getattr(self, "_head_checked", False):
             self._head_checked = True
             lg = self._head_logits(h)
             am = int(lg.argmax(-1).item())
@@ -1597,7 +1721,7 @@ class EagleMistralDrafter:
         # Real-round seed probe (the scalar head-check fires once on warmup only).
         # head(hidden_{pos-1}) must predict the bonus at pos; match=False on a live
         # round means the base_state arriving from the TP target is wrong.
-        if os.environ.get("EXL2_EAGLE_HEAD_CHECK", "0") != "0":
+        if os.environ.get("EXL2_EAGLE_HEAD_CHECK", "0") != "0" and not self.eagle3:
             self._hc_n = getattr(self, "_hc_n", 0) + 1
             if self._hc_n == 2 or self._hc_n % 50 == 0:
                 lg = self._head_logits(h[0:1])
@@ -1703,10 +1827,18 @@ class EagleMistralDrafter:
         self.reset_row(r)
         logits, states = pg.forward_row_states(r, ids)   # (1,1,V), (1,n,H)
         logits = logits.float().cpu()
-        normed = self._target_hidden(states.to(self.device)[:, -1:])
-        recon = self._head_logits(normed).float().cpu()
-        pc = F.cosine_similarity(recon.flatten(), logits[:, -1].flatten(), 0).item()
-        am = int(recon.argmax(-1).item()) == int(logits[:, -1].argmax(-1).item())
+        if self.eagle3:
+            # EAGLE-3 drafts through its OWN head + fc, so it cannot reconstruct the
+            # target's logits (check 1 does not apply). Implementation is validated by
+            # the draft-vs-greedy match below; report check 1 as n/a.
+            pc, am = 1.0, True
+            print("[eagle3-verify] own draft head + fc; target-logit reconstruction "
+                  "n/a -- validating via draft-vs-greedy match", flush=True)
+        else:
+            normed = self._target_hidden(states.to(self.device)[:, -1:])
+            recon = self._head_logits(normed).float().cpu()
+            pc = F.cosine_similarity(recon.flatten(), logits[:, -1].flatten(), 0).item()
+            am = int(recon.argmax(-1).item()) == int(logits[:, -1].argmax(-1).item())
         # drafter prefill from the piped states (serving path) + a draft window
         self.prefill_row(r, ids, states.float().cpu(), 0)
         pos = self.kv_lens[r]
@@ -2012,6 +2144,10 @@ class EagleMistralDrafter:
         path first (the master-only draft graph is bypassed while TP is active)."""
         self._tp_enabled = False
         if os.environ.get("EXL2_EAGLE_TP", "0") == "0":
+            return
+        if self.eagle3:
+            print("[eagle3] EXL2_EAGLE_TP weight sharding not wired for EAGLE-3 (own "
+                  "full-vocab head + 3H fc); staying master-only", flush=True)
             return
         if not getattr(pg, "workers", None):
             print("[eagle] EXL2_EAGLE_TP needs the MP process group; staying master-only", flush=True)

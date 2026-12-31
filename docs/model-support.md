@@ -9,6 +9,7 @@ decoding are functional but secondary.
 | **Gemma-4-31B-IT** | **Fully supported** | MTP assistant (`gemma-4-31B-it-assistant`) | EXL2 / EXL2.5 |
 | **Muse-Glimmer-1.5-30B** | **Fully supported** | DFlash2 assistant (auto-detected) | EXL2.5; Muse thinking/tool protocol |
 | **Mistral-Medium-3.5-128B** | **Fully supported** | EAGLE (Mistral-native fp8) | EXL2.5; dense 128B, YaRN |
+| **Llama-3.3-70B-Instruct** / `L3.3-70B-Animus-V18.0` | Supported | EAGLE-3 (`nvidia/Llama-3.3-70B-Instruct-Eagle3`) | EXL2.5; llama3 RoPE; Animus CoT thinking on by default |
 | Qwen3.8-27B | Working and coherent — **not fast** | Built-in MTP (batch 1–4) | hybrid GDN backbone |
 | Qwen3.8-Flash-Next | Experimental — not finished | Built-in MTP | hyper-connections + QSA + MoE + PLE |
 | Gemma-4-26B-A4B-it | Experimental — not finished | — | Gemma-4 attention + parallel MoE block |
@@ -86,6 +87,26 @@ Text-only community finetunes of this base (e.g. TheDrummer/Behemoth-128B-v3) sh
 and load through the same path. The earlier Behemoth-R1-123B-v2 lineage (vocab 32768, no YaRN)
 is **not** compatible with this EAGLE drafter. For very large models, split measurement from
 quantization — see [Conversion](conversion.md).
+
+## Llama-3.3-70B-Instruct / Animus finetune — EXL2.5 + EAGLE-3
+
+Dense 70B `LlamaForCausalLM` (the fork's default architecture): 80 layers, 64 query / 8 KV
+heads, head_dim 128, hidden 8192, vocab 128256, **llama3 RoPE** (factor 8, low/high freq 1/4,
+orig 8192, theta 500000 — bit-matched to transformers), untied `lm_head`. Supported on
+**EXL2.5**: conversion (`-x25u 6 -x25g 128 -x25h -x25a -hb 16`), MP tensor parallel, INT8/INT4
+KV. No architecture-specific code was needed — the EXL2.5 fast lane is architecture-agnostic.
+
+**EAGLE-3 drafter** (`draft_mode: eagle`, auto-detected): **this implementation is based on
+[`nvidia/Llama-3.3-70B-Instruct-Eagle3`](https://huggingface.co/nvidia/Llama-3.3-70B-Instruct-Eagle3)**
+and is validated for that base **and its finetunes**, specifically the
+**`L3.3-70B-Animus-V18.0`** Llama-3.3-70B finetune. Single-final-hidden EAGLE-3 (rides the
+EAGLE-1 state plumbing); INT8/INT4 drafter weights quantized on CPU. See [Drafting](drafting.md).
+
+**Animus CoT thinking:** the `L3.3-70B-Animus-V18.0` finetune (and only this finetune, not the
+rest of the Llama-3.3 family) defaults to thinking ON — the tabbyAPI container detects it and
+applies `chat_template_kwargs: {enable_thinking: true, preserve_thinking: true}` and
+`skip_special_tokens: false`. Its template uses Qwen3-style ` / ` CoT spans
+(tokens 128011/128012); set `reasoning: true` to stream them as `reasoning_content`.
 
 ## Qwen3.8-27B — working and coherent, but not fast
 
