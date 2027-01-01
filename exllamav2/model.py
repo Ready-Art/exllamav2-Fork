@@ -1304,10 +1304,63 @@ class ExLlamaV2:
                 for v in vars(module).values():
                     if isinstance(v, ExLlamaV2Linear):
                         v._build_lora_fused(loras)
+            self._build_lora_input_groups()
             _cap = getattr(self, "_lora_mask_cap", None) or self.config.max_batch_size or 1
             ctx.init_lora_masks(loras, _cap)
             if self.tp_graph is not None:
                 self.tp_graph.clear()
+
+    def _build_lora_input_groups(self):
+        """Concatenate the fused adapter A of sibling projections that consume the SAME
+        activation, so one matmul serves the group instead of one per projection.
+
+        Only column-parallel siblings qualify (q/k/v share the attention post-norm input;
+        gate/up share the MLP post-norm input). o_proj/down_proj are row-parallel with
+        their own inputs and are never grouped. Members must agree on in_features and A
+        dtype, and every member must have a fused A/B -- otherwise the group is skipped
+        and each linear keeps its own (unchanged) apply path.
+
+        Runs at update_loras, OUTSIDE capture; the concatenated A is persistent so a
+        captured graph can bake its address, and update_loras clears the graphs.
+        """
+        from exllamav2.linear import ExLlamaV2Linear
+        from exllamav2.attn import ExLlamaV2Attention
+        from exllamav2.mlp import ExLlamaV2MLP
+
+        for m in self.modules:
+            for lin in vars(m).values():
+                if isinstance(lin, ExLlamaV2Linear):
+                    lin._lora_group_leader = None
+                    lin._lora_group_a = None
+                    lin._lora_group_slice = None
+                    lin._lora_group_cache = None
+
+        def group(members):
+            ms = [l for l in members
+                  if isinstance(l, ExLlamaV2Linear)
+                  and l.lora_a_fused is not None and l.lora_b_fused is not None
+                  and getattr(l, "_tp_row_range", None) is None]
+            if len(ms) < 2:
+                return
+            in0, dt0 = ms[0].lora_a_fused.shape[0], ms[0].lora_a_fused.dtype
+            if any(l.lora_a_fused.shape[0] != in0 or l.lora_a_fused.dtype != dt0 for l in ms):
+                return
+            lead = ms[0]
+            lead._lora_group_a = torch.cat([l.lora_a_fused for l in ms], dim = 1).contiguous()
+            lead._lora_group_leader = lead
+            lead._lora_group_cache = None
+            off = 0
+            for l in ms:
+                r = l.lora_a_fused.shape[1]
+                l._lora_group_leader = lead
+                l._lora_group_slice = (off, off + r)
+                off += r
+
+        for m in self.modules:
+            if isinstance(m, ExLlamaV2Attention):
+                group([getattr(m, n, None) for n in ("q_proj", "k_proj", "v_proj")])
+            elif isinstance(m, ExLlamaV2MLP):
+                group([getattr(m, n, None) for n in ("gate_proj", "up_proj")])
 
     def _stage_tp_lora_masks(self, cache, batch_size: int, seq_len: int, row_map = None):
         """Refresh the per-row LoRA masks from the cache rows' adapter identity

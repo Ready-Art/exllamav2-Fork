@@ -151,6 +151,12 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         self.lora_a_fused = None
         self.lora_b_fused = None
         self._lora_compacted = {}
+        # Shared-input sibling group (q/k/v, gate/up): one x@A_cat on the leader
+        # instead of one matmul per projection. Built at update_loras, outside capture.
+        self._lora_group_leader = None   # leader linear (self if this IS the leader)
+        self._lora_group_a = None        # leader only: (in, sum r) concatenated A
+        self._lora_group_slice = None    # member only: (lo, hi) column block
+        self._lora_group_cache = None    # leader only: ((ptr, rows), temp)
         self._tp_col_range = None
         self._tp_col_perm = None
         self._tp_in_perm = None
@@ -615,10 +621,17 @@ class ExLlamaV2Linear(ExLlamaV2Module):
             _fused = (_ctx is not None and getattr(_ctx, "lora_combine_all", False)
                       and self.lora_a_fused is not None)
             if _fused:
-                self._lora_fused_mm(
-                    hidden_states.view(-1, hidden_states.shape[-1]),
-                    hidden_states_out.view(-1, hidden_states_out.shape[-1]),
-                    a_slice = _row_range)
+                _x = hidden_states.view(-1, hidden_states.shape[-1])
+                _o = hidden_states_out.view(-1, hidden_states_out.shape[-1])
+                _gt = (self._lora_group_temp(_x)
+                       if self._lora_group_leader is not None and _row_range is None else None)
+                if _gt is not None:
+                    if _o.dtype == _gt.dtype:
+                        torch.addmm(_o, _gt, self.lora_b_fused, out = _o)
+                    else:
+                        _o += torch.matmul(_gt, self.lora_b_fused).to(_o.dtype)
+                else:
+                    self._lora_fused_mm(_x, _o, a_slice = _row_range)
             for lora in ([] if _fused else loras):
                 lora_a = self.lora_a_tensors.get(lora)
                 lora_b = self.lora_b_tensors.get(lora)
@@ -775,7 +788,16 @@ class ExLlamaV2Linear(ExLlamaV2Module):
             if _fused:
                 _li = lora_input.view(-1, lora_input.shape[-1]) if lora_input is not None else None
                 for hs, out, (dev, a, b) in zip(hidden_states, outputs, split):
-                    self._lora_fused_mm(_li if _li is not None else hs, out)
+                    _x = _li if _li is not None else hs
+                    _gt = self._lora_group_temp(_x) if self._lora_group_leader is not None else None
+                    if _gt is not None:
+                        # Shared x@A_cat already computed by the group leader.
+                        if out.dtype == _gt.dtype:
+                            torch.addmm(out, _gt, self.lora_b_fused, out = out)
+                        else:
+                            out += torch.matmul(_gt, self.lora_b_fused).to(out.dtype)
+                    else:
+                        self._lora_fused_mm(_x, out)
             for lora in ([] if _fused else loras):
                 if not ctx.graph_mode and not ctx.lora_host_active.get(lora, True):
                     continue
@@ -1453,6 +1475,36 @@ class ExLlamaV2Linear(ExLlamaV2Module):
         else:
             self.lora_a_fused = torch.cat(aa, dim = 1).contiguous()
             self.lora_b_fused = torch.cat(bb, dim = 0).contiguous()
+
+    def _lora_group_temp(self, x):
+        """Shared `x @ A_cat` for sibling projections that take the SAME input.
+
+        q/k/v (and gate/up) each used to run their own (rows,in)@(in,r) matmul on the
+        identical activation -- 3 (resp. 2) launches where one suffices. Concatenating
+        the adapters' A on the rank axis gives x@[A_q|A_k|A_v], whose column blocks are
+        exactly the per-projection intermediates, so each sibling then does only its
+        addmm. Same math, ~2x fewer LoRA matmuls per layer, no extra VRAM.
+
+        Built at update_loras (outside capture) by model.update_loras; the temp is
+        cached on the leader keyed by the input's address+rows, so a sibling that is
+        ever handed a DIFFERENT activation recomputes instead of reusing a stale one.
+        """
+        lead = self._lora_group_leader
+        if lead is None:
+            return None
+        # Identity, NOT data_ptr: the caching allocator can hand the NEXT layer's
+        # activation the same address with the same row count, which would make a
+        # ptr-keyed cache return the previous layer's delta. Holding the tensor keeps
+        # it alive (so its address cannot be recycled) and makes the test exact.
+        c = lead._lora_group_cache
+        if c is not None and c[0] is x:
+            temp = c[1]
+        else:
+            a = lead._lora_group_a
+            temp = torch.matmul(x.to(a.dtype), a)
+            lead._lora_group_cache = (x, temp)
+        lo, hi = self._lora_group_slice
+        return temp[:, lo:hi]
 
     def _lora_fused_mm(self, x, out, a_slice = None):
         """Apply the fused combine delta: one matmul + addmm into the reused GEMM
