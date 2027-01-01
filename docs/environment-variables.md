@@ -24,6 +24,7 @@ Feature flags default to the shipped behavior — change only for A/B or debuggi
 | `EXL2_TP_FUSE_AGNR_KV` | 8192 | Row threshold for the KV allgather+norm fusion |
 | `EXL2_TP_GRAPH_KV_ENVELOPE` | 512 | Graph-replay KV envelope; steps outside it trigger recapture |
 | `EXL2_TP_GRAPHS` | via tabby `tp_graphs` | TP whole-step CUDA graphs |
+| `EXL2_LORA_GRAPH` | 1 | Allow TP graph capture while a LoRA is loaded. 0 restores the old behaviour (any adapter forced the whole model eager, which was the LoRA slowdown) |
 | `EXL2_X25_SHARE` | 1 | EXL2.5: shared AWQ+Hadamard input transform applied once per block instead of per GEMM |
 | `EXL2_PREFILL_AGV` | 1 | Lossless uneven-width allgatherv for eager prefill; 0 = padded allgather |
 | `EXL2_TP_INT8_COMM` | 1 | INT8 TP allgather wire compression (per-channel scales); 0 = fp16 |

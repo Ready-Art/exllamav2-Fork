@@ -523,13 +523,33 @@ class TPGraphManager:
                     allow_multi: bool = False) -> bool:
         """Capture is valid for the single-token decode step, and for the fixed-shape
         MTP verify window when ``allow_multi`` is set (the caller marks that forward
-        explicitly; arbitrary prefill chunks are never captured). No LoRA."""
+        explicitly; arbitrary prefill chunks are never captured).
+
+        LoRA IS capturable. This used to bail on any adapter, which forced the WHOLE
+        model eager whenever a LoRA was loaded -- hundreds of extra kernel launches
+        plus ~180 tiny collectives per token left un-graphed. That, not the adapter
+        math, was the LoRA slowdown. The adapter path was built for capture:
+          * combine mode applies ONE matmul+addmm (linear._lora_fused_mm) on A/B
+            built by _build_lora_fused at update_loras, OUTSIDE capture, and kept
+            persistent so the graph can bake their addresses;
+          * per-row masks live in persistent ctx.lora_masks buffers, refreshed by
+            _stage_tp_lora_masks host-side before every replay;
+          * model.update_loras() calls tp_graph.clear(), so any adapter load/unload
+            (which rebuilds A/B) recaptures instead of replaying freed addresses.
+        Require the masks to be prepared for every active adapter; otherwise fall
+        back to eager rather than capture an unprepared adapter path."""
         if not self.enabled or self.failed:
             return False
         if q_len != 1 and not allow_multi:
             return False
         if loras:
-            return False
+            # EXL2_LORA_GRAPH=0 restores the old eager-with-LoRA behaviour (A/B lever).
+            if os.environ.get("EXL2_LORA_GRAPH", "1") == "0":
+                return False
+            ctx = getattr(self.model, "tp_context", None)
+            masks = getattr(ctx, "lora_masks", None) if ctx is not None else None
+            if not masks or any(l not in masks for l in loras):
+                return False
         # BUG 45: the fused TP attention kernel (``tp_attn_forward_``, used by models WITHOUT
         # per-layer attention geometry -- Llama2 and friends) is not capturable: it invalidates the
         # capture on the very first layer, so every attempt aborted with
