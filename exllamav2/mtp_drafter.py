@@ -286,7 +286,16 @@ class Gemma4AssistantDrafter:
         # (the target's proven BUG 103 fixed-buffer graph contract).
         self._draft_graph = None
         self._graph_failed = False
-        self._gpu_embed = None      # (vocab, backbone) fp16 device table, scale folded in
+        self._gpu_embed = None      # (rows, backbone) fp16 device table, scale folded in
+        # Sparse-subset embed table: with an active sparse head every DRAFTED id is
+        # in sparse.ids, so the device table only needs those rows (+ one scratch row
+        # per batch row for the seed token, which can be any id). Gemma-4's full table
+        # is 262144x5376 fp16 = 2688 MiB on the master alone; the subset is ~170 MiB.
+        self._gpu_embed_map = None   # (vocab,) int64 global id -> table row (sentinel = oos)
+        self._gpu_embed_oos = -1     # sentinel row index for out-of-subset ids
+        self._gpu_embed_rows = 0     # subset row count (scratch rows follow it)
+        self._gpu_embed_ids = None   # sparse.ids tensor the table was built from
+        self._embed_row_arange = None  # (max_batch,) int64 per-row scratch offsets
         self._g_state = None        # (1,1,backbone) final-normed base state input
         self._g_id_in = None        # (1,1) int64 base token input
         self._g_ids = None          # (1,W) int64 drafted ids output
@@ -1539,7 +1548,7 @@ class Gemma4AssistantDrafter:
                     tok = ent["id_in"]
                     state = ent["state"]
                     for k in range(W):
-                        emb = self._gpu_embed[tok.view(-1)].view(B, 1, H)
+                        emb = self._embed_rows(tok.view(-1), B).view(B, 1, H)
                         y = torch.cat((emb, state), dim = -1)
                         x = self._lin(y, self.pre_projection)
                         for layer in self.layers:
@@ -1611,6 +1620,7 @@ class Gemma4AssistantDrafter:
         self._graph_kv_plan_batch(B, self._b_full_lens, self._b_swa_lens)
         ent["pos"].copy_(torch.tensor(pos, dtype = torch.int32))
         ent["id_in"].copy_(base_tok.to(self.dev, non_blocking = True).long())
+        self._stage_seed_embed(base_tok)
         state = base_state.to(self.dev, non_blocking = True).half()
         if state.dim() == 2:
             state = state.view(B, 1, -1)
@@ -1676,17 +1686,77 @@ class Gemma4AssistantDrafter:
         normalize_embeddings' sqrt(hidden) scale is folded here with an in-place fp16 mul
         (no fp32 transient of the 2.8 GB table).
         """
+        sp = self.sparse
+        subset = (sp is not None and sp.active and sp.ids is not None)
         if self._gpu_embed is not None:
+            # Rebuilt only when the sparse row set changes identity (rebuild()).
+            if not subset or self._gpu_embed_ids is sp.ids:
+                return
+        w = self._t_embed_full if self._t_embed_full is not None \
+            else self.t_embed.embedding.weight
+        scale = (self.backbone_hidden_size ** 0.5) if getattr(
+            self.t_embed.archparams, "normalize_embeddings", False) else 1.0
+        with torch.inference_mode(False):
+            if subset:
+                ids = sp.ids.to(w.device)
+                rows = w[ids].to(self.dev, dtype = torch.half)
+                if scale != 1.0:
+                    rows.mul_(scale)
+                nrow = int(rows.shape[0])
+                scratch = max(1, int(getattr(self.target, "max_batch", 1) or 1))
+                t = torch.cat([rows, torch.zeros(scratch, rows.shape[1],
+                                                 dtype = torch.half, device = self.dev)], 0)
+                # Out-of-subset ids route to the per-batch-row scratch slot, which
+                # _stage_seed_embed fills with the seed token's exact row before replay.
+                m = torch.full((max(self.vocab_size, int(w.shape[0])),), nrow,
+                               dtype = torch.long, device = self.dev)
+                m[sp.ids.to(self.dev)] = torch.arange(nrow, dtype = torch.long, device = self.dev)
+                self._gpu_embed_map = m
+                self._gpu_embed_oos = nrow
+                self._gpu_embed_rows = nrow
+                self._gpu_embed_ids = sp.ids
+                self._embed_row_arange = torch.arange(scratch, dtype = torch.long, device = self.dev)
+            else:
+                t = w.to(self.dev, dtype = torch.half)
+                if scale != 1.0:
+                    t.mul_(scale)
+                self._gpu_embed_map = None
+                self._gpu_embed_oos = -1
+                self._gpu_embed_rows = 0
+                self._gpu_embed_ids = None
+        self._gpu_embed = t
+        print(f"[mtp-drafter] GPU embed table: {t.shape[0]}x{t.shape[1]} fp16 "
+              f"= {t.numel() * 2 / 2**20:.0f} MiB on cuda:{self.device}"
+              + (" (sparse subset)" if subset else " (full vocab)"), flush = True)
+
+    def _embed_rows(self, tok, B):
+        """Graph-safe embedding lookup. Full table: direct index. Subset table:
+        map global ids to local rows, routing out-of-subset ids to this batch row's
+        scratch slot (staged with the seed token's row before replay)."""
+        if self._gpu_embed_map is None:
+            return self._gpu_embed[tok]
+        idx = self._gpu_embed_map[tok]
+        # Branchless (graph-capturable, no host sync): in-subset rows keep their index,
+        # out-of-subset rows take this batch row's scratch slot.
+        idx = torch.where(idx == self._gpu_embed_oos,
+                          self._gpu_embed_oos + self._embed_row_arange[:B], idx)
+        return self._gpu_embed[idx]
+
+    def _stage_seed_embed(self, base_tok):
+        """Fill the scratch rows with each row's SEED token embedding (outside the
+        graph). Only step 0 can consume an out-of-subset id; later steps use drafted
+        ids, which are always in the subset."""
+        if self._gpu_embed_map is None or self._gpu_embed_oos < 0:
             return
         w = self._t_embed_full if self._t_embed_full is not None \
             else self.t_embed.embedding.weight
+        ids = base_tok.reshape(-1).to(w.device).long()
+        rows = w[ids].to(self.dev, dtype = torch.half)
+        if getattr(self.t_embed.archparams, "normalize_embeddings", False):
+            rows = rows * (self.backbone_hidden_size ** 0.5)
+        n = int(rows.shape[0])
         with torch.inference_mode(False):
-            t = w.to(self.dev, dtype = torch.half)
-            if getattr(self.t_embed.archparams, "normalize_embeddings", False):
-                t.mul_(self.backbone_hidden_size ** 0.5)
-        self._gpu_embed = t
-        print(f"[mtp-drafter] GPU embed table: {t.shape[0]}x{t.shape[1]} fp16 "
-              f"= {t.numel() * 2 / 2**20:.0f} MiB on cuda:{self.device}", flush = True)
+            self._gpu_embed[self._gpu_embed_oos:self._gpu_embed_oos + n].copy_(rows)
 
     def _graph_kv_plan(self, full_len, swa_len):
         """Host-side per-round plan of the two drafter FI wrappers (OUTSIDE the graph).
@@ -1916,7 +1986,7 @@ class Gemma4AssistantDrafter:
                 tok = self._g_id_in
                 state = self._g_state
                 for k in range(W):
-                    emb = self._gpu_embed[tok.view(-1)].view(1, 1, H)
+                    emb = self._embed_rows(tok.view(-1), 1).view(1, 1, H)
                     y = torch.cat((emb, state), dim = -1)
                     x = self._lin(y, self.pre_projection)
                     for layer in self.layers:
@@ -1959,7 +2029,12 @@ class Gemma4AssistantDrafter:
         except Exception as e:
             self._graph_failed = True
             self._draft_graph = None
-            self._gpu_embed = None   # don't hold 2.7 GB for a path that won't be used
+            # Don't hold the table for a path that won't be used (full vocab is 2.7 GB
+            # on Gemma-4; the sparse subset ~170 MiB).
+            self._gpu_embed = None
+            self._gpu_embed_map = None
+            self._gpu_embed_oos = -1
+            self._gpu_embed_ids = None
             # Drain workers' undrained capture replies so a failed capture can't desync
             # the pipe (2026-12-10 draft_head_rows_assist None-part crash).
             if _capture_sent:
@@ -1982,6 +2057,7 @@ class Gemma4AssistantDrafter:
         self._g_pos.fill_(pos)
         self._graph_kv_plan(max(1, self.kv_full_len), max(1, self.kv_swa_len))
         self._g_id_in.copy_(last_token.to(self.dev, non_blocking = True))
+        self._stage_seed_embed(last_token)
         state = last_state.to(self.dev, non_blocking = True).half()
         if state.dim() == 1:
             state = state.view(1, 1, -1)
