@@ -719,7 +719,7 @@ class MTPMPDriver:
         if self.verbose:
             print(f"[mtp-mp] round pos={pos} acc={m_acc}/{W} mode={'B' if mode_b else 'A'}",
                   flush=True)
-        elif self.total_rounds % 50 == 0:
+        elif _batch_log_on() and self.total_rounds % 50 == 0:
             st = self.stats()
             print(f"[mtp-mp] {st['rounds']} rounds acc/round={st['acc_per_round']} "
                   f"emit/round={st['emitted_per_round']} ms/round={st['ms/round']}", flush=True)
