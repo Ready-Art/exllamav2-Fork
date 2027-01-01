@@ -360,23 +360,33 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
                     ks = cache.key_states[li] if cache.key_states[li] is not None else None
                     vs = cache.value_states[li] if cache.value_states[li] is not None else None
                     i8 = cache.kv_i8.get(li)
-                    ent = {"shape": tuple(ks.shape) if ks is not None else (tuple(i8[0].shape) if i8 else None)}
+                    # Per-side KV precision: key_states/value_states are populated
+                    # ONLY for the fp16 side (K=fp16/V=int8 leaves value_states None),
+                    # so each side must be guarded independently -- exporting V
+                    # whenever K exists passed None to p2p_ipc_handle and killed the
+                    # drafter. The quantized side always travels in kv_i8 below, and
+                    # _ipc_kv_attn handles mixed precision.
+                    _ex = ks if ks is not None else vs
+                    if _ex is None and i8:
+                        _ex = i8[0] if i8[0] is not None else i8[1]
+                    ent = {"shape": tuple(_ex.shape) if _ex is not None else None}
                     if ks is not None:
                         ent["k"] = ext_c.p2p_ipc_handle(ks).hex()
+                    if vs is not None:
                         ent["v"] = ext_c.p2p_ipc_handle(vs).hex()
                     if i8 is not None:
-                        ent["k8"] = ext_c.p2p_ipc_handle(i8[0]).hex()
-                        ent["v8"] = ext_c.p2p_ipc_handle(i8[1]).hex()
+                        ent["k8"] = ext_c.p2p_ipc_handle(i8[0]).hex() if i8[0] is not None else None
+                        ent["v8"] = ext_c.p2p_ipc_handle(i8[1]).hex() if i8[1] is not None else None
                         ent["ks"] = ext_c.p2p_ipc_handle(i8[2]).hex() if i8[2] is not None else None
                         ent["vs"] = ext_c.p2p_ipc_handle(i8[3]).hex() if i8[3] is not None else None
                         # Layout travels with the handles: each side carries its own
                         # precision (packed width + dtype) and scale granularity
                         # (per-group 4-D vs per-head 3-D). The master wraps the peer
                         # pointers with THESE shapes, not the fp16 K/V shape.
-                        ent["kshape"] = tuple(i8[0].shape)
-                        ent["vshape"] = tuple(i8[1].shape)
-                        ent["kdtype"] = str(i8[0].dtype)
-                        ent["vdtype"] = str(i8[1].dtype)
+                        ent["kshape"] = tuple(i8[0].shape) if i8[0] is not None else None
+                        ent["vshape"] = tuple(i8[1].shape) if i8[1] is not None else None
+                        ent["kdtype"] = str(i8[0].dtype) if i8[0] is not None else None
+                        ent["vdtype"] = str(i8[1].dtype) if i8[1] is not None else None
                         ent["sshape"] = tuple(i8[2].shape) if i8[2] is not None else None
                         ent["vsshape"] = tuple(i8[3].shape) if i8[3] is not None else None
                     # Unified paged pool: the KV buffers above are ARENAS
@@ -3540,10 +3550,15 @@ class TPProcessGroup:
         for li in layers:
             lk = mc.key_states[li]; lv = mc.value_states[li]
             li8 = mc.kv_i8.get(li)
-            exemplar = lk if lk is not None else li8[0]
+            exemplar = lk if lk is not None else (lv if lv is not None else li8[0])
             local = {}
+            # Per-side precision: only the fp16 side has a key_states/value_states
+            # entry (K=fp16/V=int8 -> lv is None). Guard each side independently,
+            # mirroring the worker's kv-ipc export.
             if lk is not None:
-                local["k"], local["v"] = lk, lv
+                local["k"] = lk
+            if lv is not None:
+                local["v"] = lv
             if li8 is not None:
                 local["k8"], local["v8"], local["ks"], local["vs"] = li8
             _paged = getattr(mc, "paged", False)
