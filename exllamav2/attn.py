@@ -3636,7 +3636,14 @@ class ExLlamaV2Attention(ExLlamaV2Module):
                     if ca > fill:
                         # Incremental prefix restore: gather the committed range out of
                         # the pages (host table) and dequantize into the fp16 staging.
-                        (kstr, ksc), (vstr, vsc) = cache.gather_kv(r, i, fill, ca - fill)
+                        # gather_kv returns (stripes, scales) per quantized side but a
+                        # BARE fp16 tensor for an fp16 side -- per-side KV precision
+                        # (e.g. K=fp16/V=int8) is valid, so normalize each side instead
+                        # of assuming both are quantized (the old fixed unpack crashed
+                        # with "expected 2, got 1" on the fp16 side).
+                        gk, gv = cache.gather_kv(r, i, fill, ca - fill)
+                        kstr, ksc = gk if isinstance(gk, tuple) else (gk, None)
+                        vstr, vsc = gv if isinstance(gv, tuple) else (gv, None)
                         kvq_dequant(kstr, vstr, ksc, vsc,
                                     sk_d[i][0, fill:ca], sv_d[i][0, fill:ca],
                                     0, ca - fill, kvh, hd)
