@@ -150,6 +150,7 @@ class ExLlamaV2Config:
 
     # SWA KV compression (workstream ③). PLAN.md §4.3 Phase 3F.
     sliding_window_overp: int | None
+    swa_prefill_tile: int
     swa_compression: bool
 
     no_flashinfer: bool
@@ -228,6 +229,27 @@ class ExLlamaV2Config:
             self.model_dir = None
 
         self.max_dq_size = 512*(1024**2)
+
+
+    def swa_ring_overp(self, page_size: int = 128) -> int:
+        """Ring slack (rows beyond the sliding window) for EVERY SWA ring sizing site.
+
+        Single source of truth: the SWA row cache, the unified paged pool and the
+        load-time VRAM reservation must all resolve the same depth, or the reservation
+        under/over-counts the arenas and the weight split goes wrong.
+
+        Precedence: explicit ``sliding_window_overp`` > bounded ``swa_prefill_tile`` >
+        legacy chunk-coupled ``max_input_len`` (tile 0). The result is page-aligned and
+        at least 2 pages, so the page-granular ring shift always has room.
+        """
+
+        if self.sliding_window_overp is not None:
+            overp = int(self.sliding_window_overp)
+        else:
+            tile = int(getattr(self, "swa_prefill_tile", 0) or 0)
+            overp = min(self.max_input_len, tile) if tile > 0 else self.max_input_len
+        overp = max(2 * page_size, overp)
+        return ((overp + page_size - 1) // page_size) * page_size
 
 
     def get_layer_attn_geometry(self, layer_idx: int) -> tuple[int, int, int, bool]:
@@ -588,6 +610,14 @@ class ExLlamaV2Config:
         # `sliding_window_overp` gives the ring slack so a prefill chunk never has to shift
         # mid-chunk. Defaults to 2 * page_size, matching exllamav3 sliding_attn.py:281.
         self.sliding_window_overp = read(read_config, int, "sliding_window_overp", None, opt_subkey = "text_config")
+        # SWA prefill tile: the ring's chunk component, DECOUPLED from max_input_len.
+        # The ring must hold window + (rows written per forward), and model.forward caps
+        # the chunk at ring - window + 1, so a bounded tile makes prefill tile at that
+        # size instead of growing every SWA layer's ring with chunk_size. On Gemma-4
+        # (50 of 60 layers sliding, ring replicated per batch slot + idle lineage) a
+        # chunk 2048->4096 step otherwise adds ~2 GiB of ring KV per rank.
+        # 0 restores the legacy chunk-coupled sizing (ring = window + max_input_len).
+        self.swa_prefill_tile = read(read_config, int, "swa_prefill_tile", 2048, opt_subkey = "text_config")
         self.swa_compression = read(read_config, bool, "swa_compression", True, opt_subkey = "text_config")
 
         # Unsupported Gemma-4 features must fail loudly rather than silently producing garbage.

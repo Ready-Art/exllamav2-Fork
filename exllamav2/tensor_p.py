@@ -1146,11 +1146,10 @@ class TPContext:
         # PLAN.md §4.0.
         _sw = getattr(cfg, "sliding_window", 0) or 0
         _page = 128
-        _overp = getattr(cfg, "sliding_window_overp", None)
-        if _overp is None:
-            # Keep in sync with ExLlamaV2Cache_SWA: the ring must hold the sliding window
-            # PLUS a full prefill chunk, or the chunk loop's shift drops the window prefix.
-            _overp = max(2 * _page, cfg.max_input_len)
+        # Same resolver the caches use (cfg.swa_ring_overp): the reservation must match
+        # the allocated ring depth exactly, and that depth is bounded by swa_prefill_tile
+        # rather than chunk_size.
+        _overp = cfg.swa_ring_overp(_page)
         _ring = (((_sw + _overp) + _page - 1) // _page) * _page if _sw else 0
 
         # Unified paged pool: reserve at the ACTUAL per-group arena precision

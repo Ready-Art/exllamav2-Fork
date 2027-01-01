@@ -753,17 +753,14 @@ class ExLlamaV2Cache_SWA(ExLlamaV2Cache):
         max_seq_len = ((max_seq_len + page_size - 1) // page_size) * page_size
         self.sliding_window = cfg.sliding_window
 
-        overp = cfg.sliding_window_overp
-        if overp is None:
-            # The ring must hold the sliding window PLUS a full prefill chunk: the chunk
-            # loop shifts the ring so the new chunk fits, and after the shift the retained
-            # prefix is ring - chunk. With overp < chunk that prefix is shorter than the
-            # window, silently truncating SWA attention for the first (window - prefix)
-            # rows of every chunk (chunk_size == ring was the worst case: NO prefix at
-            # all). Default overp = max_input_len keeps the full window for every row at
-            # the configured chunk size; model.forward additionally caps the chunk at
-            # ring - window + 1 so an explicit small overp can never truncate.
-            overp = max(2 * page_size, cfg.max_input_len)
+        # The ring must hold the sliding window PLUS the rows written per forward: the
+        # chunk loop shifts the ring so the new rows fit, and after the shift the retained
+        # prefix is ring - chunk. With overp < chunk that prefix is shorter than the
+        # window, silently truncating SWA attention for the first (window - prefix) rows
+        # of every chunk. model.forward caps the chunk at ring - window + 1, so a bounded
+        # overp TILES prefill instead of truncating -- which is what decouples ring depth
+        # (and its per-layer, per-slot VRAM) from chunk_size. See cfg.swa_ring_overp.
+        overp = cfg.swa_ring_overp(page_size)
         self.sliding_window_overp = overp
 
         # Ring size, rounded up to a whole number of pages. This is required: the shift must move a
@@ -3265,9 +3262,10 @@ class ExLlamaV2Cache_Paged(ExLlamaV2CacheBase):
         self.idle_lineages = idle_lineages
 
         self.sliding_window = cfg.sliding_window
-        overp = cfg.sliding_window_overp
-        if overp is None:
-            overp = max(2 * page_size, cfg.max_input_len)
+        # Same resolver as the SWA row cache and the VRAM reservation: bounded by
+        # swa_prefill_tile, NOT chunk_size (ring pages are allocated per batch slot
+        # plus per idle lineage, so a chunk-coupled ring multiplies straight into VRAM).
+        overp = cfg.swa_ring_overp(page_size)
         self.sliding_window_overp = overp
         raw = self.sliding_window + overp
         self.kv_state_size = ((raw + page_size - 1) // page_size) * page_size

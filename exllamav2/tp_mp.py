@@ -93,7 +93,8 @@ def _parent_watchdog(parent_pid):
 
 
 def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, gpu_split,
-              max_seq_len, cache_tokens, cache_base_name, max_batch = 1, max_input_len = 2048):
+              max_seq_len, cache_tokens, cache_base_name, max_batch = 1, max_input_len = 2048,
+              swa_prefill_tile = 2048):
     """
     Worker process entry point. Owns one GPU for the lifetime of the model.
 
@@ -122,6 +123,10 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
         cfg.arch_compat_overrides()
         cfg.max_seq_len = max_seq_len
         cfg.max_input_len = max_input_len
+        # Every rank must resolve the SAME SWA ring depth: the ring shift is a
+        # deterministic function of (position, chunk, ring) computed independently per
+        # rank, so a mismatched ring desynchronises the shifts across the group.
+        cfg.swa_prefill_tile = swa_prefill_tile
 
         # Resolve the cache base the parent asked for (hybrid GDN-state cache for
         # Qwen3.5, SWA ring cache for Gemma-4, plain otherwise). newplan.md P6.
@@ -2805,7 +2810,8 @@ class TPProcessGroup:
     """
 
     def __init__(self, model_dir, gpu_split, max_seq_len, cache_tokens, cache_base_name,
-                 master_device = 0, verbose = False, max_batch = 1, max_input_len = 2048):
+                 master_device = 0, verbose = False, max_batch = 1, max_input_len = 2048,
+                 swa_prefill_tile = 2048):
         import multiprocessing
         multiprocessing.set_start_method("spawn", force = True)
         torch.multiprocessing.set_sharing_strategy("file_system")
@@ -2814,6 +2820,7 @@ class TPProcessGroup:
         self.gpu_split = gpu_split
         self.max_seq_len = max_seq_len
         self.max_input_len = max_input_len
+        self.swa_prefill_tile = swa_prefill_tile
         self.cache_tokens = cache_tokens
         self.cache_base_name = cache_base_name
         self.master_device = master_device
@@ -2870,7 +2877,7 @@ class TPProcessGroup:
                 args = (child_conn, device, self._world_size, rank, self._init_method,
                         uuid_hex, self.model_dir, self.gpu_split, self.max_seq_len,
                         self.cache_tokens, self.cache_base_name,
-                        self.max_batch, self.max_input_len),
+                        self.max_batch, self.max_input_len, self.swa_prefill_tile),
                 daemon = True,
             )
             proc.start()
@@ -2892,6 +2899,7 @@ class TPProcessGroup:
         cfg.arch_compat_overrides()
         cfg.max_seq_len = self.max_seq_len
         cfg.max_input_len = self.max_input_len
+        cfg.swa_prefill_tile = self.swa_prefill_tile
 
         _cache_base = getattr(_cache_mod, self.cache_base_name, None) or ExLlamaV2Cache_SWA
 
