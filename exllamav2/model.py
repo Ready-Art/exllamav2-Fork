@@ -764,13 +764,21 @@ class ExLlamaV2:
         # the post-norm weight sharding. MP rank-local path only; uses forward_tp_old --
         # either the per-layer-geometry head-sharded scheme (Gemma-4) or the replicated /
         # kv_group attention branch (Muse-Glimmer), both of which gather/shard the residual.
-        # Default ON (user directive 2026-11-20 after results.md A/B): the hidden-sharded
-        # residual cuts prefill/long-context collective volume; EXL2_TP_SEQPAR=0 restores
+        # Default ON only on archs whose TP path actually supports the hidden-sharded
+        # residual (user directive 2026-11-20 after results.md A/B on Gemma-4): the
+        # per-layer-geometry head-sharded scheme (Gemma-4) or the replicated / kv_group
+        # attention branch (Muse-Glimmer). Plain head-sharded dense archs (Llama-3.3,
+        # Mistral-Medium-3.5, Qwen dense, ...) have NEITHER flag and run forward_tp_old's
+        # standard sharded path, which does not gather/shard the residual — seqpar there
+        # trips the assert below, so it defaults OFF for them. EXL2_TP_SEQPAR=0 restores
         # the replicated-residual path (faster pure short-ctx decode). Arch-specific
         # default OFF (tp_seqpar_default_off, Muse-Glimmer): seqpar measured a LARGE
         # gen-t/s regression there (user A/B 2026-12-30), so Muse keeps the replicated
         # residual unless EXL2_TP_SEQPAR=1 opts in. An explicit env value always wins.
-        _seqpar_default = "0" if getattr(self.config.arch.lm, "tp_seqpar_default_off", False) else "1"
+        _seqpar_supported = bool(getattr(self.config.arch.lm, "tp_per_layer_geometry", False)) or \
+            bool(getattr(self.config.arch.lm, "tp_kv_replicate", False))
+        _seqpar_default = "1" if (_seqpar_supported and not getattr(
+            self.config.arch.lm, "tp_seqpar_default_off", False)) else "0"
         self.tp_context.seqpar = os.environ.get("EXL2_TP_SEQPAR", _seqpar_default) != "0"
         # Qwen4-Exp: the hyper-connection mix reads all hc_count streams, so the
         # residual must stay full-width on every rank (no hidden-sharded seqpar).

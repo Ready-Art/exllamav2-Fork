@@ -26,7 +26,7 @@ def _decision_block() -> str:
     with open(_MODEL_PY, encoding = "utf-8") as f:
         lines = f.read().splitlines()
     start = next(i for i, l in enumerate(lines)
-                 if l.strip().startswith("_seqpar_default ="))
+                 if l.strip().startswith("_seqpar_supported ="))
     end = next(i for i in range(start, len(lines))
                if lines[i].strip() == "self.tp_context.seqpar = False")
     return "\n".join(l[8:] for l in lines[start:end + 1])
@@ -69,6 +69,19 @@ class TestSeqparArchDefault(unittest.TestCase):
 
     def test_gemma4_default_on(self):
         self.assertTrue(_resolve_seqpar("Gemma4ForCausalLM", None))
+
+    def test_plain_dense_default_off(self):
+        # Plain head-sharded dense archs have neither tp_per_layer_geometry nor
+        # tp_kv_replicate -> seqpar must default OFF (the load assert would fire).
+        for s in ("LlamaForCausalLM", "MistralForCausalLM", "Qwen3ForCausalLM"):
+            arch = ExLlamaV2ArchParams(s, {})
+            self.assertFalse(getattr(arch.lm, "tp_per_layer_geometry", False), s)
+            self.assertFalse(getattr(arch.lm, "tp_kv_replicate", False), s)
+            self.assertFalse(_resolve_seqpar(s, None), s)
+
+    def test_plain_dense_explicit_env_wins(self):
+        self.assertTrue(_resolve_seqpar("LlamaForCausalLM", "1"))
+        self.assertFalse(_resolve_seqpar("LlamaForCausalLM", "0"))
 
     def test_explicit_env_wins(self):
         self.assertTrue(_resolve_seqpar("MuseGlimmerForCausalLM", "1"))
