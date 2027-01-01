@@ -143,7 +143,8 @@ def mp_worker(conn, device, world_size, rank, init_method, uuid_hex, model_dir, 
         # geometry. ExLlamaV2Cache_TP would build all four devices' caches.
         from exllamav2.cache import tp_rank_cache
         cache = tp_rank_cache(model, rank, base = _cache_base,
-                              max_seq_len = max_seq_len, batch_size = max_batch)
+                              max_seq_len = max_seq_len, batch_size = max_batch,
+                              pool_tokens = cache_tokens)
 
         ctx["model"] = model
         ctx["cfg"] = cfg
@@ -2868,7 +2869,7 @@ class TPProcessGroup:
                 target = mp_worker,
                 args = (child_conn, device, self._world_size, rank, self._init_method,
                         uuid_hex, self.model_dir, self.gpu_split, self.max_seq_len,
-                        self.max_seq_len * self.max_batch, self.cache_base_name,
+                        self.cache_tokens, self.cache_base_name,
                         self.max_batch, self.max_input_len),
                 daemon = True,
             )
@@ -2895,17 +2896,18 @@ class TPProcessGroup:
         _cache_base = getattr(_cache_mod, self.cache_base_name, None) or ExLlamaV2Cache_SWA
 
         model = ExLlamaV2(cfg)
-        # VRAM reservation must match the actual cache (tp_rank_cache allocates
-        # max_seq_len per row x max_batch). cache_tokens is the paged cache_size, which
-        # ALREADY spans all batch rows -- multiplying it by max_batch again double-counts
-        # batch and zeroes the split (ZeroDivisionError in integer_split).
+        # VRAM reservation must match the actual cache. The unified paged pool is a
+        # SHARED token budget = cache_tokens (the configured cache_size); slots draw
+        # pages from it dynamically. It is NOT max_seq_len*max_batch -- reserving full
+        # depth per slot defeats sharing and doubles KV VRAM (the 55k OOM on 6U 70B).
         model.load_tp_rank(self.master_device, self.gpu_split,
-                           expect_cache_tokens = self.max_seq_len * self.max_batch,
+                           expect_cache_tokens = self.cache_tokens,
                            expect_cache_base = _cache_base,
                            load_head = True,
                            max_batch = self.max_batch)
         cache = tp_rank_cache(model, self.master_device, base = _cache_base,
-                              max_seq_len = self.max_seq_len, batch_size = self.max_batch)
+                              max_seq_len = self.max_seq_len, batch_size = self.max_batch,
+                              pool_tokens = self.cache_tokens)
 
         self.model = model
         self.cache = cache
