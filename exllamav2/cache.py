@@ -318,12 +318,19 @@ def gather_kv_fp16(cache, slot, layer, n, kv_heads, head_dim):
     row-linear kernel (the gathered prefix is contiguous, so no page table is needed).
     Used by the hybrid DSA/QSA paged forwards, whose attention math consumes fp16."""
     k, v = cache.gather_kv(slot, layer, 0, n)
-    if not isinstance(k, tuple):
-        return k, v
-    dev = k[0].device
+    # Per-side KV precision: a quantized side is (stripes, scales), an fp16 side
+    # is a BARE tensor. Normalize each side independently -- K and V may carry
+    # different precisions (e.g. K=fp16/V=int8), so do not assume both are tuples
+    # or both are bare (the old `if not isinstance(k, tuple)` returned a raw
+    # stripes tuple for the quantized side when the other was fp16).
+    kq, ksc = k if isinstance(k, tuple) else (k, None)
+    vq, vsc = v if isinstance(v, tuple) else (v, None)
+    if ksc is None and vsc is None:
+        return kq, vq
+    dev = kq.device
     kd = torch.empty((1, n, kv_heads, head_dim), dtype=torch.half, device=dev)
     vd = torch.empty_like(kd)
-    kvq_dequant(k[0], v[0], k[1], v[1], kd, vd, 0, n, kv_heads, head_dim)
+    kvq_dequant(kq, vq, ksc, vsc, kd, vd, 0, n, kv_heads, head_dim)
     return kd, vd
 
 
@@ -351,13 +358,19 @@ def gather_kv_positions_fp16(cache, slot, layer, positions, kv_heads, head_dim):
             gathered.append(g)
     k, v = gathered
     S = pos.numel()
-    if not isinstance(k, tuple):
-        return k.view(1, S, kv_heads, head_dim), v.view(1, S, kv_heads, head_dim)
-    dev = k[0].device
+    # Per-side precision: quantized side = (stripes, scales), fp16 side = bare
+    # tensor. Normalize independently (K/V may differ, e.g. K=fp16/V=int8) rather
+    # than assuming both tuples or both bare.
+    kq, ksc = k if isinstance(k, tuple) else (k, None)
+    vq, vsc = v if isinstance(v, tuple) else (v, None)
+    if ksc is None and vsc is None:
+        return kq.view(1, S, kv_heads, head_dim), vq.view(1, S, kv_heads, head_dim)
+    dev = kq.device
     kd = torch.empty((1, S, kv_heads, head_dim), dtype=torch.half, device=dev)
     vd = torch.empty_like(kd)
-    kvq_dequant(k[0].view(1, S, kv_heads, -1), v[0].view(1, S, kv_heads, -1),
-                k[1].view(1, S, kv_heads, -1), v[1].view(1, S, kv_heads, -1),
+    kvq_dequant(kq.view(1, S, kv_heads, -1), vq.view(1, S, kv_heads, -1),
+                ksc.view(1, S, kv_heads, -1) if ksc is not None else None,
+                vsc.view(1, S, kv_heads, -1) if vsc is not None else None,
                 kd, vd, 0, S, kv_heads, head_dim)
     return kd, vd
 
