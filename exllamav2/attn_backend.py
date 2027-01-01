@@ -716,14 +716,44 @@ def _hd512_fa2_sweep(device):
         print(f"[prefill] hd512 sweep failed ({type(ex).__name__}: {ex})", flush = True)
 
 
+_hd512_ws_cache = {}
+
+
+def _hd512_split_ws(device, ql, kv, H):
+    """Split-KV workspace for the custom hd512 prefill kernel.
+
+    One block per (16-row q tile, head) leaves most SMs idle at small q -- measured
+    q4/kv32768 H8: 6.93 ms single-pass vs 0.96 ms split (7.2x). Pick nsplit to fill
+    the SMs (2 blocks/SM resident) and cache the fp32 workspaces by shape so the
+    steady-state path allocates nothing.
+    """
+    base = H * ((ql + 15) // 16)
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    nspl = max(1, min((2 * sms + base - 1) // base, kv // 32))
+    if nspl <= 1:
+        return 1, torch.empty(0, device=device), torch.empty(0, device=device)
+    key = (str(device), nspl, H, ql)
+    ws = _hd512_ws_cache.get(key)
+    if ws is None:
+        ws = (torch.empty((nspl, H, ql, 512), dtype=torch.float32, device=device),
+              torch.empty((nspl, H, ql, 2), dtype=torch.float32, device=device))
+        _hd512_ws_cache[key] = ws
+    return nspl, ws[0], ws[1]
+
+
 def hd512_cuda_prefill_ok(device) -> bool:
     """
     Gate for the custom wmma hd512 prefill kernel (ext_c.prefill_hd512).
 
-    DEFAULT OFF: v1 measured 2.02 ms vs fa2 0.46 ms @ q256/kv4096 (occupancy-starved
-    16-row tiles). Kept in-tree for iteration; EXL2_PREFILL_HD512_CUDA=1 re-runs the
-    parity + timing probe at a representative prefill shape (q2048/kv32768) and
-    enables only if it beats fa2 there. The fa2 shape sweep runs regardless.
+    DEFAULT OFF, and the timing gate is what keeps it off: measured same-session on
+    sm86 (H8/KVH1/hd512) the kernel is parity-exact (cos 1.00000) but still ~3-5x
+    behind fa2 -- q2048/kv32768 87.6 ms vs 25.3, q4096/kv102400 532 vs 195. The
+    32-key tile + cp.async + head-major grid bought 7-17% over the old 64-key
+    1-block/SM version, and split-KV bought 7-8.6x at small q (q4/kv32768 6.93 ->
+    0.96 ms), but fa2 still wins every regime, so enabling it would regress prefill.
+    EXL2_PREFILL_HD512_CUDA=1 re-runs the parity + timing probe at q2048/kv32768 and
+    enables only if it beats fa2 there; =0 skips the kernel entirely. The fa2 shape
+    sweep runs regardless.
     """
     global _hd512_cuda_ok
     _hd512_fa2_sweep(device)
@@ -810,8 +840,10 @@ def smart_prefill(
                 ql, H, D = q.shape[1], q.shape[2], q.shape[3]
                 kv, KVH = k.shape[1], k.shape[2]
                 o = torch.empty_like(q)
+                nspl, po, pml = _hd512_split_ws(q.device, ql, kv, H)
                 with _AttnTimer(_PREFILL_TRACE and ql > 32):
-                    ext_c.prefill_hd512(q[0], k[0], v[0], o[0], ql, kv, H, KVH, sm_scale)
+                    ext_c.prefill_hd512(q[0], k[0], v[0], o[0], ql, kv, H, KVH, sm_scale,
+                                        nspl, po, pml)
                 return o
             except Exception:
                 _hd512_cuda_ok = False

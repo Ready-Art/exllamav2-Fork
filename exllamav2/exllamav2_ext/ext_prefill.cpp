@@ -17,7 +17,10 @@ void prefill_hd512
     int64_t kv_len,
     int64_t num_qo_heads,
     int64_t num_kv_heads,
-    double sm_scale
+    double sm_scale,
+    int64_t nsplit,
+    std::optional<torch::Tensor> po,
+    std::optional<torch::Tensor> pml
 )
 {
     TORCH_CHECK(q.is_cuda() && q.dtype() == torch::kHalf, "prefill_hd512: q must be CUDA fp16");
@@ -40,6 +43,9 @@ void prefill_hd512
         (int) num_qo_heads,
         (int) num_kv_heads,
         (float) sm_scale,
-        stream
+        stream,
+        (nsplit > 1 && po.has_value() && po->numel() > 0) ? (float*) po->data_ptr() : nullptr,
+        (nsplit > 1 && pml.has_value() && pml->numel() > 0) ? (float*) pml->data_ptr() : nullptr,
+        (int) nsplit
     );
 }

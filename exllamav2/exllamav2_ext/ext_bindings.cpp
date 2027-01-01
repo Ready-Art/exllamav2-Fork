@@ -84,7 +84,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("awq_scale") = torch::Tensor(), py::arg("exl25_bits") = 0,
           py::arg("exl25_groupsize") = 0, py::arg("had_k") = 0);
     m.def("free_q_matrix", &free_q_matrix, "free_q_matrix");
-    m.def("prefill_hd512", &prefill_hd512, "prefill_hd512");
+    m.def("prefill_hd512", &prefill_hd512, "prefill_hd512",
+          py::arg("q"), py::arg("k"), py::arg("v"), py::arg("o"),
+          py::arg("q_len"), py::arg("kv_len"), py::arg("num_qo_heads"),
+          py::arg("num_kv_heads"), py::arg("sm_scale"),
+          py::arg("nsplit") = 1,
+          py::arg("po") = py::none(), py::arg("pml") = py::none());
     m.def("verify_hd512", &verify_hd512, "verify_hd512");
     m.def("p2p_enable_peer_access", &p2p_enable_peer_access, "p2p_enable_peer_access");
     m.def("p2p_ipc_handle", &p2p_ipc_handle, "p2p_ipc_handle");

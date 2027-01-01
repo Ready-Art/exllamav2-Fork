@@ -3,6 +3,7 @@
 
 #include <torch/extension.h>
 #include <cstdint>
+#include <optional>
 
 void prefill_hd512
 (
@@ -14,7 +15,10 @@ void prefill_hd512
     int64_t kv_len,
     int64_t num_qo_heads,
     int64_t num_kv_heads,
-    double sm_scale
+    double sm_scale,
+    int64_t nsplit,
+    std::optional<torch::Tensor> po,
+    std::optional<torch::Tensor> pml
 );
 
 #endif
