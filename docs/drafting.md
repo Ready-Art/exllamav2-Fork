@@ -114,9 +114,13 @@ target's embed is reused. Weights load from `model.safetensors` (`fc`, `midlayer
 `lm_head`; F32→fp16).
 
 Same weight/KV precision options as EAGLE-1 (`mtp_weights: int8|q6|int4`, quantized **on CPU**;
-own-KV `mtp_kv_cache`). The whole-window draft graph and `EXL2_EAGLE_TP` weight sharding are
-currently gated off for EAGLE-3 (it drafts via the eager batched chain, master-only); the
-3H→H recurrence transition does not fit the fixed-width captured state buffer.
+own-KV `mtp_kv_cache`). The **whole-window draft CUDA graph works for EAGLE-3 in scalar and
+batch mode** (`EXL2_MTP_DRAFT_GRAPH=1`, default): the graph's state buffer stays H-wide, the
+3× target-hidden repeat is applied *inside* captured step 0, and the recurrence feeds back the
+H-wide pre-norm hidden — so the 3H→H transition is captured cleanly (CPU batch free-run parity
+vs the reference: logits cos ≥0.99999, argmax 1.0). `EXL2_EAGLE_TP` weight sharding remains
+master-only for EAGLE-3 (its own full-vocab head + 3H fc are not wired for the target-vocab-shard
+TP scheme); the master-local draft graph still captures.
 
 > Acceptance note: the NVIDIA head was trained on **base** Llama-3.3-70B-Instruct. On a finetune
 > (e.g. Animus, which adds Qwen3-style CoT) acceptance can be lower than on the base — expected

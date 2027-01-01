@@ -605,11 +605,10 @@ class EagleMistralDrafter:
 
         # Whole-window draft CUDA graph (EXL2_MTP_DRAFT_GRAPH, default on like the
         # built-in drafter; capture failure falls back to the eager batched chain).
-        # EAGLE-3's first step consumes a 3H target hidden then recurrences on H -- the
-        # unrolled fixed-width state buffer does not fit that transition, so use the
-        # eager batched chain (correct; graph capture is a follow-up perf item).
-        self._draft_graph_enabled = os.environ.get("EXL2_MTP_DRAFT_GRAPH", "1") != "0" \
-            and not self.eagle3
+        # EAGLE-3 is graphable: the state buffer stays H-wide, the 3x target-hidden
+        # repeat is applied INSIDE captured step 0, and the recurrence feeds back the
+        # H-wide pre-norm hidden (see step_fn / _draft_window_graph).
+        self._draft_graph_enabled = os.environ.get("EXL2_MTP_DRAFT_GRAPH", "1") != "0"
         self._draft_graphs = {}
         self._draft_graph_failed = set()
 
@@ -1374,11 +1373,16 @@ class EagleMistralDrafter:
     def _norm_out(self, h: torch.Tensor) -> torch.Tensor:
         return _rms_norm(h, self.norm_w, self.eps)
 
-    def _target_hidden(self, h: torch.Tensor) -> torch.Tensor:
+    def _normed_target_h(self, h: torch.Tensor) -> torch.Tensor:
+        """H-wide target final post-norm hidden (NO repeat). The draft graph fills its
+        H-wide state buffer with this and applies the EAGLE-3 3x repeat inside captured
+        step 0, so the recurrence buffer stays H-wide across all W steps."""
         if self.target_norm_w is not None and os.environ.get("EXL2_MTP_TARGET_NORM", "1") != "0":
-            hn = _rms_norm(h, self.target_norm_w, self.eps).half()
-        else:
-            hn = h.half()
+            return _rms_norm(h, self.target_norm_w, self.eps).half()
+        return h.half()
+
+    def _target_hidden(self, h: torch.Tensor) -> torch.Tensor:
+        hn = self._normed_target_h(h)
         if self.eagle3:
             # EAGLE-3 (single-final-hidden variant): the fc is 3H->H and consumes the
             # target's final POST-norm hidden repeated 3x. Mark it 3H so _fc_in applies
@@ -1946,11 +1950,25 @@ class EagleMistralDrafter:
                     tok = ent["id_in"]
                     h = ent["state"]
                     p = ent["pos"]
+                    # EAGLE-3: only the FIRST step consumes the target hidden, repeated
+                    # 3x for the 3H->H fc; later steps recurrence on the H-wide pre-norm
+                    # output (fc skipped). k_step is the capture-time unroll index, so
+                    # this branch resolves statically per unrolled step.
+                    if self.eagle3 and k_step == 0:
+                        h = h.repeat(1, 1, 3)
                     x = self._fc_in(tok, h)
                     for l in range(self.num_layers):
                         L = self.layers[l]
-                        residual = x
-                        xn = _rms_norm(x, L["attention_norm"], self.eps)
+                        if self.eagle3:
+                            # midlayer: x = cat([embed, fc_fused]) (2H); norm each half,
+                            # residual = un-normed fused, q/k/v read 2H.
+                            emb, fused = x.split(self.hidden_size, dim=-1)
+                            residual = fused
+                            xn = torch.cat([_rms_norm(emb, L["input_norm"], self.eps),
+                                            _rms_norm(fused, L["hidden_norm"], self.eps)], dim=-1)
+                        else:
+                            residual = x
+                            xn = _rms_norm(x, L["attention_norm"], self.eps)
                         q = self._lin(xn, L["q"], key=f"{l}.q").view(B, 1, self.nq, self.hd)
                         kk = self._lin(xn, L["k"], key=f"{l}.k").view(B, 1, self.nkv, self.hd)
                         vv = self._lin(xn, L["v"], key=f"{l}.v").view(B, 1, self.nkv, self.hd)
@@ -2001,7 +2019,8 @@ class EagleMistralDrafter:
                         raise RuntimeError("sparse head inactive under TP; draft graph needs the master-local subset")
                     tok = self._argmax_draft(logits)
                     ent["ids"][:, k_step:k_step + 1].copy_(tok)
-                    ent["state"].copy_(out)
+                    # EAGLE-3 recurrences on the PRE-norm hidden (x); EAGLE-1 post-norm.
+                    ent["state"].copy_(x if self.eagle3 else out)
                     ent["id_in"].copy_(tok)
                     ent["pos"].add_(1)
                     if self._int8_kv:
@@ -2125,7 +2144,9 @@ class EagleMistralDrafter:
                 for k in range(W):
                     self._plan_graph_wrap(ent["wraps"][l][k], [p + k for p in pos], B)
         ent["id_in"].copy_(base_tok.to(self.device))
-        ent["state"].copy_(self._target_hidden(base_state.to(self.device)))
+        # H-wide normed target hidden; EAGLE-3's 3x repeat is applied inside captured
+        # step 0 so the recurrence state buffer stays H-wide for all W steps.
+        ent["state"].copy_(self._normed_target_h(base_state.to(self.device)))
         ent["pos"].copy_(torch.tensor([p - 1 for p in pos], dtype=torch.int32, device=self.device))
         ent["kvl"].copy_(torch.tensor(pos, dtype=torch.int32, device=self.device))
         ent["graph"].replay()
