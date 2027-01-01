@@ -1127,7 +1127,8 @@ class EagleMistralDrafter:
     def _attn_own_kv(self, l: int, q: torch.Tensor, kv_len: int) -> torch.Tensor:
         """q (1, T, nq, hd) fp16; causal attention over layer-l own KV [0, kv_len)."""
         from exllamav2 import attn_backend
-        if not attn_backend.has_flashinfer:
+        if not attn_backend.has_flashinfer or \
+                os.environ.get("EXL2_EAGLE_TORCH_ATTN", "0") != "0":
             return self._attn_own_kv_torch(l, q, kv_len)
         self._fi_wrappers()
         B, T, _, _ = q.shape
@@ -1195,7 +1196,10 @@ class EagleMistralDrafter:
         # Same decode-only GQA guard as _attn_own_kv (FI fa2 decode group sizes
         # {1,2,3,4,6,8,16}). T=1 per-row torch fallback here is memory-safe (no
         # T-broadcast); prefill never routes through this batched-decode path.
-        if not attn_backend.has_flashinfer:
+        # EXL2_EAGLE_TORCH_ATTN=1 forces the torch reference (kernel-vs-torch A/B),
+        # matching the int8 path -- read dynamically so it applies under hot-reload.
+        if not attn_backend.has_flashinfer or \
+                os.environ.get("EXL2_EAGLE_TORCH_ATTN", "0") != "0":
             outs = [self._attn_own_kv_torch(l, q[bi].view(1, 1, self.nq, self.hd),
                                             kv_lens[bi], row=bi)[0, 0]
                     for bi in range(B)]

@@ -118,3 +118,70 @@ class BuiltinMTPMPAdapter:
     def import_row(self, row, st, p):
         if hasattr(self.d, "import_row"):
             self.d.import_row(row, st, p)
+
+
+class NullMTPDrafter:
+    """Weightless no-speculation drafter for MP batch + prompt cache WITHOUT a real
+    draft model (draft_mode: none). Satisfies the BuiltinMTPMPAdapter / MTPMPBatchDriver
+    protocol as no-ops so the existing slot scheduler, batched decode rounds (W=0) and
+    per-slot prompt cache (V1/V2) run unchanged — but loads NO weights and allocates NO
+    draft KV, so it costs no VRAM. num_draft_tokens=0 forces the driver's decode-only
+    path (the same W=0 shape the acceptance bypass uses); every draft is empty, every
+    commit/rewind/export is a no-op. The target KV is still cached/restored per slot
+    (pg.offload_row/restore_row are drafter-agnostic; export_row returns None so no
+    drafter state travels in the bundle)."""
+
+    is_dflash = False
+    is_builtin = True
+
+    def __init__(self, hidden_size: int):
+        self.hidden_size = int(hidden_size)
+        self.backbone_hidden_size = int(hidden_size)
+        self.num_draft_tokens = 0
+        self._pg = None
+        self._sparse_warmed = False
+
+    # -- driver protocol (all no-ops / empty drafts) --
+    def prefill(self, ids, states, start_pos: int = 0):
+        pass
+
+    def prefill_row(self, row, ids, states, start_pos: int = 0):
+        pass
+
+    def draft_window(self, base_tok, base_state, pos, num_tokens):
+        return torch.empty((1, 0), dtype=torch.long), None
+
+    def draft_window_batch(self, base_tok, base_state, pos, num_tokens, **kw):
+        b = base_tok.shape[0]
+        out = torch.empty((b, 0), dtype=torch.long)
+        return (out, None) if kw.get("return_qinfo") else out
+
+    def commit(self, ids, states, pos):
+        pass
+
+    def commit_batch(self, rows, ids_list, states_list, pos_list):
+        pass
+
+    def rewind(self, n):
+        pass
+
+    def reset_row(self, row):
+        pass
+
+    def rewind_row(self, row, n):
+        pass
+
+    def gather_target(self, pg):
+        return 0
+
+    def gather_target_batch(self, rows):
+        return 0
+
+    def observe_tokens(self, ids):
+        pass
+
+    def export_row(self, row, boundary=None):
+        return None
+
+    def import_row(self, row, st, p):
+        pass
