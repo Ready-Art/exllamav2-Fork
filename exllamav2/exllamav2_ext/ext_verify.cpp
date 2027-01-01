@@ -34,6 +34,13 @@ void verify_hd512
     TORCH_CHECK(q.size(2) == 512, "verify_hd512: head_dim must be 512");
     TORCH_CHECK(num_splits > 0, "verify_hd512: num_splits must be > 0");
     TORCH_CHECK(num_qo_heads % num_kv_heads == 0, "verify_hd512: GQA group must divide");
+    // ROWS_MAX (verify_hd512.cu) caps the register-resident query tile at 32 rows.
+    // The launcher used to return SILENTLY above it, leaving o uninitialized -- with a
+    // recycled torch.empty buffer that reads as a plausible stale result. Reject here
+    // so callers fall back instead of consuming garbage.
+    TORCH_CHECK(q_len * (num_qo_heads / num_kv_heads) <= 32,
+                "verify_hd512: q_len * GQA group must be <= 32 (got ",
+                q_len * (num_qo_heads / num_kv_heads), "); use the fa2 prefill path");
 
     const c10::cuda::CUDAGuard guard(q.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();

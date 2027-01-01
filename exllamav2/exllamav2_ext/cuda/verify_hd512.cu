@@ -276,6 +276,10 @@ void verify_hd512_cuda
 )
 {
     // rows = q_len * GQA must fit the register-resident query tile
+    // Oversized query tiles are rejected LOUDLY host-side (ext_verify.cpp TORCH_CHECK).
+    // This used to `return` silently, leaving o/po/pl UNINITIALIZED -- a caller that
+    // reused a recycled buffer saw stale-but-plausible values and "passed" parity.
+    // Kept as a defensive guard; it must never be the only line of defence.
     if (q_len * (num_qo_heads / num_kv_heads) > ROWS_MAX) return;
     cudaFuncSetAttribute(verify_hd512_partial_kernel,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTESV);

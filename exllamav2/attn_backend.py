@@ -718,6 +718,15 @@ def _hd512_fa2_sweep(device):
 
 _hd512_ws_cache = {}
 
+# Routing short hd512 prefill to the split-KV decode kernel (verify_hd512) was
+# MEASURED AND REJECTED (same session, sm86, H8/KVH1): on the shapes it supports
+# (q_len * GQA <= 32, i.e. q_len <= 4 at GQA 8) fa2 ragged is 7-13x FASTER --
+# q1/kv32768 1.340 ms vs 0.101, q4/kv102400 4.161 vs 0.464. An earlier "40x win" at
+# q8/q16 was an artifact: the launcher silently returned above ROWS_MAX, and a
+# recycled torch.empty buffer still held the previous correct result, faking parity.
+# That silent no-op is now a loud TORCH_CHECK (ext_verify.cpp); see
+# mtp/hd512_verify_noop_check.py, which poisons the output with NaN to catch it.
+
 
 def _hd512_split_ws(device, ql, kv, H):
     """Split-KV workspace for the custom hd512 prefill kernel.
