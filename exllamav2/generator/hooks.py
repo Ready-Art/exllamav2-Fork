@@ -53,6 +53,18 @@ class ExLlamaV2ReasoningBudget:
         # "<|start|>assistant to=user<|message|>"). Empty for templates whose answer
         # follows the closer directly (Gemma-4, [THINK]-style).
         self.answer_tag = getattr(gen_settings, "reasoning_answer_tag", "") or ""
+        # Turn-end EOS ids (Muse <|eot|>/<|end_of_text|>). When the thought has
+        # closed but NO answer channel opened and the model emits one of these, it
+        # is ending the turn with an empty reply ("thinks then <|eot|>", common at
+        # medium reasoning effort). Force the answer opener instead so the model
+        # answers from the reasoning it already has. Empty -> guard disabled.
+        self.turn_end_ids = set(int(t) for t in (getattr(gen_settings, "reasoning_turn_end_ids", None) or []))
+        self.answer_opened = False
+        # Latch: force the answer opener AT MOST ONCE per thought phase. The forced
+        # opener is committed by the driver (not observed), so without this the guard
+        # could re-fire on the next turn-end and loop. Cleared only on a thought re-open.
+        self.answer_forced = False
+        self._answer_tail: list = []
         # Muse recipient channels close by transitioning to a NEW channel header
         # (" to=<tool/user><|message|>"), not always by the end_tag (<|eom|>).
         # Without this the observer stays in_reasoning across the transition and
@@ -97,6 +109,26 @@ class ExLlamaV2ReasoningBudget:
         token), so MTP probabilistic acceptance stays valid and fast. This is what
         lets the budget cost a few resyncs instead of slowing the whole request."""
         return self.enabled and self.force_pos < len(self.force_ids)
+
+    @property
+    def answer_guard(self) -> bool:
+        """Force the answer opener on a premature turn-end after a closed thought.
+        Needs an answer opener, turn-end EOS ids, and a thought closer tag."""
+        return bool(self.answer_tag and self.turn_end_ids and self.end_tag)
+
+    def _prepare_answer_force(self):
+        """Queue ONLY the answer opener: the thought already closed naturally
+        (<|eom|> emitted), so no notice/closer is needed -- just open the reply
+        channel so the model answers instead of ending the turn empty."""
+        self.force_reason = "answer"
+        self.answer_forced = True
+        bos = getattr(self.tokenizer, "bos_token_id", None)
+        enc = self.tokenizer.encode(self.answer_tag, encode_special_tokens=True)
+        piece = enc.view(-1).tolist() if hasattr(enc, "view") else list(enc)
+        if bos is not None and piece and piece[0] == bos:
+            piece = piece[1:]
+        self.force_ids = [int(i) for i in piece]
+        self.force_pos = 0
 
     def _prepare_force(self, reason: str = "cap"):
         """Queue: notice (INSIDE the thought channel) + closer + answer opener.
@@ -146,6 +178,8 @@ class ExLlamaV2ReasoningBudget:
         self.spent = True
         self.in_reasoning = False
         self.tail = []
+        self.answer_opened = False
+        self._answer_tail = []
 
     def _observe_spent(self, tid: int):
         """Watch for a RE-OPENED thought channel after the budget was spent.
@@ -158,6 +192,23 @@ class ExLlamaV2ReasoningBudget:
         self.tail.append(tid)
         if len(self.tail) > 32:
             del self.tail[0]
+        # Answer-guard: the thought closed; watch for the answer channel opening.
+        # If a turn-end EOS arrives BEFORE any answer channel, the model is ending
+        # the turn with an empty reply -- force the answer opener instead.
+        if self.answer_guard and not self.answer_opened and not self.answer_forced:
+            self._answer_tail.append(tid)
+            if len(self._answer_tail) > 32:
+                del self._answer_tail[0]
+            if self.channel_tag:
+                win = self.tokenizer.decode(
+                    torch.tensor(self._answer_tail, dtype=torch.long), decode_special_tokens=True)
+                recipients = re.findall(re.escape(self.channel_tag) + r"([A-Za-z_][A-Za-z0-9_]*)", win)
+                self_rec = self.self_channel[len(self.channel_tag):] if self.self_channel else None
+                if any(r != self_rec for r in recipients):
+                    self.answer_opened = True
+            if not self.answer_opened and tid in self.turn_end_ids:
+                self._prepare_answer_force()
+                return
         if self.start_tag and self.start_tag in self.tokenizer.decode(
                 torch.tensor(self.tail, dtype=torch.long), decode_special_tokens=True):
             self.spent = False
@@ -167,6 +218,9 @@ class ExLlamaV2ReasoningBudget:
             self.loop_buf = []
             self._loop_next_check = self.loop_min
             self.force_reason = ""
+            self.answer_opened = False
+            self.answer_forced = False
+            self._answer_tail = []
 
     def _observe(self, tid: int):
         """Track thought-channel tokens and ARM forcing at the cap (prepare the
@@ -300,6 +354,8 @@ class ExLlamaV2ReasoningBudget:
         tid = int(token.view(-1)[0])
         if self.spent:
             self._observe_spent(tid)
+            if self.force_pos < len(self.force_ids):
+                return self._next_forced(token.device)
             return token
 
         self._observe(tid)
